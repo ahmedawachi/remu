@@ -16,13 +16,13 @@
 //! behind a mutex on the hot path.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use remu_proto::{
-    auth, ClientToServer, ControlMessage, DisplayInfo, InputEvent, PeerId, RejectReason,
-    ServerToClient, SessionDescription, SessionId, SessionStats, Settings,
+    auth, ClientToServer, ControlMessage, DisplayInfo, HostPermissions, InputEvent, PeerId,
+    RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats, Settings,
 };
 use remu_session::peer::{ConnState, IceConfig, PeerSession, Role, SessionEvent};
 use remu_session::{RelayClient, RelayEvent};
@@ -42,7 +42,16 @@ const UPDATE_QUEUE: usize = 256;
 /// Something the UI asks the engine to do.
 #[derive(Debug)]
 pub enum Command {
+    /// Re-register with the relay now, even if nothing about it changed — the
+    /// "Reconnect relay" button. Deferred while a session is up; see
+    /// [`Command::ApplySettings`] for why.
     ConnectRelay(Box<Settings>),
+    /// Saved settings. Reconnects the relay only when the relay URL, token or
+    /// alias changed, and never under a live session: dropping the relay
+    /// connection makes the relay tell the other desk this one has gone, which
+    /// ends the session on their side. Saving a toggle mid-call used to do
+    /// exactly that.
+    ApplySettings(Box<Settings>),
     /// Control the desk with this ID. The password may be empty.
     Connect {
         peer: PeerId,
@@ -55,7 +64,6 @@ pub enum Command {
     SendFiles(Vec<PathBuf>),
     SwitchDisplay(String),
     RemoteInput(InputEvent),
-    SettingsChanged(Box<Settings>),
     Shutdown,
 }
 
@@ -80,12 +88,14 @@ pub enum Update {
         controller: bool,
     },
     SessionEnded(String),
-    /// A decoded frame for the controller to present. RGBA8, tightly packed.
-    Frame {
+    /// A decoded frame is waiting in [`Runtime::take_frame`]. The pixels are
+    /// not in the update: see [`FrameSlot`].
+    FrameReady {
         width: u32,
         height: u32,
-        rgba: Vec<u8>,
     },
+    /// Controller side: what the host currently allows.
+    Permissions(HostPermissions),
     Displays {
         displays: Vec<DisplayInfo>,
         active: String,
@@ -123,13 +133,8 @@ impl std::fmt::Debug for Update {
                 )
             }
             Update::SessionEnded(reason) => write!(f, "SessionEnded({reason})"),
-            Update::Frame {
-                width,
-                height,
-                rgba,
-            } => {
-                write!(f, "Frame({width}x{height}, {} bytes)", rgba.len())
-            }
+            Update::FrameReady { width, height } => write!(f, "FrameReady({width}x{height})"),
+            Update::Permissions(p) => write!(f, "Permissions({p:?})"),
             Update::Displays { displays, active } => {
                 write!(f, "Displays({} available, active={active})", displays.len())
             }
@@ -140,10 +145,54 @@ impl std::fmt::Debug for Update {
     }
 }
 
+/// A decoded frame, RGBA8, tightly packed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for DecodedFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DecodedFrame({}x{}, {} bytes)",
+            self.width,
+            self.height,
+            self.rgba.len()
+        )
+    }
+}
+
+/// The latest decoded frame, and only the latest.
+///
+/// Frames used to travel through the update queue, which holds 256 entries.
+/// Any stall on the UI thread — a modal file picker, a minimised window that
+/// stops repainting — let it fill with full-size frames, at 24 MB each for the
+/// 3024x1964 screen in the README: six gigabytes of pixels nobody would ever
+/// see, because only the newest frame is worth drawing. A slot of one keeps the
+/// memory at one frame whatever the UI is doing.
+#[derive(Debug, Default)]
+pub struct FrameSlot(Mutex<Option<DecodedFrame>>);
+
+impl FrameSlot {
+    /// Replaces whatever frame was waiting.
+    pub fn put(&self, frame: DecodedFrame) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+    }
+
+    /// Takes the waiting frame, leaving the slot empty.
+    pub fn take(&self) -> Option<DecodedFrame> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
 /// Handle to the engine. Dropping it shuts everything down.
 pub struct Runtime {
     commands: mpsc::UnboundedSender<Command>,
     updates: Receiver<Update>,
+    frames: Arc<FrameSlot>,
     _tokio: tokio::runtime::Runtime,
 }
 
@@ -169,11 +218,13 @@ impl Runtime {
             tx: update_tx,
             repaint: Arc::new(repaint),
         };
-        tokio.spawn(drive(settings, cmd_rx, emitter));
+        let frames = Arc::new(FrameSlot::default());
+        tokio.spawn(drive(settings, cmd_rx, emitter, Arc::clone(&frames)));
 
         Self {
             commands: cmd_tx,
             updates: update_rx,
+            frames,
             _tokio: tokio,
         }
     }
@@ -187,6 +238,11 @@ impl Runtime {
     /// Everything that has happened since the last call. Never blocks.
     pub fn drain(&self) -> impl Iterator<Item = Update> + '_ {
         self.updates.try_iter()
+    }
+
+    /// The newest decoded frame, if one arrived since the last call.
+    pub fn take_frame(&self) -> Option<DecodedFrame> {
+        self.frames.take()
     }
 }
 
@@ -251,9 +307,12 @@ async fn drive(
     mut settings: Settings,
     mut commands: mpsc::UnboundedReceiver<Command>,
     ui: Emitter,
+    frames: Arc<FrameSlot>,
 ) {
     let mut relay = connect_relay(&settings, &ui);
     let mut relay_events = relay.events();
+    // A relay reconnect asked for while a session was up, done once it ends.
+    let mut relay_reconnect_pending = false;
 
     // Per-session channel, recreated for each session.
     let (mut session_tx, mut session_rx) = mpsc::channel::<SessionEvent>(64);
@@ -265,6 +324,13 @@ async fn drive(
     let mut outgoing_password: Option<(SessionId, PeerId, String)> = None;
 
     loop {
+        if relay_reconnect_pending && active.is_none() && pending.is_none() {
+            relay_reconnect_pending = false;
+            relay.shutdown();
+            relay = connect_relay(&settings, &ui);
+            relay_events = relay.events();
+        }
+
         tokio::select! {
             Some(command) = commands.recv() => {
                 match command {
@@ -277,11 +343,42 @@ async fn drive(
                     }
                     Command::ConnectRelay(next) => {
                         settings = *next;
-                        relay.shutdown();
-                        relay = connect_relay(&settings, &ui);
-                        relay_events = relay.events();
+                        if active.is_some() || pending.is_some() {
+                            relay_reconnect_pending = true;
+                            ui.toast(false, "The relay reconnects when this session ends");
+                        } else {
+                            relay.shutdown();
+                            relay = connect_relay(&settings, &ui);
+                            relay_events = relay.events();
+                        }
                     }
-                    Command::SettingsChanged(next) => settings = *next,
+                    Command::ApplySettings(next) => {
+                        let relay_changed = relay_identity_changed(&settings, &next);
+                        let permissions_changed =
+                            settings.host_permissions() != next.host_permissions();
+                        settings = *next;
+                        if relay_changed {
+                            if active.is_some() || pending.is_some() {
+                                relay_reconnect_pending = true;
+                                ui.toast(false, "The new relay settings apply when this session ends");
+                            } else {
+                                relay.shutdown();
+                                relay = connect_relay(&settings, &ui);
+                                relay_events = relay.events();
+                            }
+                        }
+                        // The protocol promises the controller hears about a
+                        // changed toggle, so it can stop offering what will be
+                        // refused. The host enforces the new value either way.
+                        if permissions_changed {
+                            if let Some(a) = active.as_ref().filter(|a| !a.controller) {
+                                let _ = a
+                                    .peer
+                                    .send_control(&ControlMessage::Permissions(settings.host_permissions()))
+                                    .await;
+                            }
+                        }
+                    }
                     Command::Connect { peer, password } => {
                         if active.is_some() {
                             ui.toast(true, "Already in a session");
@@ -377,7 +474,7 @@ async fn drive(
                     RelayEvent::Error { message } => ui.toast(true, message),
                     RelayEvent::Message(msg) => {
                         handle_relay_message(
-                            msg, &settings, &relay, &ui, &session_tx,
+                            msg, &settings, &relay, &ui, &frames, &session_tx,
                             &mut active, &mut pending, &mut issued_nonce, &mut outgoing_password,
                         ).await;
                     }
@@ -457,6 +554,7 @@ async fn handle_relay_message(
     settings: &Settings,
     relay: &RelayClient,
     ui: &Emitter,
+    frames: &Arc<FrameSlot>,
     session_tx: &mpsc::Sender<SessionEvent>,
     active: &mut Option<Active>,
     pending: &mut Option<Pending>,
@@ -593,7 +691,7 @@ async fn handle_relay_message(
                         alias: None,
                         controller: true,
                     });
-                    let decode_tx = spawn_decoder(ui.clone());
+                    let decode_tx = spawn_decoder(ui.clone(), Arc::clone(frames));
                     *active = Some(Active {
                         peer: peer_session,
                         remote: from,
@@ -749,7 +847,7 @@ fn ice_config(settings: &Settings) -> IceConfig {
 /// Decoding a 4K frame costs milliseconds; doing it on the reactor would stall
 /// every other socket the runtime owns. Dropping the returned sender ends the
 /// thread, which is how a finished session cleans it up.
-fn spawn_decoder(ui: Emitter) -> mpsc::Sender<bytes::Bytes> {
+fn spawn_decoder(ui: Emitter, frames: Arc<FrameSlot>) -> mpsc::Sender<bytes::Bytes> {
     let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(FRAME_QUEUE);
     std::thread::Builder::new()
         .name("remu-decode".into())
@@ -765,11 +863,15 @@ fn spawn_decoder(ui: Emitter) -> mpsc::Sender<bytes::Bytes> {
                 match decoder.decode(&sample) {
                     // `None` is normal before the first keyframe arrives.
                     Ok(None) => {}
-                    Ok(Some(frame)) => ui.send(Update::Frame {
-                        width: frame.width,
-                        height: frame.height,
-                        rgba: frame.rgba,
-                    }),
+                    Ok(Some(frame)) => {
+                        let (width, height) = (frame.width, frame.height);
+                        frames.put(DecodedFrame {
+                            width,
+                            height,
+                            rgba: frame.rgba,
+                        });
+                        ui.send(Update::FrameReady { width, height });
+                    }
                     Err(err) => tracing::debug!(%err, "decode failed; skipping a frame"),
                 }
             }
@@ -939,10 +1041,15 @@ async fn handle_control(
             ui.send(Update::Displays { displays, active })
         }
         ControlMessage::Stats(stats) => ui.send(Update::Stats(stats)),
+        // Only a controller is told what the host allows; a host that received
+        // one would be taking orders about its own permissions from the peer.
+        ControlMessage::Permissions(permissions) if active.controller => {
+            ui.send(Update::Permissions(permissions))
+        }
+        ControlMessage::Permissions(_) => {}
         ControlMessage::Clipboard { .. }
         | ControlMessage::CursorPos { .. }
         | ControlMessage::SwitchDisplay { .. }
-        | ControlMessage::Permissions(_)
         | ControlMessage::FileMeta { .. }
         | ControlMessage::FileAccept { .. }
         | ControlMessage::FileRefuse { .. }
@@ -1005,6 +1112,17 @@ async fn stop_session(active: &Active) {
     active.peer.close().await;
 }
 
+/// Whether a settings change touches what this desk registers with the relay.
+///
+/// Only these three: everything else in [`Settings`] is read live by the
+/// engine and needs no reconnect, and a reconnect is not free — it hands out a
+/// fresh desk ID and, under a session, ends it.
+fn relay_identity_changed(before: &Settings, after: &Settings) -> bool {
+    before.relay_url != after.relay_url
+        || before.relay_token != after.relay_token
+        || before.alias != after.alias
+}
+
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1042,6 +1160,49 @@ mod tests {
         // Whatever fits is kept; the rest is discarded rather than stalling the
         // transport behind a UI that is not repainting.
         assert_eq!(rx.len(), 2);
+    }
+
+    #[test]
+    fn only_the_relay_url_token_and_alias_force_a_relay_reconnect() {
+        let before = Settings::default();
+
+        let mut toggles = before.clone();
+        toggles.allow_input = !toggles.allow_input;
+        toggles.allow_files = !toggles.allow_files;
+        toggles.allow_clipboard = !toggles.allow_clipboard;
+        toggles.quality = remu_proto::Quality::Sharp;
+        toggles.unattended_password = "changed".into();
+        assert!(
+            !relay_identity_changed(&before, &toggles),
+            "saving a toggle must not drop the relay, and with it the session"
+        );
+
+        for change in [
+            |s: &mut Settings| s.relay_url = "ws://10.0.0.2:8765".into(),
+            |s: &mut Settings| s.relay_token = "secret".into(),
+            |s: &mut Settings| s.alias = "Reception".into(),
+        ] {
+            let mut after = before.clone();
+            change(&mut after);
+            assert!(relay_identity_changed(&before, &after));
+        }
+    }
+
+    #[test]
+    fn a_frame_slot_keeps_only_the_newest_frame() {
+        let slot = FrameSlot::default();
+        assert!(slot.take().is_none());
+        for n in 1..=100u32 {
+            slot.put(DecodedFrame {
+                width: n,
+                height: n,
+                rgba: vec![0; 4],
+            });
+        }
+        // A UI that did not look for a while gets one frame, the latest, and
+        // nothing is left queued behind it.
+        assert_eq!(slot.take().map(|f| f.width), Some(100));
+        assert!(slot.take().is_none());
     }
 
     #[test]

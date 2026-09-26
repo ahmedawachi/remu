@@ -115,6 +115,9 @@ impl DeskApp {
 
     /// Applies everything the engine has reported since the last frame.
     fn drain_engine(&mut self, ctx: &egui::Context) {
+        if let Some(frame) = self.engine.take_frame() {
+            self.present_frame(ctx, frame.width, frame.height, frame.rgba);
+        }
         let updates: Vec<Update> = self.engine.drain().collect();
         for update in updates {
             match update {
@@ -147,6 +150,11 @@ impl DeskApp {
                     self.state.incoming = None;
                     let mut session = SessionUi::new(remote, controller);
                     session.remote_alias = alias;
+                    // The host's card describes its own settings; a controller
+                    // starts from the protocol default until the host says.
+                    if !controller {
+                        session.permissions = self.state.settings.host_permissions();
+                    }
                     self.state.session = Some(session);
                     self.state.route = Route::Session;
                     // Only a connection that actually happened is worth
@@ -161,11 +169,14 @@ impl DeskApp {
                     }
                     self.toast(ToastKind::Info, format!("Session ended — {reason}"));
                 }
-                Update::Frame {
-                    width,
-                    height,
-                    rgba,
-                } => self.present_frame(ctx, width, height, rgba),
+                // The pixels are in the frame slot, taken once per frame below,
+                // so this only has to exist to wake the UI.
+                Update::FrameReady { .. } => {}
+                Update::Permissions(permissions) => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.permissions = permissions;
+                    }
+                }
                 Update::Displays { displays, active } => {
                     if let Some(session) = self.state.session.as_mut() {
                         session.displays = displays;
@@ -276,8 +287,17 @@ impl DeskApp {
                     Err(err) => self.toast(ToastKind::Error, format!("Could not save: {err}")),
                 }
                 self.sync_palette(ctx);
-                self.engine
-                    .send(Command::ConnectRelay(Box::new(self.state.settings.clone())));
+                if let Some(session) = self
+                    .state
+                    .session
+                    .as_mut()
+                    .filter(|s| !s.role_is_controller)
+                {
+                    session.permissions = self.state.settings.host_permissions();
+                }
+                self.engine.send(Command::ApplySettings(Box::new(
+                    self.state.settings.clone(),
+                )));
             }
             Action::CopyMyId => match self.state.my_id {
                 Some(id) => {

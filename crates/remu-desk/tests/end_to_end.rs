@@ -160,20 +160,22 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
     );
 
     // --- the whole point: a real picture of the host's screen ---
-    let (width, height, bytes) = wait_for(
+    let (width, height) = wait_for(
         &controller,
         "a decoded video frame",
         SESSION_TIMEOUT,
         |u| match u {
-            Update::Frame {
-                width,
-                height,
-                rgba,
-            } => Some((*width, *height, rgba.len())),
+            Update::FrameReady { width, height } => Some((*width, *height)),
             _ => None,
         },
         &mut ctrl_seen,
     );
+    // The pixels travel through the frame slot, not the update queue.
+    let frame = controller
+        .take_frame()
+        .expect("a FrameReady leaves a frame in the slot");
+    assert_eq!((frame.width, frame.height), (width, height));
+    let bytes = frame.rgba.len();
     println!("decoded a {width}x{height} frame ({bytes} bytes)");
     assert!(width >= 320 && height >= 240, "implausible frame size");
     assert_eq!(
@@ -187,7 +189,7 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
     let deadline = Instant::now() + Duration::from_secs(10);
     while frames < 5 && Instant::now() < deadline {
         for update in controller.drain() {
-            if matches!(update, Update::Frame { .. }) {
+            if matches!(update, Update::FrameReady { .. }) {
                 frames += 1;
             }
         }
