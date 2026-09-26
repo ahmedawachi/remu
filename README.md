@@ -9,7 +9,7 @@ run.
 **No account. No service in the middle. No Electron.**
 
 [![ci](https://github.com/ahmedawachi/remu/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmedawachi/remu/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-378%20passing-34c878)](#tests)
+[![tests](https://img.shields.io/badge/tests-465%20passing-34c878)](#tests)
 [![platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2f7bff)](#platform-notes)
 [![rust](https://img.shields.io/badge/rust-1.85%2B-2f7bff?logo=rust&logoColor=white)](#requirements)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-2f7bff)](#license)
@@ -83,8 +83,9 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 | ✅ | **WebRTC transport** | Peer session, two data channels, streaming file transfer. |
 | ✅ | **Desk app** | Every screen; settings and the address book persist, secrets in the OS keychain. |
 | ✅ | **Runtime** | Capture → encode → send and receive → decode → present, wired both ways. |
-| 🚧 | **File transfer UI** | The engine and its tests are done; the picker is not connected to them yet. |
-| 🚧 | **Clipboard sync, session recording, multi-monitor switching** | Protocol support exists; the UI does not drive it yet. |
+| ✅ | **File transfer** | Both directions: a prompt on the receiving side, progress, cancel, drag and drop, verified by SHA-256 before the file is given its name. |
+| ✅ | **Clipboard sync** | Text, both directions, on the copies and pastes that ask for it. Each desk enforces its own setting. |
+| 🚧 | **Session recording, multi-monitor switching** | Protocol support exists; the UI does not drive it yet. |
 
 What this alpha label means in practice: the happy path works and is tested, but it has been run on
 one developer's machines, not across the messy variety of real networks. Expect to need a TURN
@@ -279,27 +280,30 @@ head-of-line blocked every mouse move behind it).
 ## Tests
 
 ```bash
-./scripts/check.sh              # format, lints, 378 tests, release build
-./scripts/check.sh --hardware   # also the 8 tests needing a real display and keyboard
+./scripts/check.sh              # format, lints, 465 tests, release build
+./scripts/check.sh --hardware   # also the 10 tests needing a real display, keyboard or clipboard
 ```
 
-378 tests, and the interesting ones are not unit tests of getters:
+465 tests, and the interesting ones are not unit tests of getters:
 
 - **One real session, end to end**, under `--hardware`: two engines, a real relay on an ephemeral
   port, real WebRTC, real capture, real H.264 — asserting a decoded frame arrives, that the stream
-  keeps going rather than delivering one keyframe and stalling, and that teardown reaches the peer.
+  keeps going rather than delivering one keyframe and stalling, that pasted text reaches the host's
+  clipboard, that a file crosses byte-identical in each direction, and that teardown reaches the
+  peer.
   It is the only test that can catch the layers disagreeing.
 
 - **19 relay integration tests** drive a real server on an ephemeral port with real WebSocket
   clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
-- **9 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching
+- **10 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching
   to the window bottom, the ID chip clipped against the frame — passed every assertion we had and
   were only visible in a picture. `UPDATE_SNAPSHOTS=1` to re-baseline.
 - **Codec tests assert exact BT.601 values** against an independent float reference, so the
   fixed-point matrices cannot be merely self-consistent, and check odd dimensions and padded strides.
-- **Hostile-peer tests**: path traversal, `..`, Windows device names, oversized frames, truncated
-  transfers, wrong digests, duplicate and out-of-order chunks.
+- **Hostile-peer tests**: path traversal, `..`, Windows device names, right-to-left overrides in
+  file names, oversized frames, truncated transfers, wrong digests, duplicate and out-of-order
+  chunks, reused transfer ids, answers for files never offered, and floods of offers.
 - Tests needing a display, a keyboard or a network are `#[ignore]`d and each says how to run it.
 
 ## Platform notes
@@ -320,8 +324,15 @@ Linux — so the app looks native and no proprietary font ships in the binary.
   existing `VideoEncoder` trait — that is why the trait exists.
 - **You supply TURN.** Only STUN is configured. Strict corporate NATs need a TURN server such as
   [coturn](https://github.com/coturn/coturn); set it in Settings.
-- **File transfer, clipboard sync, session recording and multi-monitor switching** have protocol
-  and engine support but are not driven by the UI yet.
+- **Session recording and multi-monitor switching** have protocol support but are not driven by the
+  UI yet.
+- **File transfer** has no size limit and no free-space check: the prompt shows the size, and a disk
+  that fills fails the transfer with the OS's own message. Folders are not sent, only files. Received
+  files carry no quarantine or Mark-of-the-Web flag. A crash mid-transfer can leave a hidden
+  `.remu-<id>.part` file in the download folder. On Linux the file picker needs an XDG desktop portal
+  or zenity; dragging files onto the window works without either.
+- **Clipboard sync is text only**, and only on a copy or paste made through the session — nothing
+  either user copies on their own crosses.
 - **No LAN discovery** and **no audio forwarding**.
 - **Wayland input injection is blocked** by the compositor. Capture works; control needs X11.
 

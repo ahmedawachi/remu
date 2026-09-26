@@ -86,7 +86,8 @@ pub struct SessionStats {
 pub enum TransferError {
     /// The receiving side has file transfer switched off.
     NotPermitted,
-    /// The receiving user declined this file.
+    /// The receiver declined this file: its user said no, or it already holds
+    /// as many open offers as it will take (see PROTOCOL.md §6).
     Declined,
     /// The file exceeds the receiver's size limit.
     TooLarge,
@@ -94,7 +95,16 @@ pub enum TransferError {
     WriteFailed,
     /// Bytes received did not match the sender's digest.
     ChecksumMismatch,
-    /// The sender abandoned the transfer.
+    /// The bytes did not match their announcement in some other way: more or
+    /// fewer than the declared size, or chunks out of sequence. Distinct from
+    /// [`ChecksumMismatch`](Self::ChecksumMismatch), which means the right
+    /// amount arrived and was wrong.
+    ///
+    /// Added without a protocol version bump: every build before it ignored
+    /// file messages altogether, so no deployed peer can meet a value it does
+    /// not know.
+    Malformed,
+    /// Either side abandoned the transfer.
     Cancelled,
 }
 
@@ -170,7 +180,17 @@ pub enum ControlMessage {
 /// A peer controls this string, so it is treated as hostile: path separators,
 /// parent-directory hops, NUL bytes, Windows reserved device names and leading
 /// dots are all removed. A name that reduces to nothing becomes `"download"`.
+///
+/// Bidirectional-text controls go too. They are not `char::is_control` — that
+/// covers only category Cc — yet a right-to-left override lets
+/// `invoice\u{202E}fdp.exe` read as `invoiceexe.pdf` in the prompt that asks
+/// the user whether to accept it, which makes the displayed name a lie told
+/// at exactly the moment it is being trusted.
 pub fn sanitize_filename(raw: &str) -> String {
+    const BIDI_CONTROLS: &[char] = &[
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ];
     const WINDOWS_RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -182,7 +202,11 @@ pub fn sanitize_filename(raw: &str) -> String {
 
     let cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'))
+        .filter(|c| {
+            !c.is_control()
+                && !BIDI_CONTROLS.contains(c)
+                && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0')
+        })
         .collect();
 
     // A name of only dots ("." / "..") is a directory reference, not a file.
@@ -352,6 +376,44 @@ mod tests {
             "evil.dll"
         );
         assert_eq!(sanitize_filename("a/b/c/report.pdf"), "report.pdf");
+    }
+
+    #[test]
+    fn a_right_to_left_override_cannot_disguise_the_extension() {
+        assert_eq!(
+            sanitize_filename("invoice\u{202E}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(
+            sanitize_filename("\u{2067}report\u{2069}.pdf\u{200F}"),
+            "report.pdf"
+        );
+        let only_controls: String = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(sanitize_filename(&only_controls), "download");
+    }
+
+    #[test]
+    fn every_transfer_error_is_spelled_on_the_wire_in_kebab_case() {
+        // Third-party clients match on these strings.
+        let cases = [
+            (TransferError::NotPermitted, "not-permitted"),
+            (TransferError::Declined, "declined"),
+            (TransferError::TooLarge, "too-large"),
+            (TransferError::WriteFailed, "write-failed"),
+            (TransferError::ChecksumMismatch, "checksum-mismatch"),
+            (TransferError::Malformed, "malformed"),
+            (TransferError::Cancelled, "cancelled"),
+        ];
+        for (reason, wire) in cases {
+            assert_eq!(serde_json::to_value(reason).unwrap(), wire, "{reason:?}");
+            let back: TransferError = serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, reason);
+        }
     }
 
     #[test]

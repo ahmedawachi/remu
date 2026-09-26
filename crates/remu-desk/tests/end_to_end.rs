@@ -17,10 +17,11 @@
 //! cargo test -p remu-desk --test end_to_end -- --ignored --nocapture
 //! ```
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use remu_desk::runtime::{Command, Runtime, Update};
-use remu_desk::state::LinkStatus;
+use remu_desk::state::{LinkStatus, TransferPhase};
 use remu_proto::{PeerId, Settings};
 use remu_relay::{Relay, RelayConfig};
 
@@ -56,13 +57,31 @@ fn wait_for<T>(
     }
 }
 
-fn settings_for(url: &str, alias: &str) -> Settings {
+fn settings_for(url: &str, alias: &str, downloads: &Path) -> Settings {
     Settings {
         relay_url: url.to_owned(),
         alias: alias.to_owned(),
         // Accept without a human: there is nobody to click the prompt.
         accept_policy: remu_proto::AcceptPolicy::Always,
+        download_dir: downloads.to_string_lossy().into_owned(),
         ..Settings::default()
+    }
+}
+
+/// A file that is not a whole number of chunks, so the last one is short.
+fn file_to_send(dir: &Path, name: &str, seed: u8) -> (PathBuf, Vec<u8>) {
+    let bytes: Vec<u8> = (0..3 * 16 * 1024 + 17)
+        .map(|n: u32| (n as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect();
+    let path = dir.join(name);
+    std::fs::write(&path, &bytes).expect("write a file to send");
+    (path, bytes)
+}
+
+fn transfer_phase<'a>(update: &'a Update, name: &str) -> Option<&'a TransferPhase> {
+    match update {
+        Update::Transfer(row) if row.name == name => Some(&row.phase),
+        _ => None,
     }
 }
 
@@ -94,8 +113,14 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
     });
 
     // --- two engines, as two people on two machines ---
-    let host = Runtime::start(settings_for(&url, "host"), || {});
-    let controller = Runtime::start(settings_for(&url, "controller"), || {});
+    let host_downloads = tempfile::tempdir().expect("the host's download folder");
+    let controller_downloads = tempfile::tempdir().expect("the controller's download folder");
+    let outbox = tempfile::tempdir().expect("files to send");
+    let host = Runtime::start(settings_for(&url, "host", host_downloads.path()), || {});
+    let controller = Runtime::start(
+        settings_for(&url, "controller", controller_downloads.path()),
+        || {},
+    );
 
     let mut host_seen = Vec::new();
     let mut ctrl_seen = Vec::new();
@@ -234,6 +259,89 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
         "the controller's paste text never reached the host's clipboard"
     );
     println!("clipboard text crossed from the controller to the host");
+
+    // --- a file, controller to host ---
+    // The host let this session in without asking, so it takes the file
+    // without asking too.
+    let (to_host, sent_bytes) = file_to_send(outbox.path(), "to-host.bin", 1);
+    controller.send(Command::SendFiles(vec![to_host]));
+    let saved = wait_for(
+        &host,
+        "the host to save the controller's file",
+        SESSION_TIMEOUT,
+        |u| match transfer_phase(u, "to-host.bin") {
+            Some(TransferPhase::Saved(path)) => Some(path.clone()),
+            Some(TransferPhase::Failed(why)) => panic!("the host failed the file: {why:?}"),
+            _ => None,
+        },
+        &mut host_seen,
+    );
+    assert!(
+        saved.starts_with(host_downloads.path()),
+        "{}",
+        saved.display()
+    );
+    assert_eq!(std::fs::read(&saved).expect("read it back"), sent_bytes);
+    wait_for(
+        &controller,
+        "the controller to report its file sent",
+        SESSION_TIMEOUT,
+        |u| match transfer_phase(u, "to-host.bin") {
+            Some(TransferPhase::Sent) => Some(()),
+            Some(TransferPhase::Failed(why)) => panic!("the controller failed the file: {why:?}"),
+            _ => None,
+        },
+        &mut ctrl_seen,
+    );
+    println!("a file crossed from the controller to the host");
+
+    // --- a file, host to controller ---
+    // The controller always asks.
+    let (to_controller, sent_bytes) = file_to_send(outbox.path(), "to-controller.bin", 2);
+    host.send(Command::SendFiles(vec![to_controller]));
+    let offered = wait_for(
+        &controller,
+        "the host's file to be offered to the controller",
+        SESSION_TIMEOUT,
+        |u| match u {
+            Update::Transfer(row)
+                if row.name == "to-controller.bin" && row.phase == TransferPhase::Offered =>
+            {
+                Some(row.transfer_id)
+            }
+            _ => None,
+        },
+        &mut ctrl_seen,
+    );
+    controller.send(Command::AcceptFile(offered));
+    let saved = wait_for(
+        &controller,
+        "the controller to save the host's file",
+        SESSION_TIMEOUT,
+        |u| match transfer_phase(u, "to-controller.bin") {
+            Some(TransferPhase::Saved(path)) => Some(path.clone()),
+            Some(TransferPhase::Failed(why)) => panic!("the controller failed the file: {why:?}"),
+            _ => None,
+        },
+        &mut ctrl_seen,
+    );
+    assert!(
+        saved.starts_with(controller_downloads.path()),
+        "{}",
+        saved.display()
+    );
+    assert_eq!(std::fs::read(&saved).expect("read it back"), sent_bytes);
+    wait_for(
+        &host,
+        "the host to report its file sent",
+        SESSION_TIMEOUT,
+        |u| match transfer_phase(u, "to-controller.bin") {
+            Some(TransferPhase::Sent) => Some(()),
+            _ => None,
+        },
+        &mut host_seen,
+    );
+    println!("a file crossed from the host to the controller, after the controller accepted it");
 
     // --- teardown ---
     controller.send(Command::EndSession);

@@ -28,7 +28,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         ui.columns(2, |cols| {
             identity(&mut cols[0], state, &mut draft);
             connection(&mut cols[0], state, &mut draft, out);
-            security(&mut cols[1], state, &mut draft);
+            security(&mut cols[1], state, &mut draft, out);
             permissions(&mut cols[1], state, out);
         });
 
@@ -40,7 +40,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             widgets::hint(
                 ui,
                 palette,
-                "Quality and permission changes apply to new sessions.",
+                "Quality changes apply to new sessions. Permission changes apply as soon as they are saved.",
             );
         });
     }
@@ -166,7 +166,12 @@ fn connection(
     ui.add_space(space::MD);
 }
 
-fn security(ui: &mut egui::Ui, state: &AppState, draft: &mut remu_proto::Settings) {
+fn security(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    draft: &mut remu_proto::Settings,
+    out: &mut Vec<Action>,
+) {
     let palette = &state.palette;
     widgets::card(palette).show(ui, |ui| {
         widgets::section_title(ui, palette, "Security");
@@ -226,11 +231,24 @@ fn security(ui: &mut egui::Ui, state: &AppState, draft: &mut remu_proto::Setting
 
         ui.add_space(space::SM);
         field_label(ui, state, "Save received files to");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.download_dir)
-                .id_salt("settings-download-dir")
-                .hint_text("Empty = the system download folder")
-                .desired_width(f32::INFINITY),
+        ui.horizontal(|ui| {
+            // Room kept for the button beside it, which sizes to its label.
+            const CHOOSE_WIDTH: f32 = 84.0;
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.download_dir)
+                    .id_salt("settings-download-dir")
+                    .hint_text("Empty = your Downloads folder")
+                    .desired_width((ui.available_width() - CHOOSE_WIDTH).max(80.0)),
+            );
+            if widgets::secondary_button(ui, palette, "Choose…", true).clicked() {
+                out.push(Action::ChooseDownloadDir);
+            }
+        });
+        widgets::hint(
+            ui,
+            palette,
+            "Files from the other desk are saved here once you accept them. A desk \
+             that let a session in without asking takes its files without asking too.",
         );
     });
     ui.add_space(space::MD);
@@ -340,6 +358,32 @@ mod tests {
         assert!(
             !out.iter().any(|a| matches!(a, Action::Edit(_))),
             "drawing alone must not look like an edit: {out:?}"
+        );
+    }
+
+    fn settings_harness(
+        state: AppState,
+    ) -> egui_kittest::Harness<'static, (AppState, Vec<Action>)> {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1100.0, 900.0))
+            .build_ui_state(
+                |ui, (state, out): &mut (AppState, Vec<Action>)| show(ui, state, out),
+                (state, Vec::new()),
+            )
+    }
+
+    #[test]
+    fn choosing_a_download_folder_asks_the_shell_for_a_picker() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = settings_harness(AppState::default());
+        harness.state_mut().1.clear();
+        harness.get_by_label("Choose…").click();
+        harness.run();
+        let out = &harness.state().1;
+        assert_eq!(
+            out,
+            &vec![Action::ChooseDownloadDir],
+            "and no edit: {out:?}"
         );
     }
 

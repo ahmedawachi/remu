@@ -14,7 +14,10 @@ use eframe::egui;
 use egui::{Align, Layout, Margin};
 
 use crate::runtime::{now_ms, Command, Runtime, Update};
-use crate::state::{Action, AppState, Edit, LinkStatus, Route, SessionUi, ToastKind};
+use crate::state::{
+    transfer_toast, Action, AppState, Edit, LinkStatus, Route, SessionUi, SidePanel, ToastKind,
+    TransferPhase,
+};
 use crate::store::Store;
 use crate::theme::{self, space, Palette};
 use crate::views;
@@ -197,6 +200,42 @@ impl DeskApp {
                         session.stats = Some(stats);
                     }
                 }
+                Update::Transfer(row) => {
+                    let Some(session) = self.state.session.as_mut() else {
+                        continue;
+                    };
+                    let Some(new) = session.apply_transfer(row.clone()) else {
+                        continue;
+                    };
+                    // The rows say it all when the panel is open; otherwise a
+                    // toast does, and an offer opens the panel if nothing else
+                    // is using the space.
+                    let panel_open = session.panel == SidePanel::Files;
+                    if row.phase == TransferPhase::Offered && session.panel == SidePanel::None {
+                        session.panel = SidePanel::Files;
+                    }
+                    if let Some((kind, text)) = transfer_toast(&row, new, &session.remote_label()) {
+                        if kind == ToastKind::Error || !panel_open {
+                            self.toast(kind, text);
+                        }
+                    }
+                }
+                Update::ChannelsOpen => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.channels_open = true;
+                    }
+                }
+                Update::DownloadDirPicked(path) => match path.to_str() {
+                    // Into the draft, like any other edit on the Settings page.
+                    Some(text) => {
+                        self.state.settings.download_dir = text.to_owned();
+                        self.toast(ToastKind::Info, "Folder chosen — save settings to keep it");
+                    }
+                    None => self.toast(
+                        ToastKind::Error,
+                        "That folder's name cannot be stored in the settings file; choose another",
+                    ),
+                },
                 Update::Toast { error, text } => self.toast(
                     if error {
                         ToastKind::Error
@@ -264,7 +303,7 @@ impl DeskApp {
         }
     }
 
-    fn apply(&mut self, ctx: &egui::Context, action: Action) {
+    fn apply(&mut self, ctx: &egui::Context, frame: &eframe::Frame, action: Action) {
         match action {
             Action::Navigate(route) => {
                 // Leaving a live session by navigating would strand it; the
@@ -393,12 +432,33 @@ impl DeskApp {
                 self.engine
                     .send(Command::ConnectRelay(Box::new(self.state.settings.clone())));
             }
+            // Both dialogs are built here, on the UI thread, because on macOS
+            // rfd opens the sheet as the future is created; the engine awaits
+            // them, so the window keeps drawing while they are open.
             Action::PickFiles => {
-                let picked = rfd::FileDialog::new().pick_files().unwrap_or_default();
-                if !picked.is_empty() {
-                    self.engine.send(Command::SendFiles(picked));
+                if !self.engine.dialog_open() {
+                    let dialog = rfd::AsyncFileDialog::new()
+                        .set_title("Send files")
+                        .set_parent(frame)
+                        .pick_files();
+                    self.engine.send_picked_files(dialog);
                 }
             }
+            Action::ChooseDownloadDir => {
+                if !self.engine.dialog_open() {
+                    let mut dialog = rfd::AsyncFileDialog::new()
+                        .set_title("Save received files to")
+                        .set_parent(frame);
+                    if let Ok(current) = crate::transfers::download_dir(&self.state.settings) {
+                        dialog = dialog.set_directory(current);
+                    }
+                    self.engine.pick_download_dir(dialog.pick_folder());
+                }
+            }
+            Action::SendFiles(paths) => self.engine.send(Command::SendFiles(paths)),
+            Action::AcceptFile(id) => self.engine.send(Command::AcceptFile(id)),
+            Action::DeclineFile(id) => self.engine.send(Command::DeclineFile(id)),
+            Action::CancelTransfer(id) => self.engine.send(Command::CancelTransfer(id)),
             Action::ToggleRecording => {
                 // Recording is not implemented; saying so beats a button that
                 // toggles a label and records nothing.
@@ -451,7 +511,7 @@ impl DeskApp {
 }
 
 impl eframe::App for DeskApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_engine(&ctx);
         let p = self.state.palette;
@@ -537,7 +597,7 @@ impl eframe::App for DeskApp {
         views::toasts::show(ui, &self.state, &mut out);
 
         for action in out {
-            self.apply(&ctx, action);
+            self.apply(&ctx, frame, action);
         }
 
         // A live toast has to tick away on its own; without this the last one

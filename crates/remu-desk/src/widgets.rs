@@ -55,6 +55,9 @@ fn button(ui: &mut Ui, label: &str, skin: ButtonSkin, enabled: bool) -> Response
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(desired, sense);
+    // Painted by hand, so it has to say what it is itself: screen readers,
+    // and the UI tests that find a button by its label, read this.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
 
     if ui.is_rect_visible(rect) {
         let (fill, fg, border) = if !enabled {

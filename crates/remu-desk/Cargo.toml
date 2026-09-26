@@ -44,4 +44,10 @@ winresource = { version = "0.1", default-features = false }
 remu-relay = { path = "../remu-relay" }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
+# The transfer tasks are tested against a real directory and a fake bulk
+# channel, which implements remu-session's trait the way it is declared.
+tempfile = "3"
+async-trait = "0.1"
+parking_lot = { workspace = true }
+sha2 = { workspace = true }
 egui_kittest = { version = "0.35.0", features = ["snapshot", "wgpu"] }

@@ -4172,6 +4172,7 @@ name = "remu-desk"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "async-trait",
  "bytes",
  "crossbeam-channel",
  "directories",
@@ -4179,6 +4180,7 @@ dependencies = [
  "egui",
  "egui_kittest",
  "keyring",
+ "parking_lot",
  "remu-capture",
  "remu-codec",
  "remu-input",
@@ -4188,6 +4190,8 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",

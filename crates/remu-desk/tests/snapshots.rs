@@ -218,6 +218,73 @@ fn incoming_request_prompt() {
     shoot("incoming_request", state);
 }
 
+/// The host's side of a session with the files panel open: one row for each
+/// state a row is usually seen in. The host draws a still card where the
+/// controller would draw the remote screen, so there is no spinner to catch
+/// mid-turn.
+#[test]
+fn session_with_the_files_panel_open() {
+    use remu_desk::state::{SessionUi, SidePanel, TransferFailure, TransferPhase, TransferRow};
+
+    let mut state = lived_in(Route::Session);
+    let mut session = SessionUi::new(
+        remu_proto::PeerId::new(987_654_321).expect("valid id"),
+        false,
+    );
+    session.remote_alias = Some("Reception PC".to_owned());
+    session.channels_open = true;
+    session.panel = SidePanel::Files;
+    session.permissions = state.settings.host_permissions();
+    let rows = [
+        (
+            "quarterly-report.pdf",
+            2_400_000,
+            2_400_000,
+            false,
+            TransferPhase::Saved("/Users/ahmed/Downloads/quarterly-report (2).pdf".into()),
+        ),
+        (
+            "screenshot.png",
+            860_000,
+            0,
+            true,
+            TransferPhase::Failed(TransferFailure::Peer(remu_proto::TransferError::Declined)),
+        ),
+        (
+            "install-log.txt",
+            40_960,
+            12_288,
+            false,
+            TransferPhase::Cancelled { by_peer: true },
+        ),
+        (
+            "site-survey.mov",
+            184_000_000,
+            61_500_000,
+            true,
+            TransferPhase::Active,
+        ),
+        ("invoice-0419.pdf", 91_233, 0, false, TransferPhase::Offered),
+    ];
+    session.transfers = rows
+        .into_iter()
+        .enumerate()
+        .map(
+            |(n, (name, size, transferred, outgoing, phase))| TransferRow {
+                transfer_id: uuid::Uuid::from_u128(n as u128 + 1),
+                name: name.to_owned(),
+                size,
+                transferred,
+                outgoing,
+                phase,
+            },
+        )
+        .collect();
+    state.session = Some(session);
+    state.link = remu_desk::state::LinkStatus::Connected;
+    shoot("session_files", state);
+}
+
 /// The narrowest supported window. Catches the negative-width panics and the
 /// squeezed two-column layouts that only appear when the user drags the frame in.
 #[test]

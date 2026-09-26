@@ -11,11 +11,12 @@
 //! character in the frame it was typed, because the view edits its own clone
 //! of the field before reporting it.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use remu_proto::{
     ConnectionRecord, DisplayInfo, HostPermissions, InputEvent, PeerId, SessionId, SessionStats,
-    Settings,
+    Settings, TransferError,
 };
 use uuid::Uuid;
 
@@ -168,6 +169,97 @@ pub struct ChatLine {
     pub at: u64,
 }
 
+/// Where a transfer stands, from this desk's side of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferPhase {
+    /// Outgoing, held back until fewer of this desk's files are waiting on
+    /// the other desk's answer.
+    Queued,
+    /// Outgoing, announced, waiting for the other desk to answer.
+    Waiting,
+    /// Incoming, waiting for this desk's user to accept or decline it.
+    Offered,
+    /// Accepted, and no bytes have moved yet.
+    Accepted,
+    /// Bytes are moving.
+    Active,
+    /// Outgoing: every byte, and the digest, are on their way. There is no
+    /// receipt in the protocol, so this is as far as a sender can know.
+    Sent,
+    /// Incoming: verified, and saved at this path.
+    Saved(PathBuf),
+    /// Incoming: this desk's user declined it.
+    Declined,
+    Cancelled {
+        by_peer: bool,
+    },
+    Failed(TransferFailure),
+}
+
+/// Why a transfer failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferFailure {
+    /// The other desk refused or abandoned it, for this reason.
+    Peer(TransferError),
+    /// It failed on this desk; the text says how, in words for the user.
+    Local(String),
+}
+
+impl TransferPhase {
+    /// How far along the phase is. A row only ever moves forward, because
+    /// progress and the final word come from different tasks and a late
+    /// progress report must not reopen a finished row.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Queued => 0,
+            Self::Waiting | Self::Offered => 1,
+            Self::Accepted => 2,
+            Self::Active => 3,
+            Self::Sent
+            | Self::Saved(_)
+            | Self::Declined
+            | Self::Cancelled { .. }
+            | Self::Failed(_) => 4,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.rank() == 4
+    }
+
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    /// Whether a row in this phase may be replaced by one in `next`.
+    ///
+    /// A finished row stays finished, with one exception: "sent" is only what
+    /// the sender knows, and the receiver can still report that the file
+    /// arrived damaged or that it stopped it.
+    fn may_become(&self, next: &TransferPhase) -> bool {
+        match self {
+            Self::Sent => matches!(next, Self::Failed(_) | Self::Cancelled { by_peer: true }),
+            finished if finished.is_terminal() => false,
+            _ => next.rank() >= self.rank(),
+        }
+    }
+}
+
+/// A refusal from the other desk, in words.
+pub fn peer_refusal_text(reason: TransferError) -> &'static str {
+    match reason {
+        TransferError::NotPermitted => "the other desk does not accept files",
+        TransferError::Declined => "declined by the other desk",
+        TransferError::TooLarge => "too large for the other desk",
+        TransferError::WriteFailed => "the other desk could not save it",
+        TransferError::ChecksumMismatch => "arrived damaged; the other desk discarded it",
+        TransferError::Malformed => {
+            "the other desk received something other than the file announced, and discarded it"
+        }
+        TransferError::Cancelled => "cancelled by the other desk",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferRow {
     pub transfer_id: Uuid,
@@ -175,10 +267,7 @@ pub struct TransferRow {
     pub size: u64,
     pub transferred: u64,
     pub outgoing: bool,
-    /// Human-readable progress word from the runtime ("sending", "done",
-    /// "declined"…). The UI shows it verbatim rather than inventing wording
-    /// for states only the transfer code knows about.
-    pub state: String,
+    pub phase: TransferPhase,
 }
 
 impl TransferRow {
@@ -189,6 +278,76 @@ impl TransferRow {
             return 1.0;
         }
         (self.transferred as f64 / self.size as f64).clamp(0.0, 1.0) as f32
+    }
+
+    /// The row's status, worded once here so the view never has to know what
+    /// each phase means.
+    pub fn status_text(&self) -> String {
+        match &self.phase {
+            TransferPhase::Queued => "queued".into(),
+            TransferPhase::Waiting => "waiting for the other desk to accept".into(),
+            TransferPhase::Offered => "wants to send you this file".into(),
+            TransferPhase::Accepted if self.outgoing => "accepted, waiting its turn".into(),
+            TransferPhase::Accepted => "accepted, waiting for data".into(),
+            TransferPhase::Active if self.outgoing => "sending".into(),
+            TransferPhase::Active => "receiving".into(),
+            TransferPhase::Sent => "sent".into(),
+            TransferPhase::Saved(path) => format!("saved as {}", file_name(path)),
+            TransferPhase::Declined => "declined".into(),
+            TransferPhase::Cancelled { by_peer: true } => "cancelled by the other desk".into(),
+            TransferPhase::Cancelled { by_peer: false } => "cancelled".into(),
+            TransferPhase::Failed(TransferFailure::Peer(reason)) => {
+                peer_refusal_text(*reason).into()
+            }
+            TransferPhase::Failed(TransferFailure::Local(why)) => why.clone(),
+        }
+    }
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// The toast a transfer's change of phase deserves, if any.
+///
+/// `new` is true when the row was not on screen before. Progress never
+/// toasts; a finished transfer, an offer and a failure do, because the files
+/// panel may well be closed when they happen.
+pub fn transfer_toast(row: &TransferRow, new: bool, remote: &str) -> Option<(ToastKind, String)> {
+    let name = &row.name;
+    match &row.phase {
+        TransferPhase::Offered if !row.outgoing => Some((
+            ToastKind::Info,
+            format!(
+                "{remote} wants to send you {name} ({}) — accept it under Files",
+                crate::widgets::format_bytes(row.size)
+            ),
+        )),
+        // A row that appears already accepted was taken without asking, in a
+        // session this desk accepted without asking either.
+        TransferPhase::Accepted if new && !row.outgoing => {
+            Some((ToastKind::Info, format!("Receiving {name} from {remote}")))
+        }
+        TransferPhase::Saved(path) => {
+            let folder = path
+                .parent()
+                .map_or_else(String::new, |p| p.display().to_string());
+            Some((
+                ToastKind::Ok,
+                format!("Saved {} in {folder}", file_name(path)),
+            ))
+        }
+        TransferPhase::Sent => Some((ToastKind::Ok, format!("Sent {name}"))),
+        TransferPhase::Failed(_) => {
+            Some((ToastKind::Error, format!("{name}: {}", row.status_text())))
+        }
+        TransferPhase::Cancelled { by_peer: true } => {
+            Some((ToastKind::Info, format!("{remote} cancelled {name}")))
+        }
+        _ => None,
     }
 }
 
@@ -213,6 +372,9 @@ pub struct SessionUi {
     pub panel: SidePanel,
     pub stats: Option<SessionStats>,
     pub permissions: HostPermissions,
+    /// Both data channels are up, so chat and files can be sent. The session
+    /// screen opens before this, while the link is still negotiating.
+    pub channels_open: bool,
     pub recording: bool,
     /// Latest decoded frame, already uploaded by the runtime. None until the
     /// first frame.
@@ -233,6 +395,7 @@ impl SessionUi {
             panel: SidePanel::None,
             stats: None,
             permissions: HostPermissions::default(),
+            channels_open: false,
             recording: false,
             frame: None,
         }
@@ -244,6 +407,41 @@ impl SessionUi {
             Some(alias) if !alias.is_empty() => alias.to_owned(),
             _ => self.remote.grouped(),
         }
+    }
+
+    /// Puts a transfer's latest row on screen, matched by id.
+    ///
+    /// Returns `Some(true)` for a row not seen before, `Some(false)` when an
+    /// existing row changed phase, and `None` when nothing worth telling the
+    /// user about happened — progress, or an update the row had moved past.
+    pub fn apply_transfer(&mut self, row: TransferRow) -> Option<bool> {
+        let Some(existing) = self
+            .transfers
+            .iter_mut()
+            .find(|r| r.transfer_id == row.transfer_id)
+        else {
+            self.transfers.push(row);
+            return Some(true);
+        };
+        if !existing.phase.may_become(&row.phase) {
+            return None;
+        }
+        let changed = existing.phase != row.phase;
+        // Progress never runs backwards, and a finished file is all there.
+        let transferred = match row.phase {
+            TransferPhase::Sent | TransferPhase::Saved(_) => row.size,
+            _ => existing.transferred.max(row.transferred),
+        };
+        *existing = TransferRow { transferred, ..row };
+        changed.then_some(false)
+    }
+
+    /// Offers waiting on this desk's user.
+    pub fn pending_offers(&self) -> usize {
+        self.transfers
+            .iter()
+            .filter(|r| !r.outgoing && r.phase == TransferPhase::Offered)
+            .count()
     }
 }
 
@@ -262,6 +460,7 @@ impl std::fmt::Debug for SessionUi {
             .field("panel", &self.panel)
             .field("stats", &self.stats)
             .field("permissions", &self.permissions)
+            .field("channels_open", &self.channels_open)
             .field("recording", &self.recording)
             .field("frame", &self.frame.as_ref().map(|(_, size)| *size))
             .finish()
@@ -402,6 +601,13 @@ pub enum Action {
     /// to take onto its clipboard first. Pushed ahead of the keystroke.
     ShareClipboard(String),
     PickFiles,
+    /// Files dropped onto the session window.
+    SendFiles(Vec<PathBuf>),
+    AcceptFile(Uuid),
+    DeclineFile(Uuid),
+    CancelTransfer(Uuid),
+    /// Choose the folder received files are saved to.
+    ChooseDownloadDir,
     SwitchDisplay(String),
     ToggleRecording,
     ToggleFullscreen,
@@ -536,7 +742,7 @@ mod tests {
             size: 0,
             transferred: 0,
             outgoing: true,
-            state: "done".into(),
+            phase: TransferPhase::Sent,
         };
         assert_eq!(row.fraction(), 1.0);
     }
@@ -549,9 +755,185 @@ mod tests {
             size: 100,
             transferred: 10_000,
             outgoing: false,
-            state: "receiving".into(),
+            phase: TransferPhase::Active,
         };
         assert_eq!(row.fraction(), 1.0);
+    }
+
+    fn transfer(id: u128, name: &str, outgoing: bool, phase: TransferPhase) -> TransferRow {
+        TransferRow {
+            transfer_id: Uuid::from_u128(id),
+            name: name.into(),
+            size: 1_000,
+            transferred: 0,
+            outgoing,
+            phase,
+        }
+    }
+
+    #[test]
+    fn a_late_progress_update_never_reopens_a_finished_transfer() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        let saved = TransferPhase::Saved(PathBuf::from("/tmp/photo.jpg"));
+        session.apply_transfer(transfer(1, "photo.jpg", false, TransferPhase::Active));
+        assert_eq!(
+            session.apply_transfer(transfer(1, "photo.jpg", false, saved.clone())),
+            Some(false)
+        );
+        assert_eq!(
+            session.apply_transfer(transfer(1, "photo.jpg", false, TransferPhase::Active)),
+            None
+        );
+        assert_eq!(session.transfers[0].phase, saved);
+        assert_eq!(
+            session.transfers[0].transferred, 1_000,
+            "a saved file is all there"
+        );
+    }
+
+    #[test]
+    fn progress_cannot_move_a_transfer_back_to_waiting() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        session.apply_transfer(transfer(1, "a.bin", true, TransferPhase::Waiting));
+        assert_eq!(
+            session.apply_transfer(transfer(1, "a.bin", true, TransferPhase::Active)),
+            Some(false)
+        );
+        assert_eq!(
+            session.apply_transfer(transfer(1, "a.bin", true, TransferPhase::Waiting)),
+            None
+        );
+        assert_eq!(session.transfers[0].phase, TransferPhase::Active);
+    }
+
+    #[test]
+    fn progress_never_runs_backwards_on_screen() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        let mut row = transfer(1, "a.bin", true, TransferPhase::Active);
+        row.transferred = 600;
+        session.apply_transfer(row);
+        // A cancel is reported without a byte count.
+        let cancelled = transfer(
+            1,
+            "a.bin",
+            true,
+            TransferPhase::Cancelled { by_peer: false },
+        );
+        session.apply_transfer(cancelled);
+        assert_eq!(session.transfers[0].transferred, 600);
+    }
+
+    #[test]
+    fn a_sent_file_can_still_be_failed_by_the_receiver_but_nothing_else_reopens_it() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        session.apply_transfer(transfer(1, "a.bin", true, TransferPhase::Sent));
+        let damaged = TransferPhase::Failed(TransferFailure::Peer(TransferError::ChecksumMismatch));
+        assert_eq!(
+            session.apply_transfer(transfer(1, "a.bin", true, damaged.clone())),
+            Some(false)
+        );
+        assert_eq!(session.transfers[0].phase, damaged);
+        assert_eq!(
+            session.apply_transfer(transfer(1, "a.bin", true, TransferPhase::Sent)),
+            None,
+            "a failure is final"
+        );
+
+        session.apply_transfer(transfer(2, "b.bin", true, TransferPhase::Sent));
+        assert_eq!(
+            session.apply_transfer(transfer(2, "b.bin", true, TransferPhase::Active)),
+            None
+        );
+    }
+
+    #[test]
+    fn rows_are_matched_by_transfer_id_not_by_name() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        session.apply_transfer(transfer(1, "report.pdf", true, TransferPhase::Waiting));
+        assert_eq!(
+            session.apply_transfer(transfer(2, "report.pdf", true, TransferPhase::Waiting)),
+            Some(true)
+        );
+        session.apply_transfer(transfer(2, "report.pdf", true, TransferPhase::Active));
+        assert_eq!(session.transfers.len(), 2);
+        assert_eq!(session.transfers[0].phase, TransferPhase::Waiting);
+        assert_eq!(session.transfers[1].phase, TransferPhase::Active);
+    }
+
+    #[test]
+    fn only_offers_from_the_other_desk_count_as_waiting_on_this_user() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        session.apply_transfer(transfer(1, "in.txt", false, TransferPhase::Offered));
+        session.apply_transfer(transfer(2, "out.txt", true, TransferPhase::Waiting));
+        session.apply_transfer(transfer(3, "done.txt", false, TransferPhase::Declined));
+        assert_eq!(session.pending_offers(), 1);
+    }
+
+    #[test]
+    fn an_incoming_offer_toasts_who_is_sending_what_and_its_progress_does_not() {
+        let offer = transfer(1, "budget.xlsx", false, TransferPhase::Offered);
+        let (kind, text) = transfer_toast(&offer, true, "Reception PC").expect("an offer toasts");
+        assert_eq!(kind, ToastKind::Info);
+        assert!(text.contains("Reception PC"), "{text}");
+        assert!(text.contains("budget.xlsx"), "{text}");
+        assert!(
+            text.contains(&crate::widgets::format_bytes(1_000)),
+            "{text}"
+        );
+
+        let moving = transfer(1, "budget.xlsx", false, TransferPhase::Active);
+        assert_eq!(transfer_toast(&moving, false, "Reception PC"), None);
+
+        let failed = transfer(
+            1,
+            "budget.xlsx",
+            true,
+            TransferPhase::Failed(TransferFailure::Local("No space left on device".into())),
+        );
+        let (kind, text) =
+            transfer_toast(&failed, false, "Reception PC").expect("a failure toasts");
+        assert_eq!(kind, ToastKind::Error);
+        assert!(text.contains("No space left on device"), "{text}");
+    }
+
+    #[test]
+    fn a_refusal_from_the_peer_is_worded_by_its_reason_not_its_debug_name() {
+        let row = transfer(
+            1,
+            "a.bin",
+            true,
+            TransferPhase::Failed(TransferFailure::Peer(TransferError::NotPermitted)),
+        );
+        assert_eq!(row.status_text(), "the other desk does not accept files");
+
+        let all = [
+            TransferError::NotPermitted,
+            TransferError::Declined,
+            TransferError::TooLarge,
+            TransferError::WriteFailed,
+            TransferError::ChecksumMismatch,
+            TransferError::Malformed,
+            TransferError::Cancelled,
+        ];
+        let texts: std::collections::HashSet<_> =
+            all.iter().map(|r| peer_refusal_text(*r)).collect();
+        assert_eq!(texts.len(), all.len(), "two reasons read the same");
+        for reason in all {
+            let text = peer_refusal_text(reason);
+            assert!(!text.is_empty());
+            assert!(!text.contains(&format!("{reason:?}")), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_saved_row_names_the_file_it_was_saved_as_not_the_one_offered() {
+        let row = transfer(
+            1,
+            "photo.jpg",
+            false,
+            TransferPhase::Saved(PathBuf::from("/home/ana/Downloads/photo (2).jpg")),
+        );
+        assert_eq!(row.status_text(), "saved as photo (2).jpg");
     }
 
     #[test]

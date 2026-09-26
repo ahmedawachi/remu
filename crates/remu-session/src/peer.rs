@@ -351,9 +351,14 @@ impl Shared {
     /// a frame that does not fit is dropped and counted into
     /// [`SessionStats::dropped_frames`], because a decoder recovers from a
     /// missing frame and the alternative is unbounded memory. Everything else —
-    /// control messages, bulk chunks, ICE, state changes — is carried: this
-    /// awaits room, which back-pressures the one pump task that produced the
-    /// event rather than the transport as a whole, and never the video path.
+    /// control messages, bulk chunks, ICE, state changes — is carried.
+    ///
+    /// How it is carried depends on where the event comes from. Control
+    /// messages and bulk chunks are raised by a data channel's own pump task,
+    /// so they await room: that holds up only the one channel that produced
+    /// them, and keeps them in order. Events raised in a callback webrtc awaits
+    /// inline — ICE candidates, connection states — and the channels-open
+    /// notice must never wait, and take the overflow path below instead.
     ///
     /// [`SessionEvent::Closed`] is the exception to the exception: it is
     /// terminal and must arrive, but [`PeerSession::close`] may be called from
@@ -373,6 +378,17 @@ impl Shared {
                     tracing::debug!("session event receiver is gone; dropping event");
                 }
             },
+            // Raised only from a data channel's pump task, never from a webrtc
+            // callback, so awaiting room back-pressures that one channel and
+            // nothing else. And they must not take the overflow path below:
+            // an event handed to a task of its own can overtake the one before
+            // it, which turns a file's chunks into one the receiver rightly
+            // refuses, or a key release into one that lands before its press.
+            SessionEvent::BulkChunk { .. } | SessionEvent::Control(_) => {
+                if self.events.send(event).await.is_err() {
+                    tracing::debug!("session event receiver is gone; dropping an event");
+                }
+            }
             SessionEvent::Closed { .. } => match self.events.try_send(event) {
                 Ok(()) | Err(TrySendError::Closed(_)) => {}
                 Err(TrySendError::Full(event)) => {
@@ -1430,6 +1446,102 @@ mod tests {
         };
         let shed = shared.dropped_frames.load(Ordering::Relaxed) as u32;
         assert_eq!(stats.dropped_frames.saturating_add(shed), 9);
+    }
+
+    // Multi-threaded, as the app's engine is: on one thread spawned tasks
+    // happen to run in the order they were spawned, which hid the bug.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bulk_chunks_arrive_in_order_even_when_the_queue_is_full() {
+        // A full queue used to hand each overflowing chunk to a task of its
+        // own, and tasks on different workers do not run in the order they
+        // were spawned: the file arrived out of sequence and the receiver
+        // refused it.
+        const CHUNKS: u64 = 2_000;
+        let (tx, mut rx) = mpsc::channel(1);
+        let shared = Arc::new(Shared::new(tx));
+        let id = Uuid::new_v4();
+
+        let pump = Arc::clone(&shared);
+        let producer = tokio::spawn(async move {
+            for seq in 0..CHUNKS {
+                pump.emit(SessionEvent::BulkChunk {
+                    transfer_id: id,
+                    seq,
+                    payload: Bytes::from(vec![seq as u8; 8]),
+                })
+                .await;
+            }
+        });
+
+        for want in 0..CHUNKS {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a chunk arrives")
+                .expect("the channel is open");
+            match event {
+                SessionEvent::BulkChunk { seq, .. } => assert_eq!(seq, want, "out of order"),
+                other => panic!("unexpected event {other:?}"),
+            }
+            // A slow consumer, so the producer keeps finding the queue full.
+            tokio::task::yield_now().await;
+        }
+        producer.await.expect("the pump finished");
+    }
+
+    /// Control messages and file chunks share one queue and are produced by
+    /// two pumps; each stream has to stay in its own order however full the
+    /// queue gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn control_messages_keep_their_order_when_the_queue_is_full() {
+        const MESSAGES: u64 = 1_000;
+        let (tx, mut rx) = mpsc::channel(1);
+        let shared = Arc::new(Shared::new(tx));
+        let id = Uuid::new_v4();
+
+        let control = Arc::clone(&shared);
+        let controls = tokio::spawn(async move {
+            for n in 0..MESSAGES {
+                control
+                    .emit(SessionEvent::Control(ControlMessage::Chat {
+                        text: n.to_string(),
+                        at: n,
+                    }))
+                    .await;
+            }
+        });
+        let bulk = Arc::clone(&shared);
+        let chunks = tokio::spawn(async move {
+            for seq in 0..MESSAGES {
+                bulk.emit(SessionEvent::BulkChunk {
+                    transfer_id: id,
+                    seq,
+                    payload: Bytes::from_static(&[0]),
+                })
+                .await;
+            }
+        });
+
+        let (mut next_chat, mut next_chunk) = (0, 0);
+        while next_chat < MESSAGES || next_chunk < MESSAGES {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("an event arrives")
+                .expect("the channel is open");
+            match event {
+                SessionEvent::Control(ControlMessage::Chat { at, .. }) => {
+                    assert_eq!(at, next_chat, "control messages out of order");
+                    next_chat += 1;
+                }
+                SessionEvent::BulkChunk { seq, .. } => {
+                    assert_eq!(seq, next_chunk, "chunks out of order");
+                    next_chunk += 1;
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+            tokio::task::yield_now().await;
+        }
+        controls.await.expect("the control pump finished");
+        chunks.await.expect("the bulk pump finished");
     }
 
     /// Video is the only class allowed to vanish. A control message waits for

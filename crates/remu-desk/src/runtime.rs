@@ -15,21 +15,27 @@
 //! Frames move by channel and are *moved*, never shared, so no frame is ever
 //! behind a mutex on the hot path.
 
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, Sender};
 use remu_proto::{
     auth, ClientToServer, ControlMessage, DisplayInfo, HostPermissions, InputEvent, PeerId,
     RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats, Settings,
+    TransferError,
 };
 use remu_session::peer::{ConnState, IceConfig, PeerSession, Role, SessionEvent};
-use remu_session::{RelayClient, RelayEvent};
+use remu_session::transfer::{FileReceiver, FileSender};
+use remu_session::{RelayClient, RelayEvent, SessionError};
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
-use crate::state::LinkStatus;
+use crate::state::{LinkStatus, TransferFailure, TransferPhase, TransferRow};
+use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Transfers};
 
 /// Frames the decoder may fall behind before we start dropping.
 ///
@@ -37,8 +43,13 @@ use crate::state::LinkStatus;
 /// only thing a deep queue buys is latency the user feels as lag.
 const FRAME_QUEUE: usize = 2;
 
-/// Updates buffered for the UI thread between repaints.
-const UPDATE_QUEUE: usize = 256;
+/// How many of each kind of droppable update may wait for the UI at once.
+/// See [`Emitter::send`]. Indexed by [`Shed`].
+///
+/// One frame notice and one stats report are all that is ever worth having:
+/// the frame is in the [`FrameSlot`] and a newer notice would point at the
+/// same one, and stats are replaced every second.
+const SHED_BUDGETS: [usize; 4] = [1, 1, 256, 1024];
 
 /// Something the UI asks the engine to do.
 #[derive(Debug)]
@@ -65,7 +76,11 @@ pub enum Command {
     /// Controller side: text to put on the host's clipboard ahead of the paste
     /// keystroke that follows it.
     ShareClipboard(String),
+    /// Files to send, from the picker or dropped on the window.
     SendFiles(Vec<PathBuf>),
+    AcceptFile(Uuid),
+    DeclineFile(Uuid),
+    CancelTransfer(Uuid),
     SwitchDisplay(String),
     RemoteInput(InputEvent),
     Shutdown,
@@ -108,6 +123,12 @@ pub enum Update {
         text: String,
         at: u64,
     },
+    /// A file transfer's row, replacing any earlier one with the same id.
+    Transfer(TransferRow),
+    /// Both data channels are up: chat and files can be sent.
+    ChannelsOpen,
+    /// The folder picker returned; the settings draft should take it.
+    DownloadDirPicked(PathBuf),
     Stats(SessionStats),
     Toast {
         error: bool,
@@ -143,9 +164,73 @@ impl std::fmt::Debug for Update {
                 write!(f, "Displays({} available, active={active})", displays.len())
             }
             Update::Chat { text, .. } => write!(f, "Chat({} chars)", text.chars().count()),
+            Update::Transfer(row) => write!(
+                f,
+                "Transfer({}, {:?}, {}/{})",
+                row.transfer_id, row.phase, row.transferred, row.size
+            ),
+            Update::ChannelsOpen => write!(f, "ChannelsOpen"),
+            Update::DownloadDirPicked(path) => write!(f, "DownloadDirPicked({})", path.display()),
             Update::Stats(stats) => write!(f, "Stats({:.0} fps)", stats.fps),
             Update::Toast { error, text } => write!(f, "Toast(error={error}, {text:?})"),
         }
+    }
+}
+
+/// The kinds of update that may be dropped when the UI falls behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shed {
+    Frame = 0,
+    Stats = 1,
+    Progress = 2,
+    Other = 3,
+}
+
+impl Update {
+    /// Which budget this update counts against, or `None` for one that must
+    /// arrive: a session starting or ending, an offer, a finished transfer.
+    fn shed(&self) -> Option<Shed> {
+        match self {
+            Update::FrameReady { .. } => Some(Shed::Frame),
+            Update::Stats(_) => Some(Shed::Stats),
+            Update::Transfer(row) if row.phase == TransferPhase::Active => Some(Shed::Progress),
+            Update::Chat { .. }
+            | Update::Toast { .. }
+            | Update::Displays { .. }
+            | Update::Permissions(_) => Some(Shed::Other),
+            Update::Link(_)
+            | Update::MyId(_)
+            | Update::Incoming { .. }
+            | Update::IncomingWithdrawn
+            | Update::SessionStarted { .. }
+            | Update::SessionEnded(_)
+            | Update::Transfer(_)
+            | Update::ChannelsOpen
+            | Update::DownloadDirPicked(_) => None,
+        }
+    }
+}
+
+/// Droppable updates waiting in the queue, per [`Shed`] kind.
+#[derive(Debug, Default)]
+struct ShedCounts([AtomicUsize; 4]);
+
+impl ShedCounts {
+    /// Counts one more waiting update of this kind, unless its budget is
+    /// spent.
+    fn admit(&self, kind: Shed, budgets: &[usize; 4]) -> bool {
+        let count = &self.0[kind as usize];
+        if count.fetch_add(1, Ordering::AcqRel) >= budgets[kind as usize] {
+            count.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    /// The UI took one off the queue.
+    fn taken(&self, kind: Shed) {
+        let _ = self.0[kind as usize]
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
     }
 }
 
@@ -196,8 +281,12 @@ impl FrameSlot {
 pub struct Runtime {
     commands: mpsc::UnboundedSender<Command>,
     updates: Receiver<Update>,
+    shed: Arc<ShedCounts>,
+    emitter: Emitter,
     frames: Arc<FrameSlot>,
-    _tokio: tokio::runtime::Runtime,
+    /// A file dialog is open, so another is not stacked on top of it.
+    dialog_open: Arc<AtomicBool>,
+    tokio: tokio::runtime::Runtime,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -210,7 +299,7 @@ impl Runtime {
     /// Starts the engine and immediately connects to the configured relay.
     pub fn start(settings: Settings, repaint: impl Fn() + Send + Sync + 'static) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (update_tx, update_rx) = crossbeam_channel::bounded(UPDATE_QUEUE);
+        let (update_tx, update_rx) = crossbeam_channel::unbounded();
 
         let tokio = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -218,18 +307,29 @@ impl Runtime {
             .build()
             .expect("the tokio runtime is built once, at startup");
 
+        let shed = Arc::new(ShedCounts::default());
         let emitter = Emitter {
             tx: update_tx,
+            shed: Arc::clone(&shed),
+            budgets: SHED_BUDGETS,
             repaint: Arc::new(repaint),
         };
         let frames = Arc::new(FrameSlot::default());
-        tokio.spawn(drive(settings, cmd_rx, emitter, Arc::clone(&frames)));
+        tokio.spawn(drive(
+            settings,
+            cmd_rx,
+            emitter.clone(),
+            Arc::clone(&frames),
+        ));
 
         Self {
             commands: cmd_tx,
             updates: update_rx,
+            shed,
+            emitter,
             frames,
-            _tokio: tokio,
+            dialog_open: Arc::new(AtomicBool::new(false)),
+            tokio,
         }
     }
 
@@ -241,7 +341,67 @@ impl Runtime {
 
     /// Everything that has happened since the last call. Never blocks.
     pub fn drain(&self) -> impl Iterator<Item = Update> + '_ {
-        self.updates.try_iter()
+        self.updates.try_iter().inspect(|update| {
+            if let Some(kind) = update.shed() {
+                self.shed.taken(kind);
+            }
+        })
+    }
+
+    /// Whether a file dialog this runtime is waiting on is still open.
+    pub fn dialog_open(&self) -> bool {
+        self.dialog_open.load(Ordering::Acquire)
+    }
+
+    /// Sends whatever files the user picks in `dialog`.
+    ///
+    /// The dialog is built by the caller, on the UI thread: on macOS rfd
+    /// starts the sheet when it creates the future, and that has to happen
+    /// there. It is awaited here instead, so the window keeps drawing — and
+    /// the session keeps moving — while it is open.
+    pub fn send_picked_files(
+        &self,
+        dialog: impl Future<Output = Option<Vec<rfd::FileHandle>>> + Send + 'static,
+    ) {
+        let commands = self.commands.clone();
+        self.await_dialog(dialog, move |files| {
+            let paths: Vec<PathBuf> = files.into_iter().flatten().map(PathBuf::from).collect();
+            if !paths.is_empty() {
+                let _ = commands.send(Command::SendFiles(paths));
+            }
+        });
+    }
+
+    /// Hands the folder the user picks in `dialog` back to the UI, as
+    /// [`Update::DownloadDirPicked`]. See [`send_picked_files`](Self::send_picked_files).
+    pub fn pick_download_dir(
+        &self,
+        dialog: impl Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+    ) {
+        let ui = self.emitter.clone();
+        self.await_dialog(dialog, move |folder| {
+            if let Some(folder) = folder {
+                ui.send(Update::DownloadDirPicked(folder.into()));
+            }
+        });
+    }
+
+    fn await_dialog<T: Send + 'static>(
+        &self,
+        dialog: impl Future<Output = T> + Send + 'static,
+        then: impl FnOnce(T) + Send + 'static,
+    ) {
+        self.dialog_open.store(true, Ordering::Release);
+        let open = Arc::clone(&self.dialog_open);
+        let repaint = Arc::clone(&self.emitter.repaint);
+        self.tokio.spawn(async move {
+            let picked = dialog.await;
+            open.store(false, Ordering::Release);
+            then(picked);
+            // A dialog closed with nothing picked changes nothing else, and
+            // the window has to hear that it may offer the dialog again.
+            repaint();
+        });
     }
 
     /// The newest decoded frame, if one arrived since the last call.
@@ -260,22 +420,33 @@ impl Drop for Runtime {
 #[derive(Clone)]
 struct Emitter {
     tx: Sender<Update>,
+    shed: Arc<ShedCounts>,
+    budgets: [usize; 4],
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Emitter {
-    /// Drops the update rather than blocking when the UI is behind.
+    /// Queues an update for the UI and wakes it. Never blocks: blocking here
+    /// would stall the WebRTC task, and the peer would see the link die.
     ///
-    /// Blocking here would stall the WebRTC task, which is far worse than a
-    /// skipped frame: the transport would stop reading the socket and the peer
-    /// would see the link die.
+    /// The queue is one FIFO, so updates arrive in the order they happened,
+    /// and only the kinds that are safe to lose are bounded — see
+    /// [`Update::shed`]. The UI can stop draining at any time; a minimised
+    /// window stops repainting. At sixty frame notices a second, the single
+    /// bounded queue this replaced filled in four seconds and then dropped
+    /// everything after, including the one update saying a file had arrived
+    /// or was waiting to be accepted. What is left unbounded is bounded by
+    /// what produces it: the offer limits in [`crate::transfers`], and the
+    /// session lifecycle.
     fn send(&self, update: Update) {
-        match self.tx.try_send(update) {
-            Ok(()) => (self.repaint)(),
-            Err(TrySendError::Full(dropped)) => {
-                tracing::debug!(?dropped, "UI is behind; dropping an update")
+        if let Some(kind) = update.shed() {
+            if !self.shed.admit(kind, &self.budgets) {
+                tracing::trace!(?update, "UI is behind; dropping an update");
+                return;
             }
-            Err(TrySendError::Disconnected(_)) => {}
+        }
+        if self.tx.send(update).is_ok() {
+            (self.repaint)();
         }
     }
 
@@ -305,6 +476,13 @@ struct Active {
     /// Set once a clipboard failure has been reported, so a machine with no
     /// clipboard says so once per session rather than on every copy.
     clipboard_reported: bool,
+    /// Both data channels are up.
+    channels_open: bool,
+    /// Host side: this session began without asking this desk's user — an
+    /// unattended password, or "accept everything" — so incoming files are
+    /// taken without asking either. There may be nobody there to answer.
+    auto_accept_files: bool,
+    transfers: Transfers,
 }
 
 impl Active {
@@ -324,6 +502,9 @@ impl Active {
             remote_permissions: HostPermissions::default(),
             clipboard_guard: EchoGuard::default(),
             clipboard_reported: false,
+            channels_open: false,
+            auto_accept_files: false,
+            transfers: Transfers::new(),
         }
     }
 
@@ -363,6 +544,8 @@ async fn drive(
     // never sent to the next one.
     let (copied_tx, mut copied_rx) =
         mpsc::unbounded_channel::<(SessionId, Result<Option<String>, ClipboardError>)>();
+    // Transfer tasks report here when their bytes are done moving.
+    let (transfer_tx, mut transfer_rx) = mpsc::unbounded_channel::<TransferDone>();
 
     // Per-session channel, recreated for each session.
     let (mut session_tx, mut session_rx) = mpsc::channel::<SessionEvent>(64);
@@ -505,12 +688,20 @@ async fn drive(
                                 .await;
                         }
                     }
-                    Command::SendFiles(paths) => {
-                        if active.is_some() {
-                            // The transfer engine exists in remu-session; wiring the
-                            // picker to it is the next change, and saying so beats a
-                            // button that silently does nothing.
-                            ui.toast(true, format!("File transfer is not wired yet ({} file(s))", paths.len()));
+                    Command::SendFiles(paths) => send_files(active.as_mut(), paths, &ui).await,
+                    Command::AcceptFile(id) => {
+                        if let Some(a) = active.as_mut() {
+                            accept_file(a, id, &settings, &ui, &transfer_tx).await;
+                        }
+                    }
+                    Command::DeclineFile(id) => {
+                        if let Some(a) = active.as_mut() {
+                            decline_file(a, id, &ui).await;
+                        }
+                    }
+                    Command::CancelTransfer(id) => {
+                        if let Some(a) = active.as_mut() {
+                            cancel_transfer(a, id, &ui).await;
                         }
                     }
                 }
@@ -558,14 +749,20 @@ async fn drive(
                         _ => {}
                     },
                     SessionEvent::ChannelsOpen => {
-                        if let Some(a) = active.as_ref() {
+                        if let Some(a) = active.as_mut() {
+                            a.channels_open = true;
+                            ui.send(Update::ChannelsOpen);
                             on_channels_open(a, &settings, &ui).await;
                         }
                     }
-                    SessionEvent::Control(msg) => {
-                        handle_control(msg, &settings, active.as_mut(), &ui, &clipboard, &copied_tx)
-                            .await;
-                    }
+                    SessionEvent::Control(msg) => match active.as_mut() {
+                        Some(a) if is_file_message(&msg) => {
+                            on_file_control(msg, &settings, a, &ui, &transfer_tx).await;
+                        }
+                        other => {
+                            handle_control(msg, &settings, other, &ui, &clipboard, &copied_tx).await;
+                        }
+                    },
                     SessionEvent::VideoFrame { data, .. } => {
                         if let Some(tx) = active.as_ref().and_then(|a| a.decode_tx.as_ref()) {
                             // try_send, not send: a decoder that has fallen
@@ -576,7 +773,18 @@ async fn drive(
                             }
                         }
                     }
-                    SessionEvent::BulkChunk { .. } => {}
+                    SessionEvent::BulkChunk { transfer_id, seq, payload } => {
+                        match active.as_ref().and_then(|a| a.transfers.inbox(transfer_id)) {
+                            // Awaited: the writer never waits on this loop, so
+                            // a full inbox is back-pressure on the sender, not
+                            // a deadlock. See `transfers::INBOX_CHUNKS`.
+                            Some(inbox) => {
+                                let _ = inbox.send(Inbound::Chunk { seq, payload }).await;
+                            }
+                            // Unknown, not yet accepted, or already over.
+                            None => tracing::trace!(%transfer_id, "dropping a chunk for no accepted transfer"),
+                        }
+                    }
                     SessionEvent::Closed { reason } => {
                         if let Some(a) = active.take() {
                             stop_session(&a).await;
@@ -587,6 +795,14 @@ async fn drive(
                         // cannot be mistaken for the next one's.
                         (session_tx, session_rx) = mpsc::channel(64);
                     }
+                }
+            }
+
+            Some(done) = transfer_rx.recv() => {
+                // A task from a session that has since ended finds its id on
+                // no session's books, and changes nothing.
+                if let Some(a) = active.as_mut() {
+                    finish_transfer(a, done, &ui).await;
                 }
             }
 
@@ -758,7 +974,8 @@ async fn handle_relay_message(
             };
             if auto {
                 match begin_host(&waiting, settings, session_tx, relay, ui).await {
-                    Ok(a) => {
+                    Ok(mut a) => {
+                        a.auto_accept_files = true;
                         ui.send(Update::SessionStarted {
                             remote: a.remote,
                             alias: from_alias,
@@ -1208,14 +1425,460 @@ async fn handle_control(
             ui.send(Update::Permissions(permissions))
         }
         ControlMessage::Permissions(_) => {}
-        ControlMessage::CursorPos { .. }
-        | ControlMessage::SwitchDisplay { .. }
-        | ControlMessage::FileMeta { .. }
+        ControlMessage::CursorPos { .. } | ControlMessage::SwitchDisplay { .. } => {}
+        // Routed to `on_file_control` before this is reached.
+        ControlMessage::FileMeta { .. }
         | ControlMessage::FileAccept { .. }
         | ControlMessage::FileRefuse { .. }
         | ControlMessage::FileEnd { .. }
         | ControlMessage::FileCancel { .. } => {}
     }
+}
+
+fn is_file_message(msg: &ControlMessage) -> bool {
+    matches!(
+        msg,
+        ControlMessage::FileMeta { .. }
+            | ControlMessage::FileAccept { .. }
+            | ControlMessage::FileRefuse { .. }
+            | ControlMessage::FileEnd { .. }
+            | ControlMessage::FileCancel { .. }
+    )
+}
+
+/// Where a transfer task's progress rows go.
+fn transfer_progress(ui: &Emitter) -> impl FnMut(TransferRow) + Send + 'static {
+    let ui = ui.clone();
+    move |row| ui.send(Update::Transfer(row))
+}
+
+fn failed_here(why: String) -> TransferPhase {
+    TransferPhase::Failed(TransferFailure::Local(why))
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// Takes files to send and announces as many as the window allows.
+async fn send_files(active: Option<&mut Active>, paths: Vec<PathBuf>, ui: &Emitter) {
+    let Some(active) = active else {
+        ui.toast(true, "Connect to a desk first to send files");
+        return;
+    };
+    if !active.channels_open {
+        ui.toast(
+            true,
+            "The session is still connecting — try again in a moment",
+        );
+        return;
+    }
+    // Only a controller is told what the other side allows; a host sending to
+    // a controller finds out from the answer.
+    if active.controller && !active.remote_permissions.files {
+        ui.toast(true, "The other desk has file transfer switched off");
+        return;
+    }
+    for path in paths {
+        match FileSender::open(&path).await {
+            Ok(sender) => ui.send(Update::Transfer(active.transfers.queue(sender))),
+            Err(err) => ui.toast(
+                true,
+                format!(
+                    "Could not send {}: {}",
+                    display_name(&path),
+                    transfers::failure_text(&err)
+                ),
+            ),
+        }
+    }
+    announce(active, ui).await;
+}
+
+/// Announces queued files while the window has room.
+async fn announce(active: &mut Active, ui: &Emitter) {
+    for (meta, row) in active.transfers.announce_ready() {
+        match active.peer.send_control(&meta).await {
+            Ok(()) => ui.send(Update::Transfer(row)),
+            Err(err) => {
+                active.transfers.end(row.transfer_id);
+                let phase = failed_here(transfers::failure_text(&err));
+                ui.send(Update::Transfer(TransferRow { phase, ..row }));
+            }
+        }
+    }
+}
+
+/// Answers the other desk's file messages. Each side enforces its own
+/// settings, and a message about a transfer that is not live — or not live in
+/// the direction the message implies — changes nothing.
+async fn on_file_control(
+    msg: ControlMessage,
+    settings: &Settings,
+    active: &mut Active,
+    ui: &Emitter,
+    done: &mpsc::UnboundedSender<TransferDone>,
+) {
+    match msg {
+        ControlMessage::FileMeta {
+            transfer_id,
+            name,
+            size,
+            ..
+        } => match active
+            .transfers
+            .offer(transfer_id, &name, size, settings.allow_files)
+        {
+            OfferVerdict::Ignore => {
+                tracing::debug!(%transfer_id, "ignoring a file offer that reuses a transfer id");
+            }
+            OfferVerdict::Refuse(reason) => {
+                let _ = active
+                    .peer
+                    .send_control(&ControlMessage::FileRefuse {
+                        transfer_id,
+                        reason,
+                    })
+                    .await;
+                if reason == TransferError::NotPermitted && active.transfers.first_refusal() {
+                    ui.toast(
+                        false,
+                        "Refused a file from the other desk: receiving files is switched off in Settings",
+                    );
+                }
+            }
+            OfferVerdict::Prompt if active.auto_accept_files => {
+                accept_file(active, transfer_id, settings, ui, done).await;
+            }
+            OfferVerdict::Prompt => {
+                if let Some(row) = active.transfers.offered_row(transfer_id) {
+                    ui.send(Update::Transfer(row));
+                }
+            }
+        },
+        ControlMessage::FileAccept { transfer_id } => {
+            let Some((sender, cancel)) = active.transfers.accepted(transfer_id) else {
+                return;
+            };
+            ui.send(Update::Transfer(transfers::row(
+                transfer_id,
+                sender.name(),
+                sender.size(),
+                0,
+                true,
+                TransferPhase::Accepted,
+            )));
+            tokio::spawn(transfers::send_file(
+                sender,
+                cancel,
+                Arc::clone(&active.peer),
+                active.transfers.gate(),
+                transfer_progress(ui),
+                done.clone(),
+            ));
+        }
+        ControlMessage::FileRefuse {
+            transfer_id,
+            reason,
+        } => {
+            if !active.transfers.is_outgoing(transfer_id) {
+                return;
+            }
+            if let Some(ended) = active.transfers.end(transfer_id) {
+                let refused = TransferPhase::Failed(TransferFailure::Peer(reason));
+                ui.send(ended_row(transfer_id, &ended, refused));
+            }
+            announce(active, ui).await;
+        }
+        ControlMessage::FileEnd {
+            transfer_id,
+            sha256,
+        } => {
+            if let Some(inbox) = active.transfers.inbox(transfer_id) {
+                let _ = inbox.send(Inbound::End { sha256 }).await;
+            }
+        }
+        ControlMessage::FileCancel {
+            transfer_id,
+            reason,
+        } => {
+            let phase = if reason == TransferError::Cancelled {
+                TransferPhase::Cancelled { by_peer: true }
+            } else {
+                TransferPhase::Failed(TransferFailure::Peer(reason))
+            };
+            if let Some(ended) = active.transfers.end(transfer_id) {
+                ui.send(ended_row(transfer_id, &ended, phase));
+            } else if let Some((name, size)) = active.transfers.take_sent(transfer_id) {
+                // Every byte had left: the receiver is saying it could not keep
+                // the file, and the row that says "sent" has to say so too.
+                ui.send(Update::Transfer(transfers::row(
+                    transfer_id,
+                    &name,
+                    size,
+                    size,
+                    true,
+                    phase,
+                )));
+            }
+            announce(active, ui).await;
+        }
+        _ => {}
+    }
+}
+
+fn ended_row(transfer_id: Uuid, ended: &transfers::Ended, phase: TransferPhase) -> Update {
+    Update::Transfer(transfers::row(
+        transfer_id,
+        &ended.name,
+        ended.size,
+        0,
+        ended.outgoing,
+        phase,
+    ))
+}
+
+/// Accepts an offer: opens the file it will be written to, starts the task
+/// writing it, then tells the sender to go ahead — in that order, so the
+/// first chunk has somewhere to land.
+async fn accept_file(
+    active: &mut Active,
+    transfer_id: Uuid,
+    settings: &Settings,
+    ui: &Emitter,
+    done: &mpsc::UnboundedSender<TransferDone>,
+) {
+    let Some((name, size)) = active.transfers.take_offer(transfer_id) else {
+        return;
+    };
+    let failed = |why: String| {
+        Update::Transfer(transfers::row(
+            transfer_id,
+            &name,
+            size,
+            0,
+            false,
+            failed_here(why),
+        ))
+    };
+    let refuse = |reason| ControlMessage::FileRefuse {
+        transfer_id,
+        reason,
+    };
+
+    // Checked again, not only when the offer arrived: the setting may have
+    // been switched off since.
+    if !settings.allow_files {
+        let _ = active
+            .peer
+            .send_control(&refuse(TransferError::NotPermitted))
+            .await;
+        ui.send(failed("receiving files is switched off in Settings".into()));
+        return;
+    }
+    let dir = match transfers::download_dir(settings) {
+        Ok(dir) => dir,
+        Err(err) => {
+            let _ = active
+                .peer
+                .send_control(&refuse(TransferError::WriteFailed))
+                .await;
+            ui.send(failed(err.to_string()));
+            return;
+        }
+    };
+    let file = match FileReceiver::create(&dir, transfer_id, &name, size).await {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = active
+                .peer
+                .send_control(&refuse(TransferError::WriteFailed))
+                .await;
+            ui.send(failed(format!(
+                "could not save to {}: {}",
+                dir.display(),
+                transfers::failure_text(&err)
+            )));
+            return;
+        }
+    };
+
+    let (inbox, rx) = mpsc::channel(transfers::INBOX_CHUNKS);
+    active
+        .transfers
+        .begin_receiving(transfer_id, name.clone(), size, inbox);
+    tokio::spawn(transfers::receive_file(
+        file,
+        rx,
+        transfers::FINISH_GRACE,
+        transfer_progress(ui),
+        done.clone(),
+    ));
+    match active
+        .peer
+        .send_control(&ControlMessage::FileAccept { transfer_id })
+        .await
+    {
+        Ok(()) => ui.send(Update::Transfer(transfers::row(
+            transfer_id,
+            &name,
+            size,
+            0,
+            false,
+            TransferPhase::Accepted,
+        ))),
+        Err(err) => {
+            // Dropping the inbox stops the writer and removes its file.
+            active.transfers.end(transfer_id);
+            ui.send(failed(transfers::failure_text(&err)));
+        }
+    }
+}
+
+async fn decline_file(active: &mut Active, transfer_id: Uuid, ui: &Emitter) {
+    let Some((name, size)) = active.transfers.take_offer(transfer_id) else {
+        return;
+    };
+    let _ = active
+        .peer
+        .send_control(&ControlMessage::FileRefuse {
+            transfer_id,
+            reason: TransferError::Declined,
+        })
+        .await;
+    ui.send(Update::Transfer(transfers::row(
+        transfer_id,
+        &name,
+        size,
+        0,
+        false,
+        TransferPhase::Declined,
+    )));
+}
+
+/// This desk's user stopped a transfer, in either direction.
+async fn cancel_transfer(active: &mut Active, transfer_id: Uuid, ui: &Emitter) {
+    let Some(ended) = active.transfers.end(transfer_id) else {
+        return;
+    };
+    let cancelled = TransferPhase::Cancelled { by_peer: false };
+    let (tell, phase) = match (ended.outgoing, ended.stage) {
+        // The other desk never heard of it.
+        (true, EndedStage::NotAnnounced) => (None, cancelled),
+        // An offer this desk had not answered: cancelling it is declining it.
+        (false, EndedStage::AwaitingAnswer) => (
+            Some(ControlMessage::FileRefuse {
+                transfer_id,
+                reason: TransferError::Declined,
+            }),
+            TransferPhase::Declined,
+        ),
+        _ => (
+            Some(ControlMessage::FileCancel {
+                transfer_id,
+                reason: TransferError::Cancelled,
+            }),
+            cancelled,
+        ),
+    };
+    if let Some(message) = tell {
+        let _ = active.peer.send_control(&message).await;
+    }
+    ui.send(ended_row(transfer_id, &ended, phase));
+    announce(active, ui).await;
+}
+
+/// A transfer task finished moving bytes.
+async fn finish_transfer(active: &mut Active, done: TransferDone, ui: &Emitter) {
+    match done {
+        TransferDone::Streamed {
+            transfer_id,
+            result,
+        } => match result {
+            Ok(file_end) => {
+                let Some((name, size)) = active.transfers.stream_done(transfer_id) else {
+                    return;
+                };
+                let phase = match active.peer.send_control(&file_end).await {
+                    Ok(()) => {
+                        active.transfers.mark_sent(transfer_id, name.clone(), size);
+                        TransferPhase::Sent
+                    }
+                    Err(err) => failed_here(transfers::failure_text(&err)),
+                };
+                ui.send(Update::Transfer(transfers::row(
+                    transfer_id,
+                    &name,
+                    size,
+                    size,
+                    true,
+                    phase,
+                )));
+            }
+            // Whoever cancelled it has already said so.
+            Err(SessionError::TransferCancelled { .. }) => {}
+            Err(err) => {
+                let Some((name, size)) = active.transfers.stream_done(transfer_id) else {
+                    return;
+                };
+                // The receiver holds a partial file it should throw away
+                // rather than wait on.
+                let _ = active
+                    .peer
+                    .send_control(&ControlMessage::FileCancel {
+                        transfer_id,
+                        reason: TransferError::Cancelled,
+                    })
+                    .await;
+                ui.send(Update::Transfer(transfers::row(
+                    transfer_id,
+                    &name,
+                    size,
+                    0,
+                    true,
+                    failed_here(transfers::failure_text(&err)),
+                )));
+            }
+        },
+        TransferDone::Received {
+            transfer_id,
+            result,
+        } => {
+            let Some(ended) = active.transfers.end(transfer_id) else {
+                return;
+            };
+            let phase = match result {
+                Ok(path) => TransferPhase::Saved(path),
+                Err(err) => {
+                    let _ = active
+                        .peer
+                        .send_control(&ControlMessage::FileCancel {
+                            transfer_id,
+                            reason: transfers::wire_reason(&err),
+                        })
+                        .await;
+                    failed_here(transfers::failure_text(&err))
+                }
+            };
+            let transferred = if matches!(phase, TransferPhase::Saved(_)) {
+                ended.size
+            } else {
+                0
+            };
+            ui.send(Update::Transfer(transfers::row(
+                transfer_id,
+                &ended.name,
+                ended.size,
+                transferred,
+                false,
+                phase,
+            )));
+        }
+    }
+    announce(active, ui).await;
 }
 
 /// Injects one event on the shared injector.
@@ -1259,6 +1922,9 @@ async fn stop_session(active: &Active) {
     if let Some(stop) = active.capture_stop.as_ref() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // Outgoing streams stop on their tokens; incoming writers stop when their
+    // inboxes are dropped with the session, and remove their partial files.
+    active.transfers.shutdown();
     // A controller that walks away mid-keystroke would otherwise leave the
     // modifier held on the host.
     if active.controller {
@@ -1307,19 +1973,144 @@ mod tests {
         assert!(ice_config(&settings).turn.is_some());
     }
 
-    #[test]
-    fn an_emitter_drops_updates_instead_of_blocking_a_full_queue() {
-        let (tx, rx) = crossbeam_channel::bounded(2);
+    fn emitter(budgets: [usize; 4]) -> (Emitter, Receiver<Update>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
         let emitter = Emitter {
             tx,
+            shed: Arc::new(ShedCounts::default()),
+            budgets,
             repaint: Arc::new(|| {}),
         };
+        (emitter, rx)
+    }
+
+    /// What `Runtime::drain` does with each update it hands out.
+    fn drain(emitter: &Emitter, rx: &Receiver<Update>) -> Vec<Update> {
+        rx.try_iter()
+            .inspect(|u| {
+                if let Some(kind) = u.shed() {
+                    emitter.shed.taken(kind);
+                }
+            })
+            .collect()
+    }
+
+    fn saved_row() -> TransferRow {
+        transfers::row(
+            Uuid::from_u128(7),
+            "photo.jpg",
+            10,
+            10,
+            false,
+            TransferPhase::Saved(PathBuf::from("/tmp/photo.jpg")),
+        )
+    }
+
+    #[test]
+    fn an_emitter_sheds_droppable_updates_past_their_budget_instead_of_growing() {
+        let (emitter, rx) = emitter([2, 2, 2, 2]);
         for _ in 0..50 {
-            emitter.send(Update::Link(LinkStatus::Ready));
+            emitter.send(Update::FrameReady {
+                width: 1,
+                height: 1,
+            });
         }
-        // Whatever fits is kept; the rest is discarded rather than stalling the
-        // transport behind a UI that is not repainting.
         assert_eq!(rx.len(), 2);
+    }
+
+    #[test]
+    fn a_finished_transfer_gets_through_a_queue_full_of_frame_notices() {
+        let (emitter, rx) = emitter(SHED_BUDGETS);
+        for _ in 0..10_000 {
+            emitter.send(Update::FrameReady {
+                width: 1,
+                height: 1,
+            });
+            emitter.send(Update::Stats(SessionStats {
+                fps: 60.0,
+                bitrate_kbps: 4_000,
+                rtt_ms: 12,
+                dropped_frames: 0,
+            }));
+        }
+        emitter.send(Update::Transfer(saved_row()));
+        emitter.send(Update::SessionEnded("the peer hung up".into()));
+
+        let got = drain(&emitter, &rx);
+        assert_eq!(
+            got.len(),
+            4,
+            "one frame notice, one stats, then the two that matter"
+        );
+        assert!(matches!(got[0], Update::FrameReady { .. }));
+        assert!(matches!(got[1], Update::Stats(_)));
+        assert!(matches!(&got[2], Update::Transfer(r) if r == &saved_row()));
+        assert!(matches!(got[3], Update::SessionEnded(_)), "and in order");
+    }
+
+    #[test]
+    fn frame_notices_cannot_starve_chat_or_progress() {
+        let (emitter, rx) = emitter(SHED_BUDGETS);
+        for _ in 0..1_000 {
+            emitter.send(Update::FrameReady {
+                width: 1,
+                height: 1,
+            });
+        }
+        emitter.send(Update::Chat {
+            text: "still here".into(),
+            at: 0,
+        });
+        let progress = TransferRow {
+            phase: TransferPhase::Active,
+            ..saved_row()
+        };
+        emitter.send(Update::Transfer(progress));
+        let got = drain(&emitter, &rx);
+        assert!(got.iter().any(|u| matches!(u, Update::Chat { .. })));
+        assert!(got.iter().any(|u| matches!(u, Update::Transfer(_))));
+    }
+
+    #[test]
+    fn draining_droppable_updates_frees_their_budget() {
+        let (emitter, rx) = emitter(SHED_BUDGETS);
+        let frame = || Update::FrameReady {
+            width: 1,
+            height: 1,
+        };
+        emitter.send(frame());
+        emitter.send(frame());
+        assert_eq!(drain(&emitter, &rx).len(), 1);
+        emitter.send(frame());
+        assert_eq!(
+            drain(&emitter, &rx).len(),
+            1,
+            "room again once the UI took one"
+        );
+    }
+
+    #[test]
+    fn only_progress_is_droppable_among_transfer_rows() {
+        let mut row = saved_row();
+        for phase in [
+            TransferPhase::Offered,
+            TransferPhase::Waiting,
+            TransferPhase::Accepted,
+            TransferPhase::Sent,
+            TransferPhase::Declined,
+            TransferPhase::Cancelled { by_peer: true },
+            failed_here("disk full".into()),
+        ] {
+            row.phase = phase;
+            assert_eq!(
+                Update::Transfer(row.clone()).shed(),
+                None,
+                "{:?}",
+                row.phase
+            );
+        }
+        row.phase = TransferPhase::Active;
+        assert_eq!(Update::Transfer(row).shed(), Some(Shed::Progress));
     }
 
     #[test]

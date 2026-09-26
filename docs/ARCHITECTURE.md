@@ -92,6 +92,12 @@ The predecessor used one channel for everything. Because it was ordered, a file 
 head-of-line blocked every mouse move behind it and the remote cursor froze. Splitting the streams
 means a transfer can saturate the link while the session stays responsive.
 
+That holds without qualification for sending. Receiving has one: webrtc-rs applies receive
+back-pressure per association, not per stream, so a receiver whose disk cannot keep up with the link
+slows `remu.ctrl` along with `remu.bulk`. Each incoming file is written by a task of its own, behind
+a bounded inbox, so the loop reading both channels only waits when the disk is genuinely slower than
+the network — and then it slows the sender rather than filling memory.
+
 ## Session lifecycle
 
 ```

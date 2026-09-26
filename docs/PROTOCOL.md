@@ -155,7 +155,7 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | `file-meta` | either | Announces an incoming file. |
 | `file-accept` / `file-refuse` | either | Answer to `file-meta`. |
 | `file-end` | either | Final chunk sent; carries the SHA-256. |
-| `file-cancel` | either | Abandon a transfer. |
+| `file-cancel` | either | Abandon a transfer, or report that a received one could not be kept. |
 
 `permissions` is sent as soon as the channel opens and again on every change, so the controller can
 grey out what will not work instead of having its input silently dropped.
@@ -163,6 +163,25 @@ grey out what will not work instead of having its input silently dropped.
 A serialized control message is at most 64 KiB (`MAX_CONTROL_MESSAGE_BYTES`), the SCTP message size
 webrtc-rs negotiates by default. Senders refuse larger messages rather than let the transport fail
 them; the size is the JSON's, after escaping, not the payload's.
+
+`file-end` travels on this channel and the file's bytes on `remu.bulk`, and the two are ordered
+separately: `file-end` can, and routinely does, arrive before the last chunks. A receiver holds it
+until the declared size is in; see [the transfer, step by step](#the-transfer-step-by-step).
+
+`file-refuse` and `file-cancel` carry a `reason`:
+
+| Reason | Meaning |
+|---|---|
+| `not-permitted` | The receiver has file transfer switched off. |
+| `declined` | The receiver's user said no, or it already holds as many open offers as it takes. |
+| `too-large` | Over the receiver's size limit. Remu itself sets none, and never sends it. |
+| `write-failed` | The receiver could not create or write the file — a full disk, a missing folder. |
+| `checksum-mismatch` | The right number of bytes arrived, and they do not hash to the digest in `file-end`. |
+| `malformed` | The bytes did not match their announcement: more or fewer than the declared size, or chunks out of sequence. |
+| `cancelled` | Either side abandoned the transfer. |
+
+`malformed` was added without a version bump: no build before it exchanged file messages at all, so
+no deployed peer can meet a value it does not know.
 
 ### Clipboard
 
@@ -208,13 +227,41 @@ ordered, a large file head-of-line blocked every mouse move queued behind it and
 visibly froze. Two SCTP streams means a transfer can saturate the link while the session stays
 responsive.
 
+The two are not fully independent on the receiving side. webrtc-rs applies receive back-pressure to
+the whole association, so a receiver whose disk is slower than the link slows `remu.ctrl` too. Remu
+keeps disk writes off the loop that reads both channels, which keeps that to the rare disk slower
+than the network.
+
+### The transfer, step by step
+
+1. The sender announces the file with `file-meta`. Remu keeps at most 8 of its files announced and
+   unfinished at once; the rest wait, queued, and are announced as earlier ones finish.
+2. The receiver answers `file-accept` or `file-refuse`. Remu asks its user — except on a host whose
+   session began without asking (an unattended password, or "accept everything"), where there may
+   be nobody to ask, and the file is accepted straight away. It declines offers beyond 16 open at
+   once or 256 in one session.
+3. No chunk is sent before `file-accept`. A receiver drops, unwritten, any chunk for a transfer that
+   is unknown, not yet accepted, or already over.
+4. After the last chunk the sender sends `file-end` with the SHA-256 of every byte it sent. The
+   receiver finishes once it has both the digest and the declared size, waiting up to 30 seconds
+   after the last thing that arrived; past that the transfer fails as `malformed`.
+5. A receiver that cannot keep a file after the last byte — a digest that does not match, a disk that
+   fills — says so with `file-cancel` and the reason. There is no receipt for success: a sender
+   knows every byte left, not that the file landed.
+
+Files stream one at a time, in the order they were accepted. `mime` is always
+`application/octet-stream`, and receivers ignore it: the file's name decides how it is opened.
+
 ### Receiving files safely
 
 The sending peer controls the filename, so the receiver treats it as hostile. `sanitize_filename`
-reduces it to a single path component and strips control characters, shell-hostile punctuation,
-leading dots and Windows reserved device names; a name that reduces to nothing becomes `download`.
-Chunks stream straight to a temp file — never accumulated in memory — the SHA-256 from `file-end` is
-verified, and only then is the file renamed into place, never over an existing one.
+reduces it to a single path component and strips control characters, bidirectional-text controls
+(a right-to-left override would let `invoice\u{202E}fdp.exe` display as `invoiceexe.pdf` in the prompt), shell-hostile
+punctuation, leading dots and Windows reserved device names; a name that reduces to nothing becomes
+`download`. Chunks stream straight to a temp file — never accumulated in memory — the SHA-256 from
+`file-end` is verified, and only then is the file renamed into place, never over an existing one.
+Only regular files are sent: a folder, pipe, socket or device is refused before anything is
+announced.
 
 ---
 

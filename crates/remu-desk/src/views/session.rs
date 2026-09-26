@@ -11,8 +11,8 @@ use egui::{
 };
 use remu_proto::InputEvent;
 
-use crate::state::{Action, AppState, Edit, SessionUi, SidePanel};
-use crate::theme::{radius, space, StatusTone};
+use crate::state::{Action, AppState, Edit, SessionUi, SidePanel, TransferPhase, TransferRow};
+use crate::theme::{radius, space, Palette, StatusTone};
 use crate::widgets;
 
 const TOOLBAR_HEIGHT: f32 = 34.0;
@@ -26,6 +26,19 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         });
         return;
     };
+
+    // Files dropped anywhere on the window are for the other desk. Whether
+    // they can go is the engine's call, and its answer says why not.
+    let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect()
+    });
+    if !dropped.is_empty() {
+        out.push(Action::SendFiles(dropped));
+    }
 
     let full = ui.available_rect_before_wrap();
     let panel_gutter = if session.panel == SidePanel::None {
@@ -44,6 +57,9 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                 let (stage, response) = ui
                     .allocate_exact_size(vec2(stage_width, stage_height), Sense::click_and_drag());
                 let picture = paint_stage(ui, state, session, stage);
+                if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+                    drop_overlay(ui, &state.palette, session, stage);
+                }
                 if session.role_is_controller {
                     let response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
                     forward_input(ui, session, stage, picture, &response, out);
@@ -98,6 +114,42 @@ fn paint_stage(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, stage: 
         Color32::WHITE,
     );
     picture
+}
+
+/// Shown while files are dragged over the window: what dropping them will do.
+fn drop_overlay(ui: &egui::Ui, palette: &Palette, session: &SessionUi, stage: Rect) {
+    ui.painter().rect(
+        stage,
+        CornerRadius::same(radius::MD),
+        palette.accent_soft.gamma_multiply(0.9),
+        Stroke::new(2.0, palette.accent),
+        StrokeKind::Inside,
+    );
+    let note = match can_send_files(session) {
+        Ok(()) => format!("Drop to send to {}", session.remote_label()),
+        Err(why) => why.to_owned(),
+    };
+    widgets::centered_note(
+        ui,
+        palette,
+        Rect::from_center_size(stage.center(), vec2(stage.width(), 20.0)),
+        &note,
+    );
+}
+
+/// Whether this desk can send files now, and if not, why not.
+///
+/// A controller knows what the host allows. A host sending to its controller
+/// finds out from the answer, since each side decides for itself what it
+/// takes.
+fn can_send_files(session: &SessionUi) -> Result<(), &'static str> {
+    if !session.channels_open {
+        return Err("Available once the session has finished connecting.");
+    }
+    if session.role_is_controller && !session.permissions.files {
+        return Err("The other desk has file transfer switched off.");
+    }
+    Ok(())
 }
 
 /// What the controller sees before the first frame arrives.
@@ -318,7 +370,13 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
             if widgets::danger_button(ui, palette, "End", true).clicked() {
                 end_session(session, out);
             }
-            panel_toggle(ui, state, session, SidePanel::Files, "Files", out);
+            // An offer waiting on this user is counted on the toggle, so it is
+            // not missed while the chat has the side of the window.
+            let files = match session.pending_offers() {
+                0 => "Files".to_owned(),
+                n => format!("Files · {n}"),
+            };
+            panel_toggle(ui, state, session, SidePanel::Files, &files, out);
             panel_toggle(ui, state, session, SidePanel::Chat, "Chat", out);
 
             if session.role_is_controller {
@@ -477,18 +535,15 @@ fn files_panel(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &m
             ui.set_min_height(ui.available_height());
             widgets::section_title(ui, palette, "File transfer");
 
-            let allowed = session.permissions.files;
-            if widgets::secondary_button(ui, palette, "Send files…", allowed).clicked() {
+            let sendable = can_send_files(session);
+            if widgets::secondary_button(ui, palette, "Send files…", sendable.is_ok()).clicked() {
                 out.push(Action::PickFiles);
             }
-            if allowed {
-                widgets::hint(ui, palette, "Drag and drop files into this window to send.");
-            } else {
-                ui.label(
-                    egui::RichText::new("The other end has file transfer switched off.")
-                        .size(12.0)
-                        .color(palette.warning),
-                );
+            match sendable {
+                Ok(()) => widgets::hint(ui, palette, "Or drop files onto this window."),
+                Err(why) => {
+                    ui.label(egui::RichText::new(why).size(12.0).color(palette.warning));
+                }
             }
 
             ui.add_space(space::SM);
@@ -496,47 +551,118 @@ fn files_panel(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &m
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if session.transfers.is_empty() {
-                        widgets::hint(ui, palette, "No transfers.");
+                        widgets::hint(ui, palette, "No transfers yet.");
                     }
-                    for transfer in &session.transfers {
-                        widgets::subtle_card(palette).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} {}",
-                                    if transfer.outgoing { "📤" } else { "📥" },
-                                    transfer.name
-                                ))
-                                .size(12.0),
-                            );
-                            ui.add(
-                                egui::ProgressBar::new(transfer.fraction())
-                                    .desired_height(4.0)
-                                    .fill(palette.accent)
-                                    .corner_radius(CornerRadius::same(radius::SM)),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} / {} · {}",
-                                    widgets::format_bytes(transfer.transferred),
-                                    widgets::format_bytes(transfer.size),
-                                    transfer.state
-                                ))
-                                .size(11.0)
-                                .color(palette.fg_muted),
-                            );
-                        });
+                    // Newest first, so an offer that just arrived is on top.
+                    for row in session.transfers.iter().rev() {
+                        transfer_row(ui, palette, row, out);
                         ui.add_space(space::XS);
                     }
                 });
         });
 }
 
+fn transfer_row(ui: &mut egui::Ui, palette: &Palette, row: &TransferRow, out: &mut Vec<Action>) {
+    widgets::subtle_card(palette).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let arrow = if row.outgoing { "↑" } else { "↓" };
+        ui.label(egui::RichText::new(format!("{arrow}  {}", row.name)).size(12.0))
+            .on_hover_text(if row.outgoing {
+                "Sending to the other desk"
+            } else {
+                "From the other desk"
+            });
+
+        let failed = row.phase.is_failure();
+        // Until bytes can move there is no progress to show, only a size.
+        let moved = row.transferred > 0
+            || matches!(
+                row.phase,
+                TransferPhase::Accepted
+                    | TransferPhase::Active
+                    | TransferPhase::Sent
+                    | TransferPhase::Saved(_)
+            );
+        if moved {
+            ui.add(
+                egui::ProgressBar::new(row.fraction())
+                    .desired_height(4.0)
+                    .fill(if failed {
+                        palette.danger
+                    } else {
+                        palette.accent
+                    })
+                    .corner_radius(CornerRadius::same(radius::SM)),
+            );
+        }
+        let size = if moved {
+            format!(
+                "{} / {}",
+                widgets::format_bytes(row.transferred),
+                widgets::format_bytes(row.size)
+            )
+        } else {
+            widgets::format_bytes(row.size)
+        };
+        let status = ui.label(
+            egui::RichText::new(format!("{size} · {}", row.status_text()))
+                .size(11.0)
+                .color(if failed {
+                    palette.danger
+                } else {
+                    palette.fg_muted
+                }),
+        );
+        if let TransferPhase::Saved(path) = &row.phase {
+            status.on_hover_text(path.display().to_string());
+        }
+
+        let actions = row_actions(row);
+        if !actions.is_empty() {
+            ui.add_space(space::XS);
+            ui.horizontal(|ui| {
+                for (label, action) in actions {
+                    // Accept is the one answer worth drawing the eye to; a
+                    // primary button is reserved for the screen's main action.
+                    let response = if matches!(action, Action::AcceptFile(_)) {
+                        widgets::secondary_button(ui, palette, label, true)
+                    } else {
+                        widgets::ghost_button(ui, palette, label, false, true)
+                    };
+                    if response.clicked() {
+                        out.push(action);
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The buttons a row offers, in the order they are drawn.
+fn row_actions(row: &TransferRow) -> Vec<(&'static str, Action)> {
+    let id = row.transfer_id;
+    match row.phase {
+        TransferPhase::Offered if !row.outgoing => vec![
+            ("Accept", Action::AcceptFile(id)),
+            ("Decline", Action::DeclineFile(id)),
+        ],
+        TransferPhase::Queued
+        | TransferPhase::Waiting
+        | TransferPhase::Accepted
+        | TransferPhase::Active => vec![("Cancel", Action::CancelTransfer(id))],
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::SessionUi;
-    use crate::views::test_support::{peer, populated};
+    use crate::state::{SessionUi, TransferFailure};
+    use crate::views::test_support::{files_session, peer, populated};
+    use egui_kittest::kittest::Queryable;
+    use remu_proto::TransferError;
+    use std::path::PathBuf;
+    use uuid::Uuid;
 
     fn controller_state() -> AppState {
         AppState {
@@ -757,6 +883,200 @@ mod tests {
             "chat is a local typing surface"
         );
         assert!(!keyboard_is_ours(SidePanel::None, true));
+    }
+
+    #[test]
+    fn the_files_panel_draws_a_row_in_every_phase_for_both_roles() {
+        for controller in [true, false] {
+            let state = files_session(controller);
+            let mut out = Vec::new();
+            egui::__run_test_ui(|ui| show(ui, &state, &mut out));
+            if !controller {
+                assert!(
+                    !out.iter().any(|a| matches!(a, Action::RemoteInput(_))),
+                    "a host forwards nothing: {out:?}"
+                );
+            }
+        }
+    }
+
+    fn row(phase: TransferPhase, outgoing: bool) -> TransferRow {
+        TransferRow {
+            transfer_id: Uuid::from_u128(42),
+            name: "report.pdf".into(),
+            size: 2_048,
+            transferred: 1_024,
+            outgoing,
+            phase,
+        }
+    }
+
+    #[test]
+    fn each_row_offers_exactly_the_buttons_its_phase_allows() {
+        let id = Uuid::from_u128(42);
+        assert_eq!(
+            row_actions(&row(TransferPhase::Offered, false)),
+            vec![
+                ("Accept", Action::AcceptFile(id)),
+                ("Decline", Action::DeclineFile(id))
+            ]
+        );
+        for phase in [
+            TransferPhase::Queued,
+            TransferPhase::Waiting,
+            TransferPhase::Accepted,
+            TransferPhase::Active,
+        ] {
+            assert_eq!(
+                row_actions(&row(phase.clone(), true)),
+                vec![("Cancel", Action::CancelTransfer(id))],
+                "{phase:?}"
+            );
+        }
+        for phase in [
+            TransferPhase::Sent,
+            TransferPhase::Saved(PathBuf::from("/tmp/report.pdf")),
+            TransferPhase::Declined,
+            TransferPhase::Cancelled { by_peer: true },
+            TransferPhase::Failed(TransferFailure::Peer(TransferError::Declined)),
+        ] {
+            assert!(
+                row_actions(&row(phase.clone(), false)).is_empty(),
+                "{phase:?}"
+            );
+        }
+        assert!(
+            row_actions(&row(TransferPhase::Offered, true)).is_empty(),
+            "this desk cannot accept its own file"
+        );
+    }
+
+    /// The host's side, which draws a still card rather than the controller's
+    /// spinner, so a harness can settle.
+    fn one_row_state(phase: TransferPhase, outgoing: bool) -> AppState {
+        let mut session = SessionUi::new(peer(987_654_321), false);
+        session.channels_open = true;
+        session.panel = SidePanel::Files;
+        session.transfers.push(row(phase, outgoing));
+        AppState {
+            session: Some(session),
+            ..AppState::default()
+        }
+    }
+
+    /// Every action pushed from the click on, across however many frames the
+    /// harness runs to settle.
+    fn click(state: AppState, label: &str) -> Vec<Action> {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(1100.0, 700.0))
+            .build_ui_state(
+                |ui, (state, out): &mut (AppState, Vec<Action>)| show(ui, state, out),
+                (state, Vec::new()),
+            );
+        harness.state_mut().1.clear();
+        harness.get_by_label(label).click();
+        harness.run();
+        harness.state().1.clone()
+    }
+
+    #[test]
+    fn clicking_cancel_on_a_moving_transfer_asks_to_cancel_that_transfer() {
+        let out = click(one_row_state(TransferPhase::Active, true), "Cancel");
+        assert_eq!(out, vec![Action::CancelTransfer(Uuid::from_u128(42))]);
+    }
+
+    #[test]
+    fn accepting_an_offer_asks_for_that_transfer_by_id() {
+        let accept = click(one_row_state(TransferPhase::Offered, false), "Accept");
+        assert_eq!(accept, vec![Action::AcceptFile(Uuid::from_u128(42))]);
+        let decline = click(one_row_state(TransferPhase::Offered, false), "Decline");
+        assert_eq!(decline, vec![Action::DeclineFile(Uuid::from_u128(42))]);
+    }
+
+    fn with_files(
+        ctx: &egui::Context,
+        state: &AppState,
+        dropped: Vec<egui::DroppedFile>,
+    ) -> Vec<Action> {
+        let mut out = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0))),
+            focused: true,
+            dropped_files: dropped,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            out.clear();
+            show(ui, state, &mut out);
+        });
+        out
+    }
+
+    #[test]
+    fn files_dropped_on_the_session_are_offered_to_the_shell() {
+        let state = one_row_state(TransferPhase::Sent, true);
+        let ctx = egui::Context::default();
+        let path = PathBuf::from("/home/ana/notes.txt");
+        let out = with_files(
+            &ctx,
+            &state,
+            vec![egui::DroppedFile {
+                path: Some(path.clone()),
+                ..Default::default()
+            }],
+        );
+        assert!(out.contains(&Action::SendFiles(vec![path])), "{out:?}");
+
+        // The web backend hands over bytes with no path, which cannot be sent.
+        let out = with_files(
+            &ctx,
+            &state,
+            vec![egui::DroppedFile {
+                name: "notes.txt".into(),
+                ..Default::default()
+            }],
+        );
+        assert!(
+            !out.iter().any(|a| matches!(a, Action::SendFiles(_))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn send_files_is_disabled_until_the_channels_open_and_when_the_host_refuses_files() {
+        let mut session = SessionUi::new(peer(987_654_321), true);
+        assert!(can_send_files(&session).is_err(), "still connecting");
+        session.channels_open = true;
+        assert_eq!(can_send_files(&session), Ok(()));
+        session.permissions.files = false;
+        assert!(can_send_files(&session).is_err(), "the host refuses files");
+
+        let mut host = SessionUi::new(peer(987_654_321), false);
+        host.channels_open = true;
+        host.permissions.files = false;
+        assert_eq!(
+            can_send_files(&host),
+            Ok(()),
+            "the controller decides what it takes, not the host's own setting"
+        );
+    }
+
+    #[test]
+    fn a_pending_offer_is_counted_on_the_files_toggle() {
+        let mut state = one_row_state(TransferPhase::Offered, false);
+        if let Some(session) = state.session.as_mut() {
+            session.panel = SidePanel::Chat;
+        }
+        let harness = egui_kittest::Harness::builder()
+            .with_size(vec2(1100.0, 700.0))
+            .build_ui_state(
+                |ui, state: &mut AppState| {
+                    let mut out = Vec::new();
+                    show(ui, state, &mut out);
+                },
+                state,
+            );
+        assert!(harness.query_by_label("Files · 1").is_some());
     }
 
     #[test]

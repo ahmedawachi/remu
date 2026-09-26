@@ -44,16 +44,18 @@ pub(crate) fn now_ms() -> u64 {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use remu_proto::{
         ConnectionRecord, DisplayInfo, HostPermissions, PeerId, SessionId, SessionStats,
+        TransferError,
     };
     use uuid::Uuid;
 
     use crate::state::{
         AppState, ChatLine, IncomingRequest, LinkStatus, PermissionsUi, SessionUi, SidePanel,
-        Toast, ToastKind, TransferRow,
+        Toast, ToastKind, TransferFailure, TransferPhase, TransferRow,
     };
     use crate::theme::Palette;
 
@@ -85,8 +87,9 @@ pub(crate) mod test_support {
             size: 91_233,
             transferred: 40_000,
             outgoing: true,
-            state: "sending".into(),
+            phase: TransferPhase::Active,
         }];
+        session.channels_open = true;
         session.displays = vec![
             DisplayInfo {
                 id: "screen:0".into(),
@@ -168,6 +171,54 @@ pub(crate) mod test_support {
                 accessibility: "denied".into(),
             },
             secret_backend_is_keychain: false,
+            ..AppState::default()
+        }
+    }
+
+    /// A session with the files panel open and one row in every phase.
+    pub fn files_session(controller: bool) -> AppState {
+        let mut session = SessionUi::new(peer(987_654_321), controller);
+        session.remote_alias = Some("Reception PC".into());
+        session.channels_open = true;
+        session.panel = SidePanel::Files;
+        let phases = [
+            (TransferPhase::Offered, false),
+            (TransferPhase::Queued, true),
+            (TransferPhase::Waiting, true),
+            (TransferPhase::Accepted, true),
+            (TransferPhase::Active, true),
+            (TransferPhase::Sent, true),
+            (
+                TransferPhase::Saved(PathBuf::from("/tmp/photo (2).jpg")),
+                false,
+            ),
+            (TransferPhase::Declined, false),
+            (TransferPhase::Cancelled { by_peer: true }, true),
+            (
+                TransferPhase::Failed(TransferFailure::Peer(TransferError::Declined)),
+                true,
+            ),
+            (
+                TransferPhase::Failed(TransferFailure::Local(
+                    "No space left on device (os error 28)".into(),
+                )),
+                false,
+            ),
+        ];
+        session.transfers = phases
+            .into_iter()
+            .enumerate()
+            .map(|(n, (phase, outgoing))| TransferRow {
+                transfer_id: Uuid::from_u128(n as u128 + 1),
+                name: format!("file-{n}.bin"),
+                size: 4_000_000,
+                transferred: 1_500_000,
+                outgoing,
+                phase,
+            })
+            .collect();
+        AppState {
+            session: Some(session),
             ..AppState::default()
         }
     }
