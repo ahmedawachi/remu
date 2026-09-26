@@ -398,6 +398,9 @@ pub enum Action {
     DeclineIncoming,
     EndSession,
     SendChat(String),
+    /// The text a paste into the remote screen is about to paste, for the host
+    /// to take onto its clipboard first. Pushed ahead of the keystroke.
+    ShareClipboard(String),
     PickFiles,
     SwitchDisplay(String),
     ToggleRecording,

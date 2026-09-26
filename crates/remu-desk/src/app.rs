@@ -375,6 +375,19 @@ impl DeskApp {
                 self.engine.send(Command::SendChat(text));
             }
             Action::SwitchDisplay(id) => self.engine.send(Command::SwitchDisplay(id)),
+            Action::ShareClipboard(text) => {
+                // Offered only where it can be accepted; the engine checks the
+                // same things again, and the host enforces its own side.
+                let shareable = self.state.settings.allow_clipboard
+                    && self
+                        .state
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.role_is_controller && s.permissions.clipboard);
+                if shareable {
+                    self.engine.send(Command::ShareClipboard(text));
+                }
+            }
             Action::RemoteInput(event) => self.engine.send(Command::RemoteInput(event)),
             Action::ReconnectRelay => {
                 self.engine

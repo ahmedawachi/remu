@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use remu_proto::{
     bulk, ControlMessage, IceCandidate, PeerId, SessionDescription, SessionId, SessionStats,
-    TurnConfig, BULK_CHANNEL, BULK_CHUNK_BYTES, CONTROL_CHANNEL,
+    TurnConfig, BULK_CHANNEL, BULK_CHUNK_BYTES, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
 };
 
 use rtc::data_channel::{RTCDataChannelInit, RTCDataChannelMessage, RTCDataChannelState};
@@ -756,8 +756,11 @@ impl PeerSession {
     }
 
     /// Sends one control message as JSON text.
+    ///
+    /// Refuses a message over [`MAX_CONTROL_MESSAGE_BYTES`] serialized with
+    /// [`SessionError::ControlMessageTooLarge`] before touching the channel.
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), SessionError> {
-        let json = serde_json::to_string(msg)?;
+        let json = encode_control(msg)?;
         let channel = self.open_channel(CONTROL_CHANNEL).await?;
         channel
             .send_text(&json)
@@ -1014,6 +1017,18 @@ impl Drop for PeerSession {
 
 /// Maps a send failure onto the typed "channel is not usable" error, so a
 /// caller racing a close gets the same error it would get by checking first.
+/// Serializes a control message, refusing one the channel could not carry.
+fn encode_control(msg: &ControlMessage) -> Result<String, SessionError> {
+    let json = serde_json::to_string(msg)?;
+    if json.len() > MAX_CONTROL_MESSAGE_BYTES {
+        return Err(SessionError::ControlMessageTooLarge {
+            len: json.len(),
+            max: MAX_CONTROL_MESSAGE_BYTES,
+        });
+    }
+    Ok(json)
+}
+
 fn channel_error(label: &'static str, err: webrtc::error::Error) -> SessionError {
     match err {
         webrtc::error::Error::ErrDataChannelClosed => SessionError::ChannelNotOpen {
@@ -1134,6 +1149,37 @@ mod tests {
         .await
         .expect("a peer connection binds on an ephemeral local port");
         (session, rx)
+    }
+
+    #[test]
+    fn a_control_message_under_the_limit_encodes_and_one_over_it_is_refused() {
+        let small = ControlMessage::Clipboard {
+            text: "hello".into(),
+        };
+        assert!(encode_control(&small).is_ok());
+
+        let big = ControlMessage::Clipboard {
+            text: "a".repeat(MAX_CONTROL_MESSAGE_BYTES),
+        };
+        match encode_control(&big) {
+            Err(SessionError::ControlMessageTooLarge { len, max }) => {
+                assert!(len > max);
+                assert_eq!(max, MAX_CONTROL_MESSAGE_BYTES);
+            }
+            other => panic!("expected ControlMessageTooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_limit_is_measured_after_json_escaping_not_on_the_raw_text() {
+        // A tenth of the limit in raw bytes, but every control character
+        // escapes to six (\u0001), so the serialized message is well over it.
+        let text = "\u{1}".repeat(MAX_CONTROL_MESSAGE_BYTES / 5);
+        assert!(text.len() < MAX_CONTROL_MESSAGE_BYTES);
+        assert!(matches!(
+            encode_control(&ControlMessage::Clipboard { text }),
+            Err(SessionError::ControlMessageTooLarge { .. })
+        ));
     }
 
     #[test]

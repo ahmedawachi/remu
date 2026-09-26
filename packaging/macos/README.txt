@@ -45,6 +45,10 @@ recording" and allow Remu in the list that opens, then do the same with
 again: macOS only hands screen recording to an app when it next starts. The
 two status pills turn green once each permission is in effect.
 
+Clipboard sharing needs no permission to set up. On a Mac being shared, the
+first time the other person copies text on it, macOS may ask whether Remu may
+paste from another app: allow it, or text they copy here will not reach them.
+
 Both permissions, and the Open Anyway decision, belong to this exact build.
 After installing a newer version, macOS may still show Remu switched on in
 both lists while no longer honouring it. Select Remu in each list, remove it

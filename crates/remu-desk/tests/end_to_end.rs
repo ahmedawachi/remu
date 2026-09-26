@@ -200,6 +200,41 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
         "only {frames} frame(s) arrived; the stream stalled"
     );
 
+    // --- clipboard: text pasted on the controller lands on the host ---
+    // Both engines share this machine's clipboard, and the host engine is what
+    // writes the probe. A sentinel goes in first so that every read here sees
+    // text this process wrote: reading another app's copy is what raises
+    // macOS's paste alert, and it would also make the test depend on whatever
+    // the developer last copied.
+    let io = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime for the clipboard reads");
+    let clipboard = remu_desk::clipboard::ClipboardWorker::spawn();
+    io.block_on(clipboard.set(
+        "remu end-to-end sentinel".into(),
+        remu_desk::clipboard::SET_TIMEOUT,
+    ))
+    .expect("the test can write the clipboard");
+
+    let probe = format!("remu end-to-end clipboard {}", std::process::id());
+    controller.send(Command::ShareClipboard(probe.clone()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = None;
+    while Instant::now() < deadline {
+        seen = io.block_on(clipboard.read()).ok().flatten();
+        if seen.as_deref() == Some(probe.as_str()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        seen.as_deref(),
+        Some(probe.as_str()),
+        "the controller's paste text never reached the host's clipboard"
+    );
+    println!("clipboard text crossed from the controller to the host");
+
     // --- teardown ---
     controller.send(Command::EndSession);
     wait_for(

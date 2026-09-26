@@ -28,6 +28,7 @@ use remu_session::peer::{ConnState, IceConfig, PeerSession, Role, SessionEvent};
 use remu_session::{RelayClient, RelayEvent};
 use tokio::sync::mpsc;
 
+use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
 use crate::state::LinkStatus;
 
 /// Frames the decoder may fall behind before we start dropping.
@@ -61,6 +62,9 @@ pub enum Command {
     DeclineIncoming,
     EndSession,
     SendChat(String),
+    /// Controller side: text to put on the host's clipboard ahead of the paste
+    /// keystroke that follows it.
+    ShareClipboard(String),
     SendFiles(Vec<PathBuf>),
     SwitchDisplay(String),
     RemoteInput(InputEvent),
@@ -293,6 +297,44 @@ struct Active {
     capture_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Controller side: encoded frames go here to be decoded off-reactor.
     decode_tx: Option<mpsc::Sender<bytes::Bytes>>,
+    /// Controller side: what the host last said it allows. Starts from the
+    /// protocol default until the host's announcement arrives.
+    remote_permissions: HostPermissions,
+    /// The last clipboard text that crossed, so it is not sent straight back.
+    clipboard_guard: EchoGuard,
+    /// Set once a clipboard failure has been reported, so a machine with no
+    /// clipboard says so once per session rather than on every copy.
+    clipboard_reported: bool,
+}
+
+impl Active {
+    fn new(
+        peer: Arc<PeerSession>,
+        remote: PeerId,
+        session_id: SessionId,
+        controller: bool,
+    ) -> Self {
+        Self {
+            peer,
+            remote,
+            session_id,
+            controller,
+            capture_stop: None,
+            decode_tx: None,
+            remote_permissions: HostPermissions::default(),
+            clipboard_guard: EchoGuard::default(),
+            clipboard_reported: false,
+        }
+    }
+
+    /// Reports a clipboard failure the first time one happens this session.
+    fn clipboard_failed(&mut self, ui: &Emitter, err: &ClipboardError) {
+        tracing::debug!(%err, "clipboard sharing failed");
+        if !self.clipboard_reported {
+            self.clipboard_reported = true;
+            ui.toast(true, format!("Clipboard sharing is not working: {err}"));
+        }
+    }
 }
 
 /// An offer waiting on a human.
@@ -313,6 +355,14 @@ async fn drive(
     let mut relay_events = relay.events();
     // A relay reconnect asked for while a session was up, done once it ends.
     let mut relay_reconnect_pending = false;
+    // The app's one clipboard owner; see `ClipboardWorker` for why it outlives
+    // every session.
+    let clipboard = ClipboardWorker::spawn();
+    // Host side: clipboard reads made after an injected copy, tagged with the
+    // session they belong to, so one that finishes after its session ended is
+    // never sent to the next one.
+    let (copied_tx, mut copied_rx) =
+        mpsc::unbounded_channel::<(SessionId, Result<Option<String>, ClipboardError>)>();
 
     // Per-session channel, recreated for each session.
     let (mut session_tx, mut session_rx) = mpsc::channel::<SessionEvent>(64);
@@ -443,6 +493,11 @@ async fn drive(
                             let _ = a.peer.send_control(&ControlMessage::Chat { text, at }).await;
                         }
                     }
+                    Command::ShareClipboard(text) => {
+                        if let Some(a) = active.as_mut().filter(|a| a.controller) {
+                            share_clipboard(a, &settings, text, &ui).await;
+                        }
+                    }
                     Command::SwitchDisplay(source_id) => {
                         if let Some(a) = active.as_ref().filter(|a| a.controller) {
                             let _ = a.peer
@@ -508,7 +563,8 @@ async fn drive(
                         }
                     }
                     SessionEvent::Control(msg) => {
-                        handle_control(msg, &settings, active.as_ref(), &ui).await;
+                        handle_control(msg, &settings, active.as_mut(), &ui, &clipboard, &copied_tx)
+                            .await;
                     }
                     SessionEvent::VideoFrame { data, .. } => {
                         if let Some(tx) = active.as_ref().and_then(|a| a.decode_tx.as_ref()) {
@@ -534,8 +590,88 @@ async fn drive(
                 }
             }
 
+            Some((session_id, read)) = copied_rx.recv() => {
+                if let Some(a) = active.as_mut().filter(|a| a.session_id == session_id && !a.controller) {
+                    send_copied_text(a, &settings, read, &ui).await;
+                }
+            }
+
             else => return,
         }
+    }
+}
+
+/// Controller side: sends the text about to be pasted on the host.
+async fn share_clipboard(active: &mut Active, settings: &Settings, text: String, ui: &Emitter) {
+    // Both ends have to agree: this desk's own setting, and what the host said
+    // it allows. The host enforces its side regardless.
+    if !settings.allow_clipboard || !active.remote_permissions.clipboard {
+        return;
+    }
+    if !active.clipboard_guard.worth_sending(&text) {
+        return;
+    }
+    if !clipboard::fits_control_channel(&text) {
+        ui.toast(
+            true,
+            format!(
+                "That clipboard text is too large to paste remotely ({}); up to about {} is shared",
+                crate::widgets::format_bytes(text.len() as u64),
+                crate::widgets::format_bytes(remu_proto::MAX_CONTROL_MESSAGE_BYTES as u64),
+            ),
+        );
+        return;
+    }
+    match active
+        .peer
+        .send_control(&ControlMessage::Clipboard { text: text.clone() })
+        .await
+    {
+        Ok(()) => active.clipboard_guard.synced(&text),
+        Err(err) => tracing::debug!(%err, "could not send clipboard text"),
+    }
+}
+
+/// Host side: sends what an injected copy put on this machine's clipboard.
+async fn send_copied_text(
+    active: &mut Active,
+    settings: &Settings,
+    read: Result<Option<String>, ClipboardError>,
+    ui: &Emitter,
+) {
+    if !settings.allow_clipboard {
+        return;
+    }
+    let text = match read {
+        Ok(Some(text)) => text,
+        // Nothing textual was copied — an image, a file, or a Ctrl+C that was
+        // a terminal's interrupt rather than a copy.
+        Ok(None) => return,
+        Err(err) => {
+            active.clipboard_failed(ui, &err);
+            return;
+        }
+    };
+    if !active.clipboard_guard.worth_sending(&text) {
+        return;
+    }
+    if !clipboard::fits_control_channel(&text) {
+        ui.toast(
+            true,
+            format!(
+                "The text just copied is too large to share with the other desk ({})",
+                crate::widgets::format_bytes(text.len() as u64)
+            ),
+        );
+        return;
+    }
+    match active
+        .peer
+        .send_control(&ControlMessage::Clipboard { text: text.clone() })
+        .await
+    {
+        Ok(()) => active.clipboard_guard.synced(&text),
+        Err(err) => tracing::debug!(%err, "could not send clipboard text"),
     }
 }
 
@@ -691,15 +827,9 @@ async fn handle_relay_message(
                         alias: None,
                         controller: true,
                     });
-                    let decode_tx = spawn_decoder(ui.clone(), Arc::clone(frames));
-                    *active = Some(Active {
-                        peer: peer_session,
-                        remote: from,
-                        session_id,
-                        controller: true,
-                        capture_stop: None,
-                        decode_tx: Some(decode_tx),
-                    });
+                    let mut session = Active::new(peer_session, from, session_id, true);
+                    session.decode_tx = Some(spawn_decoder(ui.clone(), Arc::clone(frames)));
+                    *active = Some(session);
                 }
                 Err(err) => {
                     ui.toast(true, format!("Could not start the session: {err}"));
@@ -825,14 +955,9 @@ async fn begin_host(
         ui.clone(),
     );
 
-    Ok(Active {
-        peer,
-        remote: waiting.from,
-        session_id: waiting.session_id,
-        controller: false,
-        capture_stop: Some(stop),
-        decode_tx: None,
-    })
+    let mut active = Active::new(peer, waiting.from, waiting.session_id, false);
+    active.capture_stop = Some(stop);
+    Ok(active)
 }
 
 fn ice_config(settings: &Settings) -> IceConfig {
@@ -1023,8 +1148,10 @@ async fn on_channels_open(active: &Active, settings: &Settings, ui: &Emitter) {
 async fn handle_control(
     msg: ControlMessage,
     settings: &Settings,
-    active: Option<&Active>,
+    active: Option<&mut Active>,
     ui: &Emitter,
+    clipboard: &ClipboardWorker,
+    copied: &mpsc::UnboundedSender<(SessionId, Result<Option<String>, ClipboardError>)>,
 ) {
     let Some(active) = active else { return };
     match msg {
@@ -1034,7 +1161,40 @@ async fn handle_control(
             if active.controller || !settings.allow_input {
                 return;
             }
+            let copy = clipboard::is_copy_shortcut(&event);
             inject(event);
+            // The copy has only just been injected; the application it went to
+            // updates the clipboard a moment later, so the read waits for it
+            // off the event loop and comes back through `copied`.
+            if copy && settings.allow_clipboard {
+                let (clipboard, copied, session_id) =
+                    (clipboard.clone(), copied.clone(), active.session_id);
+                tokio::spawn(async move {
+                    tokio::time::sleep(clipboard::READ_AFTER_COPY).await;
+                    let _ = copied.send((session_id, clipboard.read().await));
+                });
+            }
+        }
+        ControlMessage::Clipboard { text } => {
+            // Each side enforces its own consent on what it accepts, whatever
+            // the peer claims, and text too large to have been sent honestly
+            // is refused before it reaches the clipboard.
+            if !settings.allow_clipboard || !clipboard::fits_control_channel(&text) {
+                return;
+            }
+            // A host has to have the text in place before the paste keystroke
+            // that follows it on this same channel is injected, so it waits —
+            // boundedly — for the clipboard to take it. A controller has
+            // nothing waiting behind it.
+            match clipboard.set(text.clone(), clipboard::SET_TIMEOUT).await {
+                Ok(()) => {
+                    active.clipboard_guard.synced(&text);
+                    if active.controller {
+                        ui.toast(false, "Copied from the other desk");
+                    }
+                }
+                Err(err) => active.clipboard_failed(ui, &err),
+            }
         }
         ControlMessage::Chat { text, at } => ui.send(Update::Chat { text, at }),
         ControlMessage::DisplayList { displays, active } => {
@@ -1044,11 +1204,11 @@ async fn handle_control(
         // Only a controller is told what the host allows; a host that received
         // one would be taking orders about its own permissions from the peer.
         ControlMessage::Permissions(permissions) if active.controller => {
+            active.remote_permissions = permissions;
             ui.send(Update::Permissions(permissions))
         }
         ControlMessage::Permissions(_) => {}
-        ControlMessage::Clipboard { .. }
-        | ControlMessage::CursorPos { .. }
+        ControlMessage::CursorPos { .. }
         | ControlMessage::SwitchDisplay { .. }
         | ControlMessage::FileMeta { .. }
         | ControlMessage::FileAccept { .. }

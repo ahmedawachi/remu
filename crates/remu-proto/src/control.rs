@@ -21,6 +21,16 @@ pub const CONTROL_CHANNEL: &str = "remu.ctrl";
 /// Label of the ordered, reliable channel carrying framed file chunks.
 pub const BULK_CHANNEL: &str = "remu.bulk";
 
+/// Largest control message, serialized, that the channel will carry.
+///
+/// The SCTP association's default message cap: webrtc-rs negotiates 64 KiB
+/// unless both ends raise it, and a message over the negotiated size fails at
+/// the transport rather than arriving short. It is the serialized JSON that
+/// counts, not the payload inside it — escaping inflates text, a control
+/// character to six bytes — so a check against the raw text passes messages
+/// the channel then refuses.
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// A display the host can share.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

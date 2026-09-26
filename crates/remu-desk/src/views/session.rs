@@ -231,6 +231,18 @@ fn forward_input(
     let translated = forwarder.translate(frame, &events);
     ui.ctx().data_mut(|d| d.insert_temp(id, forwarder));
 
+    // A paste the remote screen receives carries the controller's clipboard
+    // text; it is offered to the host before the keystroke so the host pastes
+    // it rather than whatever it had copied itself. Whether it is actually
+    // shared is the shell's decision, against both desks' settings.
+    if keyboard {
+        for event in &events {
+            if let egui::Event::Paste(text) = event {
+                out.push(Action::ShareClipboard(text.clone()));
+            }
+        }
+    }
+
     for event in translated {
         // A host with input switched off still needs ReleaseAll: it is what
         // clears a key that was already held when the toggle flipped.
@@ -297,6 +309,9 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
         }
         if session.role_is_controller && !session.permissions.input {
             widgets::pill(ui, palette, StatusTone::Warn, "Input disabled by host");
+        }
+        if session.role_is_controller && !session.permissions.clipboard {
+            widgets::pill(ui, palette, StatusTone::Idle, "Clipboard off on host");
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -662,6 +677,50 @@ mod tests {
             !out.iter()
                 .any(|a| matches!(a, Action::RemoteInput(InputEvent::MouseDown { .. }))),
             "the overlay owns this click: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_paste_into_the_remote_offers_the_clipboard_before_the_keystroke() {
+        let state = controller_state();
+        let ctx = egui::Context::default();
+        run_frame(&ctx, &state, Vec::new());
+        let out = run_frame(&ctx, &state, vec![egui::Event::Paste("from here".into())]);
+
+        let offered = out
+            .iter()
+            .position(|a| matches!(a, Action::ShareClipboard(t) if t == "from here"))
+            .unwrap_or_else(|| panic!("the paste text was not offered: {out:?}"));
+        let keystroke = out
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    Action::RemoteInput(InputEvent::KeyDown {
+                        code: remu_proto::KeyCode::V,
+                        ..
+                    })
+                )
+            })
+            .unwrap_or_else(|| panic!("the paste keystroke was not forwarded: {out:?}"));
+        assert!(
+            offered < keystroke,
+            "the host has to have the text before the paste lands: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_paste_into_the_chat_box_offers_nothing_to_the_host() {
+        let mut state = controller_state();
+        if let Some(session) = state.session.as_mut() {
+            session.panel = SidePanel::Chat;
+        }
+        let ctx = egui::Context::default();
+        run_frame(&ctx, &state, Vec::new());
+        let out = run_frame(&ctx, &state, vec![egui::Event::Paste("a secret".into())]);
+        assert!(
+            !out.iter().any(|a| matches!(a, Action::ShareClipboard(_))),
+            "text pasted locally must not be sent anywhere: {out:?}"
         );
     }
 

@@ -122,6 +122,17 @@ pub enum SessionError {
         transfer_id: Uuid,
     },
 
+    /// A control message that would not fit the channel once serialized.
+    /// Refused before sending, because the transport's own failure for it
+    /// names neither the message nor the limit.
+    #[error("control message is {len} bytes serialized, over the {max}-byte limit")]
+    ControlMessageTooLarge {
+        /// Serialized length of the refused message.
+        len: usize,
+        /// [`remu_proto::MAX_CONTROL_MESSAGE_BYTES`].
+        max: usize,
+    },
+
     /// No free filename could be found in the download directory.
     #[error("could not find an unused name for {name:?} in {dir}")]
     NoFreeFilename {

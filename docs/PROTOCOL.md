@@ -146,7 +146,7 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 |---|---|---|
 | `input` | controller → host | One `InputEvent`. |
 | `chat` | either | Text plus a Unix-ms timestamp. |
-| `clipboard` | either | Clipboard text. |
+| `clipboard` | either | Clipboard text; see [Clipboard](#clipboard). |
 | `cursor-pos` | host → controller | Where the host's real cursor is, normalized. |
 | `display-list` | host → controller | Available displays and which is active. |
 | `switch-display` | controller → host | Share a different display. |
@@ -159,6 +159,26 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 
 `permissions` is sent as soon as the channel opens and again on every change, so the controller can
 grey out what will not work instead of having its input silently dropped.
+
+A serialized control message is at most 64 KiB (`MAX_CONTROL_MESSAGE_BYTES`), the SCTP message size
+webrtc-rs negotiates by default. Senders refuse larger messages rather than let the transport fail
+them; the size is the JSON's, after escaping, not the payload's.
+
+### Clipboard
+
+Text only, and exchanged at the moment a copy or paste happens rather than by watching either
+clipboard:
+
+- When the controller forwards a paste shortcut, it first sends `clipboard` with its own clipboard
+  text. The host puts that text on its clipboard before injecting the keystroke that follows it on
+  the same ordered channel, so the paste finds it there.
+- When the host injects a copy or cut shortcut (C or X with Ctrl or ⌘), it reads its clipboard once,
+  a moment later, and sends `clipboard` with what landed there.
+
+Nothing either user copies outside those moments crosses. Each side applies its own "Sync clipboard
+during sessions" setting to what it sends *and* what it accepts: `permissions.clipboard` tells the
+controller what the host will accept, but a receiver never relies on its peer's claim. A receiver
+also drops `clipboard` text too large to have been sent within the size limit above.
 
 ---
 
@@ -223,7 +243,9 @@ controller sends it on session end and on window focus loss.
 `PROTOCOL_VERSION` is sent in `register` and echoed in `welcome`. A mismatch is reported at the
 handshake with a clear message rather than tolerated into a session that fails halfway through.
 
-Adding an optional field is a compatible change. Adding a message type is compatible for receivers
-that ignore unknown types — note that the current Rust client does **not**, it rejects them, so
-adding one is a version bump until that changes. Changing a field's meaning or the bulk framing is a
-breaking change and must bump the version.
+Adding an optional field is a compatible change. Adding a control message kind is compatible too: a
+receiver drops any control message it cannot decode, an unknown `kind` included, logs it and carries
+on with the session. An older peer therefore ignores a newer kind rather than failing, so a feature
+built on one has to degrade when its messages go unanswered. Changing a field's meaning or the bulk
+framing is a breaking change and must bump the version. The relay checks the version at `register`,
+so a bump means every relay and every desk upgrade together.
