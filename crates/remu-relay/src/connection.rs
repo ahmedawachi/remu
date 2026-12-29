@@ -17,7 +17,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tokio::time::{interval_at, MissedTickBehavior};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::client_addr::ClientAddr;
 use crate::config::sanitize_alias;
@@ -101,7 +101,9 @@ pub async fn run(socket: WebSocket, client: ClientAddr, state: Shared) {
 
     if let Some(id) = *identity.lock() {
         let partners = state.registry.disconnect(conn, id);
-        info!(
+        // A desk ID and an address never share a log line, and lifecycle is
+        // debug: at info this would be a log of who was online when.
+        debug!(
             peer = %id,
             clients = state.registry.client_count(),
             notified = partners.len(),
@@ -442,9 +444,8 @@ fn register(
 
     *ctx.identity.lock() = Some(id);
     *me = Some(Identity { id, alias });
-    info!(
+    debug!(
         peer = %id,
-        ip = %ctx.client.ip,
         clients = ctx.state.registry.client_count(),
         kept_id = preferred == Some(id),
         "peer registered"

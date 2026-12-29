@@ -225,7 +225,10 @@ Every flag has an environment variable, so a systemd unit or container needs no 
 | `--send-queue` | `REMU_RELAY_SEND_QUEUE` | `64` | Messages queued for a slow client before it is dropped |
 | `--log-level` | `REMU_RELAY_LOG_LEVEL` | `info` | `RUST_LOG` overrides it |
 
-`GET /healthz` returns uptime and the connected-client count for your monitoring.
+`GET /healthz` answers `{"status":"ok"}` and nothing else, for your monitoring. `GET /stats` returns
+uptime, registered desks, sessions, limiter size and whether TURN is configured, but only to a request
+made on the relay's own machine straight to its port: anything carrying `X-Forwarded-For`, which a
+proxy adds, gets 404. Do not route `/stats` through your proxy.
 
 </details>
 

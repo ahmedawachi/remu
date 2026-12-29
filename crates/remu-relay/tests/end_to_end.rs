@@ -109,9 +109,14 @@ impl TestRelay {
     /// Plain HTTP/1.1 over the same port, for the endpoints that are not
     /// WebSocket. Returns the status line and the body.
     async fn http_get(&self, path: &str) -> (String, String) {
+        self.http_get_with(path, "").await
+    }
+
+    /// As [`Self::http_get`], with extra header lines, each ending in CRLF.
+    async fn http_get_with(&self, path: &str, headers: &str) -> (String, String) {
         let mut socket = TcpStream::connect(self.addr).await.expect("connect");
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "GET {path} HTTP/1.1\r\nHost: {}\r\n{headers}Connection: close\r\n\r\n",
             self.addr
         );
         socket
@@ -798,7 +803,7 @@ async fn hands_a_disconnected_clients_id_to_the_next_client_that_asks_for_it() {
 }
 
 #[tokio::test]
-async fn healthz_reports_ok_with_uptime_and_the_live_client_count() {
+async fn healthz_says_ok_and_nothing_about_how_many_desks_are_online() {
     let relay = TestRelay::start().await;
     let (_client, _) = relay.registered(None, None).await;
 
@@ -809,12 +814,54 @@ async fn healthz_reports_ok_with_uptime_and_the_live_client_count() {
         "status line: {status:?}"
     );
     let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
-    assert_eq!(json["status"], "ok");
-    assert_eq!(json["clients"], 1);
+    assert_eq!(json, serde_json::json!({ "status": "ok" }));
+}
+
+#[tokio::test]
+async fn stats_answer_a_direct_request_from_this_machine_with_the_counters() {
+    let relay = TestRelay::start().await;
+    let (mut caller, _) = relay.registered(None, None).await;
+    let (mut host, host_id) = relay.registered(None, None).await;
+    caller
+        .send(&ClientToServer::Connect {
+            to: host_id,
+            session_id: SessionId::random(),
+        })
+        .await;
+    assert!(matches!(host.recv().await, ServerToClient::Connect { .. }));
+
+    let (status, body) = relay.http_get("/stats").await;
+
     assert!(
-        json["uptimeSeconds"].is_u64(),
-        "uptimeSeconds must be a number: {json}"
+        status.starts_with("HTTP/1.1 200"),
+        "status line: {status:?}"
     );
+    let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(json["status"], "ok");
+    assert_eq!(json["registered"], 2);
+    assert_eq!(json["sessions"], 1);
+    assert_eq!(json["turn"]["configured"], false);
+    assert!(json["uptimeSeconds"].is_u64(), "{json}");
+    assert!(json["limiterKeys"].is_u64(), "{json}");
+}
+
+#[tokio::test]
+async fn stats_are_not_found_for_a_request_that_came_through_the_proxy() {
+    let relay = TestRelay::start_with(RelayConfig {
+        trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        ..Default::default()
+    })
+    .await;
+
+    let (status, body) = relay
+        .http_get_with("/stats", "X-Forwarded-For: 198.51.100.1\r\n")
+        .await;
+
+    assert!(
+        status.starts_with("HTTP/1.1 404"),
+        "status line: {status:?}"
+    );
+    assert!(!body.contains("registered"), "{body}");
 }
 
 #[tokio::test]

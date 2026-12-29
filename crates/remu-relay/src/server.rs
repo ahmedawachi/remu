@@ -118,15 +118,38 @@ fn router(state: Shared) -> Router {
         // as CONNECT over HTTP/2, and axum's extractor handles both.
         .route("/", any(ws_handler))
         .route("/healthz", get(healthz))
+        .route("/stats", get(stats))
         .with_state(state)
 }
 
-async fn healthz(State(state): State<Shared>) -> Json<serde_json::Value> {
+/// Whether the process is up, and nothing else: it is reachable by anyone
+/// through the proxy, and how many desks a relay holds is not theirs to know.
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+/// Counters for the operator, answered only to a request made on this machine
+/// straight to the relay. The proxy also connects from loopback but always
+/// adds `X-Forwarded-For`, so anything that came through it gets 404, as does
+/// everyone else.
+async fn stats(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(state): State<Shared>,
+) -> Response {
+    let forwarded = headers.contains_key("x-forwarded-for").then_some("");
+    if !client_addr::is_direct_loopback(peer.ip(), forwarded) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     Json(serde_json::json!({
         "status": "ok",
         "uptimeSeconds": state.registry.started_at().elapsed().as_secs(),
-        "clients": state.registry.client_count(),
+        "registered": state.registry.client_count(),
+        "sessions": state.registry.session_count(),
+        "limiterKeys": state.limiter.tracked_addresses(),
+        "turn": { "configured": state.config.ice.has_turn() },
     }))
+    .into_response()
 }
 
 async fn ws_handler(

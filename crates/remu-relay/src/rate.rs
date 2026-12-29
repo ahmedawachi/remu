@@ -183,8 +183,8 @@ impl RateLimiter {
         }
     }
 
-    #[cfg(test)]
-    fn tracked_addresses(&self) -> usize {
+    /// Addresses the limiter currently holds buckets for.
+    pub fn tracked_addresses(&self) -> usize {
         self.state.lock().len()
     }
 }

@@ -87,6 +87,13 @@ pub fn resolve(
         .ok_or(AddrError::UnparseableForwardedFor)
 }
 
+/// Whether a request came straight from this machine rather than through the
+/// proxy: a loopback peer with no forwarded-for header. The proxy also
+/// connects from loopback, and always adds the header.
+pub fn is_direct_loopback(peer: IpAddr, forwarded_for: Option<&str>) -> bool {
+    peer.to_canonical().is_loopback() && forwarded_for.is_none()
+}
+
 /// An address as a proxy writes it: bare, or with a port, which some proxies
 /// append.
 fn parse_hop(hop: &str) -> Option<IpAddr> {
@@ -98,6 +105,7 @@ fn parse_hop(hop: &str) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv6Addr;
 
     const PROXY: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -191,5 +199,23 @@ mod tests {
         assert_eq!(LimitKey::of(a), LimitKey::of(b));
         assert_ne!(LimitKey::of(a), LimitKey::of(other));
         assert_eq!(LimitKey::of(a), LimitKey::V6Prefix64(0x2001_0db8_0001_0002));
+    }
+
+    #[test]
+    fn a_direct_loopback_request_has_a_loopback_peer_and_no_forwarded_header() {
+        assert!(is_direct_loopback(PROXY, None));
+        assert!(is_direct_loopback(IpAddr::V6(Ipv6Addr::LOCALHOST), None));
+        assert!(is_direct_loopback(
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            None
+        ));
+    }
+
+    #[test]
+    fn a_request_through_the_proxy_or_from_elsewhere_is_not_direct_loopback() {
+        assert!(!is_direct_loopback(PROXY, Some("198.51.100.1")));
+        // Even an empty header means a proxy was involved.
+        assert!(!is_direct_loopback(PROXY, Some("")));
+        assert!(!is_direct_loopback(v4(203, 0, 113, 7), None));
     }
 }
