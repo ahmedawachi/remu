@@ -913,7 +913,7 @@ async fn drive(
             Some(event) = async { match relay_events.as_mut() { Some(rx) => rx.recv().await, None => None } } => {
                 match event {
                     RelayEvent::Connected => ui.send(Update::Link(LinkStatus::Connecting)),
-                    RelayEvent::Welcome { peer_id } => {
+                    RelayEvent::Welcome { peer_id, .. } => {
                         relay_problem = None;
                         ui.send(Update::MyId(peer_id));
                         ui.send(Update::Link(LinkStatus::Ready));
@@ -928,6 +928,7 @@ async fn drive(
                     RelayEvent::Disconnected { reason } => {
                         ui.send(Update::Link(LinkStatus::Failed(reason)));
                     }
+                    RelayEvent::Replaced => {}
                     RelayEvent::Error { message } => ui.toast(true, message),
                     RelayEvent::Message(msg) => {
                         handle_relay_message(

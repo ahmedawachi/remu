@@ -14,7 +14,7 @@ pub mod transfer;
 pub mod video;
 
 pub use backoff::Backoff;
-pub use dial::{dial, DialError, DialOptions, RelaySocket};
+pub use dial::{audience, dial, DialError, DialOptions, RelaySocket};
 pub use error::SessionError;
 pub use ice::{IceOffer, IceServer, IceWarning};
 pub use peer::{
