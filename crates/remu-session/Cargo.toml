@@ -12,7 +12,18 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
+# TLS is switched on here rather than on the workspace line: the relay binary
+# never dials out and must not link a TLS stack. Remu always hands
+# tokio-tungstenite its own rustls configuration (see `tls.rs`), so which roots
+# feature is named here only decides which root crate tokio-tungstenite links;
+# `native-roots` is the one that adds no second copy of the Mozilla list.
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+# `ring` and never the default `aws-lc-rs`: aws-lc needs cmake and nasm, which
+# neither this project's machines nor CI install. `tls12` because a
+# self-hosted relay behind an older proxy may offer nothing newer.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 futures-util = { workspace = true }
 webrtc = { workspace = true }
 serde = { workspace = true }

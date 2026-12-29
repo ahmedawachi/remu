@@ -3,14 +3,17 @@
 #![forbid(unsafe_code)]
 
 pub mod backoff;
+pub mod dial;
 pub mod error;
 pub mod peer;
 pub mod relay;
 pub mod sdp;
+pub mod tls;
 pub mod transfer;
 pub mod video;
 
 pub use backoff::Backoff;
+pub use dial::{dial, DialError, DialOptions, RelaySocket};
 pub use error::SessionError;
 pub use peer::{
     event_channel, ConnState, IceConfig, PeerSession, Role, SessionEvent, EVENT_CHANNEL_CAPACITY,
