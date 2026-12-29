@@ -92,9 +92,9 @@ fn transfer_phase<'a>(update: &'a Update, name: &str) -> Option<&'a TransferPhas
 #[test]
 #[ignore = "needs a real display and screen-recording permission; run with --ignored"]
 fn two_engines_complete_a_session_and_a_frame_arrives() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter("remu_session=debug,remu_desk=debug,warn")
-        .try_init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "remu_session=debug,remu_desk=debug,warn".into());
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     // --- a relay on a port the OS picks ---
     let relay_rt = tokio::runtime::Runtime::new().expect("relay runtime");
