@@ -138,11 +138,15 @@ the defaults:
 | more than 64 open connections from one client | HTTP 429 on the upgrade |
 | more than 20000 open connections in total | HTTP 503 on the upgrade |
 | no `register` within 10 s of connecting | close 1008 `register timeout` |
-| `register` refused as `unauthorized` or `unsupported-protocol` | the `error`, then close 1008 |
-| `register` refused as `rate-limited` | the `error`, then close 1013 |
+| `register` refused as `unsupported-protocol` or `unauthorized` | the `error`, then close 1008 after 30 s |
+| `register` refused as `rate-limited` | the `error`, then close 1013 after 30 s |
 | more than 10 `connect` attempts a minute from one client, after a burst of 20 | a `reject` with `rate-limited` in the target's name |
 
 1008 means a person has to change something before trying again helps; 1013 means wait and retry.
+A refused connection is held open, and anything sent on it ignored, before the close: a desk
+reconnects soon after a close, so the hold is what keeps a desk that will be refused again from
+retrying twice a second. The version is checked before the registration budget is charged, so an
+outdated desk does not spend the budget of current desks behind the same address.
 
 ---
 

@@ -41,9 +41,21 @@ const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 const CONNECT_RATE_LIMITED: &str =
     "Too many new connection attempts from this network. Wait a minute and try again.";
 
+/// The longest a refused connection is held, whatever was configured: the
+/// setting is a plain number of seconds, and a deadline past what `Instant`
+/// can represent would panic.
+const MAX_REFUSAL_LINGER: Duration = Duration::from_secs(3600);
+
 /// A heartbeat this short is almost certainly a misconfiguration, and a zero
 /// interval would panic in `interval_at`.
 const MIN_HEARTBEAT: Duration = Duration::from_millis(10);
+
+/// How a refused `register` is to be closed once its linger is over.
+#[derive(Debug, Clone, Copy)]
+struct Refusal {
+    code: u16,
+    reason: &'static str,
+}
 
 /// What the relay knows about the client on this connection once it has
 /// registered.
@@ -195,6 +207,7 @@ async fn write_loop(
 
 async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
     let mut me: Option<Identity> = None;
+    let mut refused: Option<Refusal> = None;
     let register_timeout = ctx.state.config.register_timeout;
     let register_by = tokio::time::Instant::now() + register_timeout;
 
@@ -299,13 +312,48 @@ async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
             }
         };
 
-        if handle(&ctx, &mut me, msg).is_break() {
+        if handle(&ctx, &mut me, &mut refused, msg).is_break() {
+            return;
+        }
+        if let Some(refusal) = refused {
+            linger(&mut stream, &ctx, refusal).await;
             return;
         }
     }
 }
 
-fn handle(ctx: &Conn, me: &mut Option<Identity>, msg: ClientToServer) -> ControlFlow<()> {
+/// Holds a refused connection open, ignoring what arrives, then closes it.
+///
+/// A desk reconnects soon after its socket closes and resets its backoff the
+/// moment a socket opens, and a refused desk is refused again: an outdated
+/// build, a wrong token, a busy network. Closed at once, that is a reconnect
+/// about twice a second, forever, each one a TLS handshake, proxy log lines
+/// and an error on the desk. Held, it is one attempt per linger. The client
+/// may still hang up first; it keeps its slot until it does.
+async fn linger(stream: &mut SplitStream<WebSocket>, ctx: &Conn, refusal: Refusal) {
+    let until =
+        tokio::time::Instant::now() + ctx.state.config.refusal_linger.min(MAX_REFUSAL_LINGER);
+    loop {
+        match tokio::time::timeout_at(until, stream.next()).await {
+            Err(_elapsed) => break,
+            Ok(None | Some(Err(_) | Ok(Message::Close(_)))) => return,
+            // Answering pongs keeps the writer from evicting it as silent
+            // before the linger is over.
+            Ok(Some(Ok(_))) => *ctx.last_seen.lock() = Instant::now(),
+        }
+    }
+    let _ = ctx.outbox.try_send(Outbound::Close {
+        code: refusal.code,
+        reason: refusal.reason,
+    });
+}
+
+fn handle(
+    ctx: &Conn,
+    me: &mut Option<Identity>,
+    refused: &mut Option<Refusal>,
+    msg: ClientToServer,
+) -> ControlFlow<()> {
     if let ClientToServer::Register {
         protocol,
         preferred_id,
@@ -316,6 +364,7 @@ fn handle(ctx: &Conn, me: &mut Option<Identity>, msg: ClientToServer) -> Control
         return register(
             ctx,
             me,
+            refused,
             *protocol,
             *preferred_id,
             alias.as_deref(),
@@ -433,6 +482,7 @@ fn handle(ctx: &Conn, me: &mut Option<Identity>, msg: ClientToServer) -> Control
 fn register(
     ctx: &Conn,
     me: &mut Option<Identity>,
+    refused: &mut Option<Refusal>,
     protocol: u16,
     preferred: Option<PeerId>,
     alias: Option<&str>,
@@ -447,25 +497,12 @@ fn register(
             ),
         );
     }
-    if !ctx
-        .state
-        .limiter
-        .allow_registration(ctx.client.key, Instant::now())
-    {
-        warn!(ip = %ctx.client.ip, "registration rate limited");
-        return refuse(
-            ctx,
-            protocol_error(
-                ErrorCode::RateLimited,
-                "too many registrations from this address",
-            ),
-            CLOSE_TRY_AGAIN_LATER,
-            "registration rate limited",
-        );
-    }
+    // Before the budget: an outdated desk is refused whatever it spends, and
+    // it must not use up the registrations of current desks on its network.
     if protocol != PROTOCOL_VERSION {
         return refuse(
             ctx,
+            refused,
             protocol_error(
                 ErrorCode::UnsupportedProtocol,
                 format!("this relay speaks protocol {PROTOCOL_VERSION}"),
@@ -474,11 +511,31 @@ fn register(
             "unsupported protocol",
         );
     }
+    // The token is checked after the budget, so the budget also throttles
+    // guessing it.
+    if !ctx
+        .state
+        .limiter
+        .allow_registration(ctx.client.key, Instant::now())
+    {
+        warn!(ip = %ctx.client.ip, "registration rate limited");
+        return refuse(
+            ctx,
+            refused,
+            protocol_error(
+                ErrorCode::RateLimited,
+                "too many registrations from this address",
+            ),
+            CLOSE_TRY_AGAIN_LATER,
+            "registration rate limited",
+        );
+    }
     if !token_matches(ctx.state.config.token.as_deref(), token) {
         // The offered token is never logged, only the fact that it was wrong.
         warn!(ip = %ctx.client.ip, "registration refused: bad or missing token");
         return refuse(
             ctx,
+            refused,
             protocol_error(ErrorCode::Unauthorized, "a valid token is required"),
             CLOSE_POLICY,
             "unauthorized",
@@ -614,16 +671,22 @@ fn protocol_error(code: ErrorCode, message: impl Into<String>) -> ServerToClient
     }
 }
 
-/// Answers a refused `register` and hangs up.
+/// Answers a refused `register` and marks the connection to be closed after
+/// its [`linger`].
 ///
-/// Nothing a client can send next on this socket changes the answer, and an
-/// open socket with no identity only holds a slot. The close code says
-/// whether waiting will help (1013) or a person has to fix something (1008).
-fn refuse(ctx: &Conn, msg: ServerToClient, code: u16, reason: &'static str) -> ControlFlow<()> {
-    if push(ctx, msg).is_continue() {
-        let _ = ctx.outbox.try_send(Outbound::Close { code, reason });
-    }
-    ControlFlow::Break(())
+/// Nothing a client can send next on this socket changes the answer. The close
+/// code says whether waiting will help (1013) or a person has to fix
+/// something (1008).
+fn refuse(
+    ctx: &Conn,
+    refused: &mut Option<Refusal>,
+    msg: ServerToClient,
+    code: u16,
+    reason: &'static str,
+) -> ControlFlow<()> {
+    push(ctx, msg)?;
+    *refused = Some(Refusal { code, reason });
+    ControlFlow::Continue(())
 }
 
 /// Queues a message for this connection's own client.

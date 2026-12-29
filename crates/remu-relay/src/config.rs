@@ -51,6 +51,10 @@ pub struct RelayConfig {
     /// How long a new connection may go without registering before it is
     /// closed. Zero means no limit.
     pub register_timeout: Duration,
+    /// How long a refused `register` is held open before the relay closes it.
+    /// A desk retries soon after a close, so this, not the desk, sets how
+    /// often a refused desk comes back. Zero closes at once.
+    pub refusal_linger: Duration,
     /// How often the relay pings an idle connection.
     pub heartbeat: Duration,
     /// How long a connection may go without any frame from the client — pong
@@ -79,6 +83,7 @@ impl Default for RelayConfig {
             max_connections: 20_000,
             max_connections_per_ip: 64,
             register_timeout: Duration::from_secs(10),
+            refusal_linger: Duration::from_secs(30),
             heartbeat: Duration::from_secs(20),
             pong_timeout: Duration::from_secs(60),
             send_queue_depth: 64,

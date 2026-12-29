@@ -225,6 +225,7 @@ Every flag has an environment variable, so a systemd unit or container needs no 
 | `--max-connections` | `REMU_RELAY_MAX_CONNECTIONS` | `20000` | Open connections in total; past it upgrades get 503; `0` disables |
 | `--max-connections-per-ip` | `REMU_RELAY_MAX_CONNECTIONS_PER_IP` | `64` | Open connections per IPv4 address or IPv6 /64; past it upgrades get 429; `0` disables |
 | `--register-timeout-secs` | `REMU_RELAY_REGISTER_TIMEOUT_SECS` | `10` | A connection that has not registered by then is closed; `0` disables |
+| `--refusal-linger-secs` | `REMU_RELAY_REFUSAL_LINGER_SECS` | `30` | A refused `register` is held this long before the close, so a refused desk retries this often; `0` closes at once |
 | `--heartbeat-secs` | `REMU_RELAY_HEARTBEAT_SECS` | `20` | Keepalive ping interval |
 | `--pong-timeout-secs` | `REMU_RELAY_PONG_TIMEOUT_SECS` | `60` | Silence before a connection is dropped |
 | `--send-queue` | `REMU_RELAY_SEND_QUEUE` | `64` | Messages queued for a slow client before it is dropped |

@@ -11,7 +11,7 @@
 //! flaky when it fails.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1419,15 +1419,20 @@ async fn closes_a_connection_that_never_registers() {
 }
 
 #[tokio::test]
-async fn hangs_up_after_refusing_a_register_with_a_code_that_says_whether_to_retry() {
+async fn holds_a_refused_register_open_then_hangs_up_with_a_code_that_says_whether_to_retry() {
+    // Longer than QUIET, so the silence below is read while the socket is
+    // still held.
+    let linger = Duration::from_millis(800);
     let relay = TestRelay::start_with(RelayConfig {
         token: Some("s3cret-token".into()),
         registrations_per_minute: 1.0,
         registration_burst: 1,
+        refusal_linger: linger,
         ..Default::default()
     })
     .await;
 
+    let started = Instant::now();
     let mut wrong_token = relay.client().await;
     assert!(matches!(
         try_register(&mut wrong_token).await,
@@ -1436,8 +1441,17 @@ async fn hangs_up_after_refusing_a_register_with_a_code_that_says_whether_to_ret
             ..
         }
     ));
+    // Held, not served: nothing it sends now is answered.
+    wrong_token.send(&ClientToServer::Ping).await;
+    wrong_token.expect_silence().await;
     assert_eq!(wrong_token.close_code().await, Some(1008));
+    assert!(
+        started.elapsed() >= linger,
+        "closed after {:?}, before the linger was over",
+        started.elapsed()
+    );
 
+    let started = Instant::now();
     let mut too_soon = relay.client().await;
     assert!(matches!(
         try_register(&mut too_soon).await,
@@ -1447,6 +1461,36 @@ async fn hangs_up_after_refusing_a_register_with_a_code_that_says_whether_to_ret
         }
     ));
     assert_eq!(too_soon.close_code().await, Some(1013));
+    assert!(started.elapsed() >= linger);
+}
+
+#[tokio::test]
+async fn an_outdated_desk_does_not_spend_the_registrations_of_current_desks_on_its_network() {
+    let relay = TestRelay::start_with(one_registration_per_address(Vec::new())).await;
+
+    let mut outdated = relay.client().await;
+    for _ in 0..3 {
+        outdated
+            .send(&ClientToServer::Register {
+                protocol: PROTOCOL_VERSION.wrapping_sub(1),
+                preferred_id: None,
+                alias: None,
+                token: None,
+            })
+            .await;
+    }
+    match outdated.recv().await {
+        ServerToClient::Error { code, .. } => assert_eq!(code, ErrorCode::UnsupportedProtocol),
+        other => panic!("expected unsupported-protocol, got {other:?}"),
+    }
+    // One answer per socket: the repeats are ignored while it is held.
+    outdated.expect_silence().await;
+
+    let mut current = relay.client().await;
+    assert!(matches!(
+        try_register(&mut current).await,
+        ServerToClient::Welcome { .. }
+    ));
 }
 
 #[tokio::test]
