@@ -14,8 +14,10 @@ pub mod incoming_dialog;
 pub mod mac_setup;
 pub mod rail;
 pub mod session;
-pub mod session_menus;
+mod session_panels;
+mod session_toolbar;
 pub mod settings;
+pub mod sharing;
 pub mod toasts;
 
 use crate::state::{Action, AppState, Route};
@@ -55,6 +57,30 @@ pub(crate) fn appeared(ctx: &egui::Context, id: egui::Id) -> bool {
     let before: Option<u64> = ctx.data(|d| d.get_temp(id));
     ctx.data_mut(|d| d.insert_temp(id, pass));
     before.is_none_or(|before| before + 1 < pass)
+}
+
+/// Draws `add` in the middle of `area`, `width` wide and as tall as it turns
+/// out to be. What it draws is centred along each line too.
+pub(crate) fn centred(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    area: egui::Rect,
+    width: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let before: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(300.0);
+    let size = egui::vec2(width.min(area.width() - 32.0), before);
+    let rect = egui::Rect::from_center_size(area.center(), size);
+    let layout = egui::Layout::top_down(egui::Align::Center);
+    let drawn = ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(layout), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        add(ui);
+        ui.min_rect().height()
+    });
+    if (drawn.inner - before).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, drawn.inner));
+        ui.ctx().request_discard("the height was not known");
+    }
 }
 
 /// Unix milliseconds, for the "last connected" column.

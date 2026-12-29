@@ -1,132 +1,257 @@
-//! What a lost session leaves on the screen: why, and the way back.
+//! What a session leaves on the screen: why it is over, and the way back.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use egui::FontId;
+use egui::{pos2, vec2, Color32, Frame, Id, Margin, Rect, Ui};
 
+use crate::controls::{button_row, text, Button};
 use crate::reconnect::{Reconnect, ATTEMPTS};
-use crate::state::{Action, Edit, EndedUi, Route};
-use crate::theme::{space, Palette};
-use crate::widgets;
+use crate::runtime::EndedBy;
+use crate::screens::screen_pair;
+use crate::stage_view;
+use crate::state::{Action, AppState, Edit, EndedUi, Route};
+use crate::theme::{self, ease, motion, radius, Face, Palette};
+use crate::views::session::stage_in;
+use crate::views::{appeared, centred};
 
-pub fn show(ui: &mut egui::Ui, palette: &Palette, ended: &EndedUi, out: &mut Vec<Action>) {
-    ui.add_space(ui.available_height() * 0.22);
-    ui.vertical_centered(|ui| {
-        ui.label(
-            egui::RichText::new(format!(
-                "The session with {} was lost",
-                ended.remote_label()
-            ))
-            .font(FontId::proportional(18.0))
-            .color(palette.text),
-        );
-        ui.add_space(space::XS);
-        widgets::hint(ui, palette, &ended.why);
-        ui.add_space(space::LG);
-        match ended.reconnect.as_ref().unwrap_or(&Reconnect::Calling) {
-            Reconnect::Waiting { attempt, until } => {
-                ui.label(waiting(*attempt, *until, Instant::now()));
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(250));
-            }
-            Reconnect::Calling => {
-                ui.label("Reconnecting…");
-            }
-            Reconnect::Offered { note, .. } => {
-                if let Some(note) = note {
-                    ui.label(note);
-                }
-            }
-        }
-        ui.add_space(space::MD);
-        buttons(ui, palette, ended, out);
-    });
-}
-
-fn waiting(attempt: u32, until: Instant, now: Instant) -> String {
-    let left = until.saturating_duration_since(now).as_secs_f32().ceil() as u64;
-    match left {
-        0 => format!("Reconnecting (attempt {attempt} of {ATTEMPTS})…"),
-        s => format!("Reconnecting in {s} s (attempt {attempt} of {ATTEMPTS})"),
+pub fn show(ui: &mut Ui, state: &AppState, ended: &EndedUi, out: &mut Vec<Action>) {
+    if ended.returning() {
+        returning(ui, state, ended, out);
+    } else {
+        over(ui, &state.palette, ended, out);
     }
 }
 
-fn buttons(ui: &mut egui::Ui, palette: &Palette, ended: &EndedUi, out: &mut Vec<Action>) {
-    // Stacked, because a row of buttons cannot be centred without knowing
-    // their widths first.
-    match ended.reconnect.as_ref().unwrap_or(&Reconnect::Calling) {
-        Reconnect::Offered {
-            password_gone: true,
-            ..
-        } => {
-            if widgets::primary_button(ui, palette, "Enter the password again…", true).clicked() {
-                out.push(Action::Edit(Edit::ConnectId(ended.remote.grouped())));
+fn over(ui: &mut Ui, p: &Palette, ended: &EndedUi, out: &mut Vec<Action>) {
+    let area = ui.max_rect();
+    let id = Id::new(("remu-ended", ended.remote));
+    let there = !appeared(ui.ctx(), id);
+    let gap = ease(ui.ctx(), id.with("gap"), there, motion::SCREEN);
+    let main = id.with("main");
+    centred(ui, id.with("height"), area, 520.0, |ui| {
+        let saved = ended.alias.as_deref().unwrap_or_default();
+        screen_pair(ui, p, p.bg, Some(ended.remote), saved, gap);
+        ui.add_space(26.0);
+        let remote = ended.remote_label();
+        text(
+            ui,
+            Face::Title,
+            p.text,
+            format!("Session with {remote} ended"),
+        );
+        ui.add_space(4.0);
+        text(ui, Face::Body, p.text_2, reason(ended));
+        if let Some(Reconnect::Offered {
+            note: Some(note), ..
+        }) = &ended.reconnect
+        {
+            ui.add_space(2.0);
+            text(ui, Face::Body, p.text_2, note.as_str());
+        }
+        ui.add_space(24.0);
+
+        // The one that was controlled has nobody to call back.
+        if !ended.controller {
+            let [home] = button_row(ui, p, [Button::primary("Back to Home").large().id(main)]);
+            if home.clicked() {
                 out.push(Action::Navigate(Route::Home));
             }
+            return;
         }
-        Reconnect::Offered { .. } => {
-            if widgets::primary_button(ui, palette, "Reconnect", true).clicked() {
+        let password_gone = matches!(
+            ended.reconnect,
+            Some(Reconnect::Offered {
+                password_gone: true,
+                ..
+            })
+        );
+        let again = if password_gone {
+            "Enter the password again\u{2026}"
+        } else {
+            "Reconnect"
+        };
+        let [home, back] = button_row(
+            ui,
+            p,
+            [
+                Button::secondary("Back to Home").large(),
+                Button::primary(again).large().id(main),
+            ],
+        );
+        if home.clicked() {
+            out.push(Action::Navigate(Route::Home));
+        } else if back.clicked() {
+            if password_gone {
+                out.push(Action::Navigate(Route::Home));
+                out.push(Action::Edit(Edit::ConnectId(ended.remote.grouped())));
+            } else if ended.reconnect.is_some() {
                 out.push(Action::Reconnect);
+            } else {
+                // Somebody ended it, so nothing of it was kept: a new call,
+                // which rings where calls ring.
+                out.push(Action::Navigate(Route::Home));
+                out.push(Action::ConnectTo(ended.remote));
             }
         }
-        Reconnect::Waiting { .. } => {
-            if widgets::primary_button(ui, palette, "Reconnect now", true).clicked() {
-                out.push(Action::Reconnect);
-            }
-            ui.add_space(space::XS);
-            if widgets::ghost_button(ui, palette, "Stop trying", false, true).clicked() {
-                out.push(Action::StopReconnecting);
-            }
-        }
-        Reconnect::Calling => {
-            if widgets::ghost_button(ui, palette, "Stop trying", false, true).clicked() {
-                out.push(Action::StopReconnecting);
-            }
-        }
+    });
+    if !there {
+        ui.memory_mut(|m| m.request_focus(main));
     }
-    ui.add_space(space::XS);
-    if widgets::ghost_button(ui, palette, "Close", false, true).clicked() {
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         out.push(Action::Navigate(Route::Home));
     }
 }
 
+/// Who or what ended it, and how long it had been up.
+fn reason(ended: &EndedUi) -> String {
+    let after = lasted(ended.lasted).map_or_else(String::new, |time| format!(" after {time}"));
+    match ended.by {
+        EndedBy::You => format!("You ended it{after}."),
+        EndedBy::Them => format!("They ended it{after}."),
+        EndedBy::Nobody if ended.why.trim().is_empty() => {
+            "The connection was lost and did not come back.".to_owned()
+        }
+        EndedBy::Nobody => ended.why.clone(),
+    }
+}
+
+/// A session's length in words, or nothing for one too short to have one.
+fn lasted(time: Duration) -> Option<String> {
+    let count = |n: u64, unit: &str| match n {
+        1 => format!("1 {unit}"),
+        n => format!("{n} {unit}s"),
+    };
+    let minutes = time.as_secs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => None,
+        (0, m) => Some(count(m, "minute")),
+        (h, 0) => Some(count(h, "hour")),
+        (h, m) => Some(format!("{} {}", count(h, "hour"), count(m, "minute"))),
+    }
+}
+
+/// The lost session, with its last picture still up, while Remu gets back
+/// into it.
+fn returning(ui: &mut Ui, state: &AppState, ended: &EndedUi, out: &mut Vec<Action>) {
+    let p = Palette::DARK;
+    if !state.palette.is_dark() {
+        theme::restyle(ui.style_mut(), &p);
+    }
+    let window = ui.max_rect();
+    let stage = stage_in(window, state, false);
+    ui.painter().rect_filled(window, 0.0, p.stage);
+    if let Some((texture, size)) = &ended.frame {
+        let ppp = ui.ctx().pixels_per_point();
+        let pan = ui
+            .data(|d| d.get_temp(Id::new("remu-stage-pan")))
+            .unwrap_or_default();
+        let picture = stage_view::place(stage, *size, ppp, ended.view_mode, pan);
+        ui.painter_at(stage).image(
+            texture.id(),
+            picture,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            // Plainly not live any more.
+            Color32::from_gray(89),
+        );
+    }
+
+    let waiting = match ended.reconnect {
+        Some(Reconnect::Waiting { attempt, until }) => Some((attempt, until)),
+        _ => None,
+    };
+    centred(ui, Id::new("remu-returning"), stage, 420.0, |ui| {
+        Frame::new()
+            .fill(p.surface)
+            .corner_radius(radius::DIALOG)
+            .shadow(p.float())
+            .inner_margin(Margin::symmetric(40, 30))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                    let saved = ended.alias.as_deref().unwrap_or_default();
+                    screen_pair(ui, &p, p.surface, Some(ended.remote), saved, 0.0);
+                    ui.add_space(20.0);
+                    text(ui, Face::Title, p.text, "Connection lost");
+                    ui.add_space(2.0);
+                    let now = Instant::now();
+                    let what = progress(&ended.remote_label(), waiting, now);
+                    text(ui, Face::Body, p.text_2, what);
+                    if let Some((_, until)) = waiting {
+                        ui.ctx().request_repaint_after(next_second(until, now));
+                    }
+                    ui.add_space(20.0);
+                    let stop = Button::secondary("Stop trying");
+                    if waiting.is_some() {
+                        let now = Button::primary("Reconnect now");
+                        let [stop, now] = button_row(ui, &p, [stop, now]);
+                        if stop.clicked() {
+                            out.push(Action::StopReconnecting);
+                        }
+                        if now.clicked() {
+                            out.push(Action::Reconnect);
+                        }
+                    } else if button_row(ui, &p, [stop])[0].clicked() {
+                        out.push(Action::StopReconnecting);
+                    }
+                });
+            });
+    });
+}
+
+fn progress(remote: &str, waiting: Option<(u32, Instant)>, now: Instant) -> String {
+    let Some((attempt, until)) = waiting else {
+        return format!("Reconnecting to {remote}");
+    };
+    let left = until.saturating_duration_since(now).as_secs_f32().ceil() as u64;
+    match left {
+        0 => format!("Reconnecting to {remote}, attempt {attempt} of {ATTEMPTS}"),
+        s => format!("Reconnecting to {remote} in {s} s, attempt {attempt} of {ATTEMPTS}"),
+    }
+}
+
+/// Until the countdown next reads differently.
+fn next_second(until: Instant, now: Instant) -> Duration {
+    let left = until.saturating_duration_since(now);
+    let part = Duration::from_nanos(u64::from(left.subsec_nanos()));
+    part.max(Duration::from_millis(20))
+}
+
 #[cfg(test)]
 mod tests {
+    use egui_kittest::kittest::Queryable;
+
     use super::*;
     use crate::stage_view::ViewMode;
-    use crate::views::test_support::peer;
-    use egui_kittest::kittest::Queryable;
-    use egui_kittest::Harness;
-    use std::time::Duration;
+    use crate::views::test_support::{click_in, peer};
 
-    fn click(reconnect: Reconnect, label: &str) -> Vec<Action> {
-        let ended = EndedUi {
+    fn left(by: EndedBy, reconnect: Option<Reconnect>) -> EndedUi {
+        EndedUi {
             remote: peer(987_654_321),
             alias: None,
             why: "The other desk went offline.".into(),
-            reconnect: Some(reconnect),
+            reconnect,
             controller: true,
-            by: crate::runtime::EndedBy::Nobody,
+            by,
             lasted: Duration::ZERO,
             pinned: false,
             frame: None,
             view_only: false,
             view_mode: ViewMode::Fit,
+        }
+    }
+
+    fn click(ended: EndedUi, label: &str) -> Vec<Action> {
+        let view = move |ui: &mut Ui, state: &AppState, out: &mut Vec<Action>| {
+            show(ui, state, &ended, out);
         };
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(700.0, 500.0))
-            .build_ui_state(
-                move |ui, out: &mut Vec<Action>| show(ui, &Palette::DARK, &ended, out),
-                Vec::new(),
-            );
-        assert!(harness
-            .query_by_label("The other desk went offline.")
-            .is_some());
-        harness.get_by_label(label).click();
-        // One step: a countdown on the screen never stops asking for frames.
-        harness.step();
-        harness.step();
-        harness.state().clone()
+        click_in(egui::vec2(900.0, 640.0), AppState::default(), view, |h| {
+            h.get_by_label(label).click();
+        })
+    }
+
+    fn lost(reconnect: Reconnect) -> EndedUi {
+        left(EndedBy::Nobody, Some(reconnect))
     }
 
     #[test]
@@ -139,38 +264,86 @@ mod tests {
             attempt: 2,
             until: Instant::now() + Duration::from_secs(9),
         };
-        assert_eq!(click(offered(false), "Reconnect"), vec![Action::Reconnect]);
         assert_eq!(
-            click(offered(true), "Enter the password again…"),
-            vec![
-                Action::Edit(Edit::ConnectId("987 654 321".into())),
-                Action::Navigate(Route::Home)
-            ]
-        );
-        assert_eq!(
-            click(waiting.clone(), "Reconnect now"),
+            click(lost(offered(false)), "Reconnect"),
             vec![Action::Reconnect]
         );
         assert_eq!(
-            click(waiting, "Stop trying"),
+            click(lost(offered(true)), "Enter the password again\u{2026}"),
+            vec![
+                Action::Navigate(Route::Home),
+                Action::Edit(Edit::ConnectId("987 654 321".into())),
+            ]
+        );
+        assert_eq!(
+            click(lost(waiting.clone()), "Reconnect now"),
+            vec![Action::Reconnect]
+        );
+        assert_eq!(
+            click(lost(waiting), "Stop trying"),
             vec![Action::StopReconnecting]
         );
         assert_eq!(
-            click(Reconnect::Calling, "Stop trying"),
+            click(lost(Reconnect::Calling), "Stop trying"),
             vec![Action::StopReconnecting]
         );
         assert_eq!(
-            click(offered(false), "Close"),
+            click(lost(offered(false)), "Back to Home"),
             vec![Action::Navigate(Route::Home)]
         );
     }
 
     #[test]
+    fn a_session_somebody_ended_is_called_again_from_home() {
+        assert_eq!(
+            click(left(EndedBy::Them, None), "Reconnect"),
+            vec![
+                Action::Navigate(Route::Home),
+                Action::ConnectTo(peer(987_654_321))
+            ]
+        );
+    }
+
+    #[test]
+    fn the_desk_that_was_controlled_is_not_offered_a_way_back_in() {
+        let ended = EndedUi {
+            controller: false,
+            ..left(EndedBy::Them, None)
+        };
+        let view = move |ui: &mut Ui, state: &AppState, out: &mut Vec<Action>| {
+            show(ui, state, &ended, out);
+        };
+        let out = click_in(egui::vec2(900.0, 640.0), AppState::default(), view, |h| {
+            assert!(h.query_by_label("Reconnect").is_none());
+            h.key_press(egui::Key::Escape);
+        });
+        assert_eq!(out, [Action::Navigate(Route::Home)]);
+    }
+
+    #[test]
+    fn the_reason_says_who_ended_it_and_when() {
+        let ended = |by, seconds| {
+            reason(&EndedUi {
+                lasted: Duration::from_secs(seconds),
+                ..left(by, None)
+            })
+        };
+        assert_eq!(ended(EndedBy::You, 40), "You ended it.");
+        assert_eq!(ended(EndedBy::You, 65), "You ended it after 1 minute.");
+        assert_eq!(
+            ended(EndedBy::Them, 2 * 3600 + 300),
+            "They ended it after 2 hours 5 minutes."
+        );
+        assert_eq!(ended(EndedBy::Nobody, 60), "The other desk went offline.");
+    }
+
+    #[test]
     fn the_countdown_rounds_up_and_never_goes_below_zero() {
         let now = Instant::now();
-        let at = |ms| waiting(1, now + Duration::from_millis(ms), now);
-        assert_eq!(at(1200), "Reconnecting in 2 s (attempt 1 of 7)");
-        assert_eq!(at(0), "Reconnecting (attempt 1 of 7)…");
-        assert_eq!(waiting(1, now, now + Duration::from_secs(3)), at(0));
+        let at = |ms| progress("X", Some((1, now + Duration::from_millis(ms))), now);
+        assert_eq!(at(1200), "Reconnecting to X in 2 s, attempt 1 of 7");
+        assert_eq!(at(0), "Reconnecting to X, attempt 1 of 7");
+        let late = now + Duration::from_secs(3);
+        assert_eq!(progress("X", Some((1, now)), late), at(0));
     }
 }

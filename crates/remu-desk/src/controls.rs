@@ -189,14 +189,29 @@ impl<'a> Button<'a> {
         self
     }
 
-    pub fn show(self, ui: &mut Ui, p: &Palette) -> Response {
-        let ctx = ui.ctx().clone();
+    /// The height, the room at either end, the corner and the type.
+    fn metrics(&self) -> (f32, f32, u8, Face) {
         let (height, padding, corner, face) = if self.large {
             (LARGE_HEIGHT, 20.0, radius::LARGE, Face::StrongLarge)
         } else {
             (BUTTON_HEIGHT, 14.0, radius::CONTROL, Face::Strong)
         };
-        let height = self.height.unwrap_or(height);
+        (self.height.unwrap_or(height), padding, corner, face)
+    }
+
+    /// How wide it will be, for centring a row of them.
+    pub fn measure(&self, ctx: &Context) -> f32 {
+        let (_, padding, _, face) = self.metrics();
+        let icon = if self.icon.is_some() { 26.0 } else { 0.0 };
+        self.width.unwrap_or_else(|| {
+            let label = face.line_galley(ctx, self.label, Color32::PLACEHOLDER, f32::INFINITY);
+            label.size().x + icon + 2.0 * padding
+        })
+    }
+
+    pub fn show(self, ui: &mut Ui, p: &Palette) -> Response {
+        let ctx = ui.ctx().clone();
+        let (height, padding, corner, face) = self.metrics();
         let icon_width = if self.icon.is_some() { 18.0 + 8.0 } else { 0.0 };
         let limit = self
             .width
@@ -300,6 +315,32 @@ impl<'a> Button<'a> {
         let t = ctx.animate_bool_with_time(response.id, response.hovered(), motion::HOVER);
         (blend(rest, hover, t), blend(ink, ink_hover, t))
     }
+}
+
+/// Buttons side by side in the middle of what there is.
+pub fn button_row<const N: usize>(
+    ui: &mut Ui,
+    p: &Palette,
+    buttons: [Button<'_>; N],
+) -> [Response; N] {
+    const GAP: f32 = 8.0;
+    let widths: f32 = buttons.iter().map(|b| b.measure(ui.ctx())).sum();
+    let width = widths + GAP * N.saturating_sub(1) as f32;
+    let height = buttons.iter().map(|b| b.metrics().0).fold(0.0, f32::max);
+    let indent = ((ui.available_width() - width) / 2.0).max(0.0);
+    let size = vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(indent);
+        let mut first = true;
+        buttons.map(|button| {
+            if !std::mem::take(&mut first) {
+                ui.add_space(GAP);
+            }
+            button.show(ui, p)
+        })
+    })
+    .inner
 }
 
 /// A square button that is only an icon. `name` is both what a screen reader
@@ -665,6 +706,7 @@ pub const MENU_WIDTH: f32 = 280.0;
 #[must_use = "a menu row does nothing until it is shown"]
 pub struct MenuRow<'a> {
     label: &'a str,
+    name: Option<&'a str>,
     icon: Option<&'a str>,
     shortcut: &'a str,
     ticked: bool,
@@ -676,6 +718,7 @@ impl<'a> MenuRow<'a> {
     pub fn new(label: &'a str) -> Self {
         Self {
             label,
+            name: None,
             icon: None,
             shortcut: "",
             ticked: false,
@@ -686,6 +729,12 @@ impl<'a> MenuRow<'a> {
 
     pub fn icon(mut self, glyph: &'a str) -> Self {
         self.icon = Some(glyph);
+        self
+    }
+
+    /// What a screen reader says, where the label alone is not enough.
+    pub fn name(mut self, name: &'a str) -> Self {
+        self.name = Some(name);
         self
     }
 
@@ -733,11 +782,12 @@ impl<'a> MenuRow<'a> {
             Sense::hover()
         };
         let response = ui.allocate_response(vec2(width, 36.0 + extra), sense);
+        let name = self.name.unwrap_or(self.label);
         response.widget_info(|| {
             if self.tick_column {
-                WidgetInfo::selected(WidgetType::Button, enabled, self.ticked, self.label)
+                WidgetInfo::selected(WidgetType::Button, enabled, self.ticked, name)
             } else {
-                WidgetInfo::labeled(WidgetType::Button, enabled, self.label)
+                WidgetInfo::labeled(WidgetType::Button, enabled, name)
             }
         });
         let rect = response.rect;

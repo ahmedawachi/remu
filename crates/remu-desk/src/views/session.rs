@@ -1,38 +1,56 @@
-//! The live session: the remote picture, the toolbar, chat and files.
+//! A live session: the other desk's picture, and what is typed and clicked on
+//! it.
 //!
 //! The stage is painted rather than built from widgets. That is deliberate: the
 //! frame, the letterbox bars and the placeholder all have to occupy exactly the
 //! rect the pointer is normalized against, and a painter cannot accidentally
 //! advance the layout cursor out from under that rect.
+//!
+//! It is dark whatever the theme, because what is looked at is the other
+//! screen. The desk being controlled has a screen of its own, in
+//! [`super::sharing`].
 
-use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Vec2,
-};
-use remu_proto::{DisplayInfo, InputEvent};
+use egui::{pos2, vec2, Color32, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui_phosphor::regular as icons;
+use remu_proto::InputEvent;
 
+use crate::controls::{button_row, icon, text, Button};
+use crate::screens::screen_pair;
 use crate::stage_view::{self, ViewMode};
-use crate::state::{
-    Action, AppState, Edit, LinkStatus, SessionUi, SidePanel, TransferPhase, TransferRow,
-};
-use crate::theme::{radius, space, Palette, StatusTone};
-use crate::views::{ended, session_menus};
+use crate::state::{Action, AppState, SessionUi, SidePanel};
+use crate::theme::{self, ease, motion, Face, Palette};
+use crate::views::session_toolbar::Reveal;
+use crate::views::{appeared, centred, ended, session_panels, session_toolbar, sharing};
 use crate::widgets;
 
-const TOOLBAR_HEIGHT: f32 = 34.0;
-pub const PANEL_WIDTH: f32 = 320.0;
-/// About what the toolbar's buttons take up.
-const CONTROLS_WIDTH: f32 = 420.0;
+pub const PANEL_WIDTH: f32 = 340.0;
+/// Below this an open panel floats over the picture instead of shrinking it
+/// to a stamp.
+const DOCKS: f32 = 860.0;
+/// Where the macOS window buttons are, over the content.
+const LIGHTS: f32 = 28.0;
 
-pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
-    let palette = &state.palette;
+pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    // While Remu gets back into a lost session there is an attempt under way
+    // here as well, and nothing of it to look at yet.
+    if let Some(ended) = state.ended.as_ref() {
+        ended::show(ui, state, ended, out);
+        return;
+    }
     let Some(session) = state.session.as_ref() else {
-        if let Some(ended) = state.ended.as_ref() {
-            ended::show(ui, palette, ended, out);
-            return;
-        }
-        widgets::card(palette).show(ui, |ui| {
-            widgets::hint(ui, palette, "No session is running.");
+        let area = ui.max_rect();
+        centred(ui, Id::new("remu-no-session"), area, 400.0, |ui| {
+            text(
+                ui,
+                Face::Body,
+                state.palette.text_2,
+                "No session is running.",
+            );
+            ui.add_space(16.0);
+            let home = Button::secondary("Back to Home");
+            if button_row(ui, &state.palette, [home])[0].clicked() {
+                out.push(Action::Navigate(crate::state::Route::Home));
+            }
         });
         return;
     };
@@ -50,217 +68,144 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         out.push(Action::SendFiles(dropped));
     }
 
-    if state.fullscreen {
-        fullscreen(ui, state, session, out);
-        return;
-    }
-    ui.data_mut(|d| d.remove::<Reveal>(egui::Id::new(REVEAL)));
-
-    let full = ui.available_rect_before_wrap();
-    let panel_gutter = if session.panel == SidePanel::None {
-        0.0
+    if session.role_is_controller {
+        controlling(ui, state, session, out);
     } else {
-        PANEL_WIDTH + space::MD
-    };
-    let stage_width = (full.width() - panel_gutter).max(160.0);
-    let stage_height = (full.height() - TOOLBAR_HEIGHT - space::SM).max(120.0);
-
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            vec2(stage_width, full.height()),
-            Layout::top_down(Align::Min),
-            |ui| {
-                let (_, rect) = ui.allocate_space(vec2(stage_width, stage_height));
-                stage(ui, state, session, rect, out);
-                ui.add_space(space::SM);
-                toolbar(ui, state, session, out);
-            },
-        );
-
-        if session.panel != SidePanel::None {
-            ui.add_space(space::MD);
-            ui.allocate_ui_with_layout(
-                vec2(PANEL_WIDTH, full.height()),
-                Layout::top_down(Align::Min),
-                |ui| side_panel(ui, state, session, out),
-            );
-        }
-    });
-}
-
-fn side_panel(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut Vec<Action>) {
-    match session.panel {
-        SidePanel::Chat => chat_panel(ui, state, session, out),
-        SidePanel::Files => files_panel(ui, state, session, out),
-        SidePanel::None => {}
+        sharing::show(ui, state, session, out);
     }
 }
 
-/// Where the fullscreen toolbar's [`Reveal`] lives in egui's memory.
-const REVEAL: &str = "remu-fullscreen-toolbar";
-/// How long the toolbar stays on entering fullscreen, so it is known to exist.
-const REVEAL_FIRST: f64 = 4.0;
-/// How long it stays after the pointer has left it.
-const REVEAL_LINGER: f64 = 1.2;
-/// How long the pointer rests on the top edge before the toolbar comes. The
-/// other screen's own menus are up there, and passing over them must not
-/// bring it out.
-const REVEAL_DWELL: f64 = 0.25;
-
-/// When the fullscreen toolbar is shown.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Reveal {
-    until: f64,
-    at_edge_since: Option<f64>,
-    /// Where the toolbar was drawn last frame.
-    bar: Rect,
+/// The picture over the whole window, less what must not cover it.
+pub(super) fn stage_in(window: Rect, state: &AppState, panel: bool) -> Rect {
+    let mut stage = window;
+    if state.platform == "macos" && !state.fullscreen {
+        stage.min.y += LIGHTS;
+    }
+    if panel && window.width() >= DOCKS {
+        stage.max.x -= PANEL_WIDTH;
+    }
+    stage
 }
 
-impl Reveal {
-    fn entered(now: f64) -> Self {
-        Self {
-            until: now + REVEAL_FIRST,
-            at_edge_since: None,
-            bar: Rect::NOTHING,
+fn controlling(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut Vec<Action>) {
+    let p = Palette::DARK;
+    if !state.palette.is_dark() {
+        theme::restyle(ui.style_mut(), &p);
+    }
+    let ctx = ui.ctx().clone();
+    let window = ui.max_rect();
+    let panel = session.panel != SidePanel::None;
+    let stage_rect = stage_in(window, state, panel);
+    ui.painter().rect_filled(window, 0.0, p.stage);
+
+    let mut reveal = Reveal::load(&ctx, session);
+    if session_toolbar::summoned(&ctx) {
+        reveal.grab = true;
+    }
+    let menu = egui::Popup::is_any_open(&ctx);
+    let local = reveal.focused || reveal.panel_focused || session.panel == SidePanel::Chat;
+    if local && !menu && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        // From the toolbar it only gives the keyboard back.
+        if panel && !reveal.focused {
+            out.push(Action::SetPanel(SidePanel::None));
         }
     }
 
-    /// Whether the toolbar shows this frame.
-    fn step(&mut self, now: f64, top: f32, pointer: Option<Pos2>, menu_open: bool) -> bool {
-        let shown = now < self.until;
-        if pointer.is_some_and(|p| p.y <= top + 3.0) {
-            let since = *self.at_edge_since.get_or_insert(now);
-            if now - since >= REVEAL_DWELL {
-                self.until = self.until.max(now + REVEAL_LINGER);
-            }
+    let stage_id = stage(ui, state, session, stage_rect, reveal.grab, out);
+    if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+        drop_overlay(ui, &p, session, stage_rect);
+    }
+
+    if panel {
+        if window.width() >= DOCKS {
+            let side = Rect::from_min_max(pos2(stage_rect.right(), window.top()), window.max);
+            session_panels::show(ui, &p, session, side, out);
         } else {
-            self.at_edge_since = None;
+            session_panels::float(&ctx, &p, session, window, out);
         }
-        let on_bar = pointer.is_some_and(|p| self.bar.expand(space::MD).contains(p));
-        if shown && (on_bar || menu_open) {
-            self.until = self.until.max(now + REVEAL_LINGER);
-        }
-        now < self.until
     }
+    let within = Rect::from_min_max(pos2(stage_rect.left(), window.top()), stage_rect.max);
+    session_toolbar::show(ui, state, session, window, within, &mut reveal, out);
+    reveal.panel_focused =
+        panel && !reveal.focused && ctx.memory(|m| m.focused().is_some_and(|id| id != stage_id));
+    reveal.store(&ctx, session);
 }
 
-/// The remote picture over the whole window, with the toolbar on call at the
-/// top edge.
-fn fullscreen(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut Vec<Action>) {
-    let palette = &state.palette;
-    let full = ui.max_rect();
-    let mut rect = full;
-    if session.panel != SidePanel::None {
-        rect.max.x -= PANEL_WIDTH + space::MD * 2.0;
-        let panel = Rect::from_min_max(pos2(rect.max.x, full.min.y), full.max).shrink(space::MD);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
-            side_panel(ui, state, session, out);
-        });
-    }
-    stage(ui, state, session, rect, out);
-
-    let id = egui::Id::new(REVEAL);
-    let (now, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
-    let mut reveal = ui
-        .data(|d| d.get_temp::<Reveal>(id))
-        .unwrap_or_else(|| Reveal::entered(now));
-    if reveal.step(now, full.top(), pointer, egui::Popup::is_any_open(ui.ctx())) {
-        // macOS slides its menu bar over the window when the pointer reaches
-        // the top edge, which is also what brings this out.
-        let below = if cfg!(target_os = "macos") { 44.0 } else { 8.0 };
-        let width = (rect.width() - space::LG * 2.0).clamp(200.0, 1040.0);
-        let shown = egui::Area::new(id)
-            .order(egui::Order::Middle)
-            .fixed_pos(pos2(rect.center().x - width / 2.0, full.top() + below))
-            .show(ui.ctx(), |ui| {
-                widgets::subtle_card(palette).show(ui, |ui| {
-                    ui.set_width(width - space::SM * 2.0);
-                    toolbar(ui, state, session, out);
-                    widgets::hint(
-                        ui,
-                        palette,
-                        "Rest the pointer on the top edge to bring this back.",
-                    );
-                });
-            });
-        reveal.bar = shown.response.rect;
-        let left = std::time::Duration::from_secs_f64((reveal.until - now).max(0.0));
-        ui.ctx().request_repaint_after(left);
-    } else if reveal.at_edge_since.is_some() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs_f64(REVEAL_DWELL));
-    }
-    ui.data_mut(|d| d.insert_temp(id, reveal));
-}
-
-/// The remote picture and the input that goes to it.
+/// The remote picture and the input that goes to it. Returns the id it is
+/// known by.
 fn stage(
-    ui: &mut egui::Ui,
+    ui: &mut Ui,
     state: &AppState,
     session: &SessionUi,
     rect: Rect,
+    grabbed: bool,
     out: &mut Vec<Action>,
-) {
+) -> Id {
     // A fixed id: going fullscreen lays the screen out differently, and a key
     // held across that still has to be lifted by the same forwarder.
-    let response = ui.interact(rect, egui::Id::new("remu-stage"), Sense::click_and_drag());
-    let (picture, panned) = paint_stage(ui, state, session, rect, &response);
-    if ui.input(|i| !i.raw.hovered_files.is_empty()) {
-        drop_overlay(ui, &state.palette, session, rect);
-    }
-    if session.role_is_controller {
-        let cursor = if session.view_only {
-            egui::CursorIcon::Default
-        } else {
-            egui::CursorIcon::Crosshair
-        };
-        let response = response.on_hover_cursor(cursor);
-        forward_input(ui, session, rect, picture, panned, &response, out);
-    }
+    let response = ui.interact(rect, Id::new("remu-stage"), Sense::click_and_drag());
+    let id = response.id;
+    let (picture, panned) = match session.frame.as_ref() {
+        Some((texture, size)) => {
+            let (picture, panned) = place_picture(ui, session, rect, *size, &response);
+            // Clipped, because at its original size it reaches past the stage.
+            ui.painter_at(rect).image(
+                texture.id(),
+                picture,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            (picture, panned)
+        }
+        None => {
+            starting(ui, state, session, rect, out);
+            (rect, false)
+        }
+    };
+    let cursor = if session.view_only || session.frame.is_none() {
+        egui::CursorIcon::Default
+    } else {
+        egui::CursorIcon::Crosshair
+    };
+    let response = response.on_hover_cursor(cursor);
+    forward_input(ui, session, rect, picture, panned, &response, grabbed, out);
+    id
 }
 
-/// Paints the stage and returns where the picture ended up, which is the rect
-/// every pointer coordinate is measured against, and whether it was panned
-/// this frame.
-fn paint_stage(
-    ui: &mut egui::Ui,
+/// What there is to see before the first picture: the two screens, on their
+/// way over each other.
+fn starting(
+    ui: &mut Ui,
     state: &AppState,
     session: &SessionUi,
     stage: Rect,
-    response: &egui::Response,
-) -> (Rect, bool) {
-    let palette = &state.palette;
-    if state.fullscreen {
-        ui.painter().rect_filled(stage, 0.0, palette.stage);
-    } else {
-        ui.painter().rect(
-            stage,
-            CornerRadius::same(radius::MD),
-            palette.stage,
-            Stroke::new(1.0, palette.line),
-            StrokeKind::Inside,
-        );
-    }
-
-    if !session.role_is_controller {
-        host_card(ui, state, session, stage);
-        return (stage, false);
-    }
-
-    let Some((texture, size)) = session.frame.as_ref() else {
-        placeholder(ui, state, session, stage);
-        return (stage, false);
-    };
-
-    let (picture, panned) = place_picture(ui, session, stage, *size, response);
-    // Clipped, because at its original size it reaches past the stage.
-    ui.painter_at(stage).image(
-        texture.id(),
-        picture,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
-    (picture, panned)
+    out: &mut Vec<Action>,
+) {
+    let p = Palette::DARK;
+    let id = Id::new(("remu-starting", session.remote, session.opened_at));
+    let there = !appeared(ui.ctx(), id);
+    let gap = 0.4 * (1.0 - ease(ui.ctx(), id.with("gap"), there, motion::SCREEN));
+    centred(ui, id.with("height"), stage, 520.0, |ui| {
+        let saved = session.remote_alias.as_deref().unwrap_or_default();
+        screen_pair(ui, &p, p.stage, Some(session.remote), saved, gap);
+        ui.add_space(24.0);
+        let remote = session.remote_label();
+        text(ui, Face::Title, p.text, format!("Connecting to {remote}"));
+        ui.add_space(2.0);
+        let what = if session.channels_open {
+            "Waiting for the first picture"
+        } else if state.link == crate::state::LinkStatus::Asking {
+            "Waiting to be let in"
+        } else {
+            "Setting up the connection"
+        };
+        text(ui, Face::Body, p.text_2, what);
+        ui.add_space(20.0);
+        let [end] = button_row(ui, &p, [Button::end("End").name("End the session")]);
+        if end.clicked() {
+            end_session(session, out);
+        }
+    });
 }
 
 /// Where the picture goes, after this frame's panning.
@@ -310,24 +255,32 @@ fn place_picture(
 }
 
 /// Shown while files are dragged over the window: what dropping them will do.
-fn drop_overlay(ui: &egui::Ui, palette: &Palette, session: &SessionUi, stage: Rect) {
-    ui.painter().rect(
+fn drop_overlay(ui: &Ui, p: &Palette, session: &SessionUi, stage: Rect) {
+    let painter = ui.painter();
+    painter.rect(
         stage,
-        CornerRadius::same(radius::MD),
-        palette.soft.gamma_multiply(0.9),
-        Stroke::new(2.0, palette.blue),
+        0.0,
+        p.soft.gamma_multiply(0.9),
+        Stroke::new(2.0, p.link),
         StrokeKind::Inside,
     );
-    let note = match can_send_files(session) {
-        Ok(()) => format!("Drop to send to {}", session.remote_label()),
-        Err(why) => why.to_owned(),
+    let (note, ink) = match can_send_files(session) {
+        Ok(()) => (
+            format!("Drop to send to {}", session.remote_label()),
+            p.text,
+        ),
+        Err(why) => (why.to_owned(), p.warn),
     };
-    widgets::centered_note(
-        ui,
-        palette,
-        Rect::from_center_size(stage.center(), vec2(stage.width(), 20.0)),
-        &note,
+    let at = stage.center();
+    icon(
+        painter,
+        at - vec2(0.0, 26.0),
+        icons::FILE_ARROW_UP,
+        40.0,
+        ink,
     );
+    let galley = Face::Title.line_galley(ui.ctx(), &note, ink, stage.width() - 40.0);
+    painter.galley(at + vec2(-galley.size().x / 2.0, 10.0), galley, ink);
 }
 
 /// Whether this desk can send files now, and if not, why not.
@@ -335,117 +288,14 @@ fn drop_overlay(ui: &egui::Ui, palette: &Palette, session: &SessionUi, stage: Re
 /// A controller knows what the host allows. A host sending to its controller
 /// finds out from the answer, since each side decides for itself what it
 /// takes.
-fn can_send_files(session: &SessionUi) -> Result<(), &'static str> {
+pub(super) fn can_send_files(session: &SessionUi) -> Result<(), &'static str> {
     if !session.channels_open {
-        return Err("Available once the session has finished connecting.");
+        return Err("Available once connected");
     }
     if session.role_is_controller && !session.permissions.files {
-        return Err("The other desk has file transfer switched off.");
+        return Err("The other desk has files switched off");
     }
     Ok(())
-}
-
-/// What the controller sees before the first frame arrives.
-fn placeholder(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) {
-    let palette = &state.palette;
-    let centre = stage.center();
-    let remote = session.remote.grouped();
-    let note = if state.link == LinkStatus::Asking {
-        format!("Waiting for {remote} to let you in…")
-    } else {
-        format!("Negotiating session with {remote}…")
-    };
-    spinner(ui, palette.blue, centre - vec2(0.0, 24.0), 13.0);
-    widgets::centered_note(
-        ui,
-        palette,
-        Rect::from_center_size(centre + vec2(0.0, 14.0), vec2(stage.width(), 20.0)),
-        &note,
-    );
-    // Without this the arc freezes: egui only repaints on input.
-    ui.ctx().request_repaint();
-}
-
-/// A rotating arc, drawn as line segments so it needs no widget and no texture.
-fn spinner(ui: &egui::Ui, color: Color32, centre: Pos2, radius: f32) {
-    const SEGMENTS: usize = 18;
-    let time = ui.input(|i| i.time) as f32;
-    let start = time * 3.0;
-    let painter = ui.painter();
-    for i in 0..SEGMENTS {
-        let t0 = start + i as f32 * 0.09;
-        let t1 = t0 + 0.07;
-        let fade = i as f32 / SEGMENTS as f32;
-        painter.line_segment(
-            [
-                centre + Vec2::angled(t0) * radius,
-                centre + Vec2::angled(t1) * radius,
-            ],
-            Stroke::new(2.5, color.gamma_multiply(fade)),
-        );
-    }
-}
-
-/// The host's side of a session: no picture, just what the other end can do.
-fn host_card(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) {
-    let palette = &state.palette;
-    let painter = ui.painter();
-    let mut y = stage.center().y - 48.0;
-
-    painter.text(
-        pos2(stage.center().x, y),
-        Align2::CENTER_CENTER,
-        "Sharing your screen",
-        FontId::proportional(16.0),
-        palette.text,
-    );
-    y += 28.0;
-    painter.text(
-        pos2(stage.center().x, y),
-        Align2::CENTER_CENTER,
-        format!("Connected to {}.", session.remote.grouped()),
-        FontId::proportional(13.0),
-        palette.text_2,
-    );
-    y += 28.0;
-    let showing = session
-        .active_display_info()
-        .map(|d| format!("Showing: {}", display_name(&session.displays, d)));
-    for line in showing.into_iter().chain([
-        format!(
-            "Keyboard & mouse: {}",
-            yes_no(session.permissions.input, "forwarded", "blocked")
-        ),
-        format!(
-            "File transfer: {}",
-            yes_no(session.permissions.files, "allowed", "blocked")
-        ),
-        format!(
-            "Clipboard: {}",
-            yes_no(session.permissions.clipboard, "shared", "blocked")
-        ),
-        format!(
-            "Choosing a display: {}",
-            yes_no(session.permissions.display_switch, "allowed", "blocked")
-        ),
-    ]) {
-        painter.text(
-            pos2(stage.center().x, y),
-            Align2::CENTER_CENTER,
-            line,
-            FontId::proportional(13.0),
-            palette.text_3,
-        );
-        y += 20.0;
-    }
-}
-
-fn yes_no(flag: bool, yes: &'static str, no: &'static str) -> &'static str {
-    if flag {
-        yes
-    } else {
-        no
-    }
 }
 
 /// Turns this frame's egui input into remote input events.
@@ -454,6 +304,7 @@ fn yes_no(flag: bool, yes: &'static str, no: &'static str) -> &'static str {
 /// only a host that permits input receives it, and the keyboard is only
 /// forwarded when no local text field has focus — otherwise typing a chat
 /// message would also type it on the remote machine.
+#[allow(clippy::too_many_arguments)]
 fn forward_input(
     ui: &egui::Ui,
     session: &SessionUi,
@@ -461,6 +312,7 @@ fn forward_input(
     picture: Rect,
     panned: bool,
     response: &egui::Response,
+    grabbed: bool,
     out: &mut Vec<Action>,
 ) {
     // The forwarder has to remember what it pressed on the host between frames,
@@ -483,7 +335,7 @@ fn forward_input(
     let menu = egui::Popup::is_any_open(ui.ctx());
     let pressed = response.is_pointer_button_down_on();
     let elsewhere =
-        menu || !pressed && ui.memory(|m| m.focused().is_some_and(|w| w != response.id));
+        menu || grabbed || !pressed && ui.memory(|m| m.focused().is_some_and(|w| w != response.id));
     let keyboard = keyboard_is_ours(session.panel, elsewhere);
     hold_keyboard_focus(ui, response, keyboard);
 
@@ -560,15 +412,6 @@ fn hold_keyboard_focus(ui: &egui::Ui, stage: &egui::Response, keyboard: bool) {
     });
 }
 
-/// Turns only watching on or off. The host lets go of everything first: once
-/// it is on there is nothing left that would lift a key or button held now.
-fn set_view_only(on: bool, out: &mut Vec<Action>) {
-    if on {
-        out.push(Action::RemoteInput(InputEvent::ReleaseAll));
-    }
-    out.push(Action::SetViewOnly(on));
-}
-
 /// Whether this frame's keystrokes belong to the remote machine or to us.
 ///
 /// The chat panel and any focused text field are local typing surfaces:
@@ -584,409 +427,22 @@ fn keyboard_is_ours(panel: SidePanel, local_focus: bool) -> bool {
 /// button we pressed on the host has to come up now — after this there is no
 /// channel left to lift it on, and the host would hold it until a human pressed
 /// it locally.
-fn end_session(session: &SessionUi, out: &mut Vec<Action>) {
+pub(super) fn end_session(session: &SessionUi, out: &mut Vec<Action>) {
     if session.role_is_controller {
         out.push(Action::RemoteInput(InputEvent::ReleaseAll));
     }
     out.push(Action::EndSession);
 }
 
-fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut Vec<Action>) {
-    let palette = &state.palette;
-    ui.horizontal(|ui| {
-        let verb = if session.role_is_controller {
-            "Viewing"
-        } else {
-            "Sharing"
-        };
-        widgets::pill(
-            ui,
-            palette,
-            StatusTone::Good,
-            &format!("{verb} · {}", session.remote_label()),
-        );
-
-        // The buttons matter more than the numbers when there is not room for
-        // both beside an open panel.
-        let roomy = ui.available_width() >= CONTROLS_WIDTH + 180.0;
-        if let Some(stats) = session.stats.filter(|_| roomy) {
-            ui.label(
-                egui::RichText::new(format!(
-                    "{:.0} fps · {} kbps · {} ms{}",
-                    stats.fps,
-                    stats.bitrate_kbps,
-                    stats.rtt_ms,
-                    if stats.dropped_frames > 0 {
-                        format!(" · {} dropped", stats.dropped_frames)
-                    } else {
-                        String::new()
-                    }
-                ))
-                .size(11.5)
-                .color(palette.text_3),
-            );
-        }
-        if session.role_is_controller && session.view_only {
-            widgets::pill(ui, palette, StatusTone::Warn, "View only");
-        } else if session.role_is_controller && !session.permissions.input {
-            widgets::pill(ui, palette, StatusTone::Warn, "Input disabled by host");
-        }
-        if session.role_is_controller && !session.permissions.clipboard {
-            widgets::pill(ui, palette, StatusTone::Idle, "Clipboard off on host");
-        }
-        if session.role_is_controller && session.pending_display.is_some() {
-            widgets::pill(ui, palette, StatusTone::Working, "Switching display…");
-        } else if session.role_is_controller
-            && session
-                .active_display_info()
-                .is_some_and(|d| !d.accepts_input)
-        {
-            widgets::pill(ui, palette, StatusTone::Warn, "View only on this display");
-        }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::danger_button(ui, palette, "End", true).clicked() {
-                end_session(session, out);
-            }
-            // An offer waiting on this user is counted on the toggle, so it is
-            // not missed while the chat has the side of the window.
-            let files = match session.pending_offers() {
-                0 => "Files".to_owned(),
-                n => format!("Files · {n}"),
-            };
-            panel_toggle(ui, state, session, SidePanel::Files, &files, out);
-            panel_toggle(ui, state, session, SidePanel::Chat, "Chat", out);
-
-            if session.role_is_controller {
-                let (label, tip) = if state.fullscreen {
-                    ("Exit fullscreen", "Back to a window")
-                } else {
-                    ("⛶", "Fullscreen")
-                };
-                if widgets::ghost_button(ui, palette, label, false, true)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    out.push(Action::ToggleFullscreen);
-                }
-                display_picker(ui, session, out);
-                if widgets::ghost_button(ui, palette, "View only", session.view_only, true)
-                    .on_hover_text(if session.view_only {
-                        "Control the other computer again"
-                    } else {
-                        "Only watch: your keyboard and mouse stay here"
-                    })
-                    .clicked()
-                {
-                    set_view_only(!session.view_only, out);
-                }
-                session_menus::view(ui, palette, session, out);
-                session_menus::keys(ui, palette, session, out);
-            }
-        });
-    });
-}
-
-fn panel_toggle(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    session: &SessionUi,
-    panel: SidePanel,
-    label: &str,
-    out: &mut Vec<Action>,
-) {
-    let active = session.panel == panel;
-    if widgets::ghost_button(ui, &state.palette, label, active, true).clicked() {
-        out.push(Action::SetPanel(if active {
-            SidePanel::None
-        } else {
-            panel
-        }));
-    }
-}
-
-/// Only shown when there is a choice to make: one monitor needs no picker.
-fn has_choice(session: &SessionUi) -> bool {
-    session.displays.len() >= 2
-}
-
-/// Whether `display` can be chosen now, and if not, why not.
-fn display_choice(session: &SessionUi, display: &DisplayInfo) -> Result<(), &'static str> {
-    if session.pending_display.is_some() {
-        return Err("A switch is already under way");
-    }
-    if !session.permissions.display_switch {
-        return Err("The other desk does not let you choose its display");
-    }
-    if !crate::displays::fits_encoder(display.width, display.height) {
-        return Err("Too large for the other desk to stream");
-    }
-    Ok(())
-}
-
-/// Asks for `display`, releasing the host first: the next click after a
-/// switch lands on another screen, and a button still down would drag
-/// across to it.
-fn choose_display(session: &SessionUi, display: &DisplayInfo, out: &mut Vec<Action>) {
-    if display.id == session.active_display || display_choice(session, display).is_err() {
-        return;
-    }
-    out.push(Action::RemoteInput(InputEvent::ReleaseAll));
-    out.push(Action::SwitchDisplay(display.id.clone()));
-}
-
-fn display_picker(ui: &mut egui::Ui, session: &SessionUi, out: &mut Vec<Action>) {
-    if !has_choice(session) {
-        return;
-    }
-    let label = |d: &DisplayInfo| {
-        let name = display_name(&session.displays, d);
-        if d.accepts_input {
-            name
-        } else {
-            format!("{name} · view only")
-        }
-    };
-    let selected = if session.pending_display.is_some() {
-        "Switching…".to_owned()
-    } else {
-        session
-            .active_display_info()
-            .map_or_else(|| "Display".to_owned(), label)
-    };
-    let usable = session.pending_display.is_none() && session.permissions.display_switch;
-    let why_not = if session.permissions.display_switch {
-        "Waiting for the other desk to switch"
-    } else {
-        "The other desk does not let you choose its display"
-    };
-
-    ui.add_enabled_ui(usable, |ui| {
-        egui::ComboBox::from_id_salt("session-display")
-            .width(190.0)
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                for display in &session.displays {
-                    let active = display.id == session.active_display;
-                    let choice = display_choice(session, display);
-                    let response = ui.add_enabled(
-                        active || choice.is_ok(),
-                        egui::Button::selectable(active, label(display)),
-                    );
-                    let response = match choice {
-                        Err(why) => response.on_disabled_hover_text(why),
-                        Ok(()) => response,
-                    };
-                    if response.clicked() {
-                        choose_display(session, display, out);
-                    }
-                }
-            })
-    })
-    .response
-    .on_disabled_hover_text(why_not);
-}
-
-/// A host that reported no name for a monitor still needs one in the list.
-fn display_name(all: &[remu_proto::DisplayInfo], display: &remu_proto::DisplayInfo) -> String {
-    if !display.name.trim().is_empty() {
-        return display.name.clone();
-    }
-    let index = all.iter().position(|d| d.id == display.id).unwrap_or(0);
-    format!("Display {}", index + 1)
-}
-
-fn chat_panel(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut Vec<Action>) {
-    let palette = &state.palette;
-    widgets::card(palette)
-        .inner_margin(egui::Margin::same(space::SM as i8))
-        .show(ui, |ui| {
-            ui.set_min_height(ui.available_height());
-            widgets::section_title(ui, palette, "Chat");
-
-            let input_height = 40.0;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .max_height((ui.available_height() - input_height).max(60.0))
-                .show(ui, |ui| {
-                    if session.chat.is_empty() {
-                        widgets::hint(ui, palette, "No messages yet.");
-                    }
-                    for line in &session.chat {
-                        let layout = if line.mine {
-                            Layout::right_to_left(Align::Min)
-                        } else {
-                            Layout::left_to_right(Align::Min)
-                        };
-                        ui.with_layout(layout, |ui| {
-                            let (fill, fg) = if line.mine {
-                                (palette.blue, egui::Color32::WHITE)
-                            } else {
-                                (palette.raised, palette.text)
-                            };
-                            egui::Frame::new()
-                                .fill(fill)
-                                .corner_radius(CornerRadius::same(radius::MD))
-                                .inner_margin(egui::Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.set_max_width(PANEL_WIDTH * 0.75);
-                                    ui.label(egui::RichText::new(&line.text).size(13.0).color(fg));
-                                });
-                        });
-                    }
-                });
-
-            ui.add_space(space::XS);
-            ui.horizontal(|ui| {
-                let mut draft = session.chat_draft.clone();
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut draft)
-                        .id_salt("chat-draft")
-                        .hint_text("Message…")
-                        .desired_width(ui.available_width() - 70.0),
-                );
-                if draft != session.chat_draft {
-                    out.push(Action::Edit(Edit::ChatDraft(draft)));
-                }
-
-                let sendable = !session.chat_draft.trim().is_empty();
-                let submitted =
-                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let clicked = widgets::primary_button(ui, palette, "Send", sendable).clicked();
-                if sendable && (submitted || clicked) {
-                    out.push(Action::SendChat(session.chat_draft.trim().to_owned()));
-                }
-            });
-        });
-}
-
-fn files_panel(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut Vec<Action>) {
-    let palette = &state.palette;
-    widgets::card(palette)
-        .inner_margin(egui::Margin::same(space::SM as i8))
-        .show(ui, |ui| {
-            ui.set_min_height(ui.available_height());
-            widgets::section_title(ui, palette, "File transfer");
-
-            let sendable = can_send_files(session);
-            if widgets::secondary_button(ui, palette, "Send files…", sendable.is_ok()).clicked() {
-                out.push(Action::PickFiles);
-            }
-            match sendable {
-                Ok(()) => widgets::hint(ui, palette, "Or drop files onto this window."),
-                Err(why) => {
-                    ui.label(egui::RichText::new(why).size(12.0).color(palette.warn));
-                }
-            }
-
-            ui.add_space(space::SM);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if session.transfers.is_empty() {
-                        widgets::hint(ui, palette, "No transfers yet.");
-                    }
-                    // Newest first, so an offer that just arrived is on top.
-                    for row in session.transfers.iter().rev() {
-                        transfer_row(ui, palette, row, out);
-                        ui.add_space(space::XS);
-                    }
-                });
-        });
-}
-
-fn transfer_row(ui: &mut egui::Ui, palette: &Palette, row: &TransferRow, out: &mut Vec<Action>) {
-    widgets::subtle_card(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        let arrow = if row.outgoing { "↑" } else { "↓" };
-        ui.label(egui::RichText::new(format!("{arrow}  {}", row.name)).size(12.0))
-            .on_hover_text(if row.outgoing {
-                "Sending to the other desk"
-            } else {
-                "From the other desk"
-            });
-
-        let failed = row.phase.is_failure();
-        // Until bytes can move there is no progress to show, only a size.
-        let moved = row.transferred > 0
-            || matches!(
-                row.phase,
-                TransferPhase::Accepted
-                    | TransferPhase::Active
-                    | TransferPhase::Sent
-                    | TransferPhase::Saved(_)
-            );
-        if moved {
-            ui.add(
-                egui::ProgressBar::new(row.fraction())
-                    .desired_height(4.0)
-                    .fill(if failed { palette.bad } else { palette.blue })
-                    .corner_radius(CornerRadius::same(radius::SM)),
-            );
-        }
-        let size = if moved {
-            format!(
-                "{} / {}",
-                widgets::format_bytes(row.transferred),
-                widgets::format_bytes(row.size)
-            )
-        } else {
-            widgets::format_bytes(row.size)
-        };
-        let status = ui.label(
-            egui::RichText::new(format!("{size} · {}", row.status_text()))
-                .size(11.0)
-                .color(if failed { palette.bad } else { palette.text_3 }),
-        );
-        if let TransferPhase::Saved(path) = &row.phase {
-            status.on_hover_text(path.display().to_string());
-        }
-
-        let actions = row_actions(row);
-        if !actions.is_empty() {
-            ui.add_space(space::XS);
-            ui.horizontal(|ui| {
-                for (label, action) in actions {
-                    // Accept is the one answer worth drawing the eye to; a
-                    // primary button is reserved for the screen's main action.
-                    let response = if matches!(action, Action::AcceptFile(_)) {
-                        widgets::secondary_button(ui, palette, label, true)
-                    } else {
-                        widgets::ghost_button(ui, palette, label, false, true)
-                    };
-                    if response.clicked() {
-                        out.push(action);
-                    }
-                }
-            });
-        }
-    });
-}
-
-/// The buttons a row offers, in the order they are drawn.
-fn row_actions(row: &TransferRow) -> Vec<(&'static str, Action)> {
-    let id = row.transfer_id;
-    match row.phase {
-        TransferPhase::Offered if !row.outgoing => vec![
-            ("Accept", Action::AcceptFile(id)),
-            ("Decline", Action::DeclineFile(id)),
-        ],
-        TransferPhase::Queued
-        | TransferPhase::Waiting
-        | TransferPhase::Accepted
-        | TransferPhase::Active => vec![("Cancel", Action::CancelTransfer(id))],
-        _ => Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{SessionUi, TransferFailure};
-    use crate::views::test_support::{files_session, peer, populated};
+    use crate::state::{TransferPhase, TransferRow};
+    use crate::views::session_toolbar::set_view_only;
+    use crate::views::test_support::{click_in, files_session, peer, populated};
+    use egui::Pos2;
     use egui_kittest::kittest::Queryable;
-    use remu_proto::TransferError;
+    use remu_proto::DisplayInfo;
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -1389,29 +845,6 @@ mod tests {
     }
 
     #[test]
-    fn the_fullscreen_toolbar_comes_for_a_resting_pointer_and_stays_while_used() {
-        let top = Some(pos2(300.0, 0.0));
-        let away = Some(pos2(300.0, 400.0));
-        let mut reveal = Reveal::entered(0.0);
-        assert!(reveal.step(1.0, 0.0, away, false), "shown on entering");
-        assert!(!reveal.step(5.0, 0.0, away, false), "then out of the way");
-        assert!(
-            !reveal.step(6.0, 0.0, top, false),
-            "not for a passing pointer"
-        );
-        assert!(!reveal.step(6.1, 0.0, away, false));
-        assert!(!reveal.step(7.0, 0.0, top, false));
-        assert!(reveal.step(7.3, 0.0, top, false));
-        reveal.bar = Rect::from_min_size(pos2(200.0, 40.0), vec2(400.0, 40.0));
-        for tenth in 0..50 {
-            let now = 8.0 + f64::from(tenth) / 10.0;
-            assert!(reveal.step(now, 0.0, Some(pos2(300.0, 60.0)), false));
-        }
-        assert!(reveal.step(14.0, 0.0, away, true), "an open menu keeps it");
-        assert!(!reveal.step(16.0, 0.0, away, false));
-    }
-
-    #[test]
     fn ending_the_session_releases_the_host_first() {
         // The teardown is the last chance to lift anything we pressed on the
         // host: after it there is no channel left to send a release on.
@@ -1470,46 +903,6 @@ mod tests {
             outgoing,
             phase,
         }
-    }
-
-    #[test]
-    fn each_row_offers_exactly_the_buttons_its_phase_allows() {
-        let id = Uuid::from_u128(42);
-        assert_eq!(
-            row_actions(&row(TransferPhase::Offered, false)),
-            vec![
-                ("Accept", Action::AcceptFile(id)),
-                ("Decline", Action::DeclineFile(id))
-            ]
-        );
-        for phase in [
-            TransferPhase::Queued,
-            TransferPhase::Waiting,
-            TransferPhase::Accepted,
-            TransferPhase::Active,
-        ] {
-            assert_eq!(
-                row_actions(&row(phase.clone(), true)),
-                vec![("Cancel", Action::CancelTransfer(id))],
-                "{phase:?}"
-            );
-        }
-        for phase in [
-            TransferPhase::Sent,
-            TransferPhase::Saved(PathBuf::from("/tmp/report.pdf")),
-            TransferPhase::Declined,
-            TransferPhase::Cancelled { by_peer: true },
-            TransferPhase::Failed(TransferFailure::Peer(TransferError::Declined)),
-        ] {
-            assert!(
-                row_actions(&row(phase.clone(), false)).is_empty(),
-                "{phase:?}"
-            );
-        }
-        assert!(
-            row_actions(&row(TransferPhase::Offered, true)).is_empty(),
-            "this desk cannot accept its own file"
-        );
     }
 
     /// The host's side, which draws a still card rather than the controller's
@@ -1577,6 +970,9 @@ mod tests {
     fn files_dropped_on_the_session_are_offered_to_the_shell() {
         let state = one_row_state(TransferPhase::Sent, true);
         let ctx = egui::Context::default();
+        // The first frame may be laid out twice, and only the first of the two
+        // sees what was dropped.
+        with_files(&ctx, &state, Vec::new());
         let path = PathBuf::from("/home/ana/notes.txt");
         let out = with_files(
             &ctx,
@@ -1623,21 +1019,100 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_offer_is_counted_on_the_files_toggle() {
-        let mut state = one_row_state(TransferPhase::Offered, false);
+    fn a_pending_offer_is_counted_on_the_files_button_of_both_desks() {
+        for (controller, label) in [(true, "Files, 1 waiting"), (false, "Files (1)")] {
+            let mut state = one_row_state(TransferPhase::Offered, false);
+            if let Some(session) = state.session.as_mut() {
+                session.role_is_controller = controller;
+                session.pinned = true;
+                session.panel = SidePanel::Chat;
+            }
+            click_in(vec2(1100.0, 700.0), state, show, |harness| {
+                assert!(harness.query_by_label(label).is_some(), "{label}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_handle_brings_the_toolbar_and_is_not_forwarded() {
+        let state = controller_state();
+        let out = click_in(vec2(1100.0, 700.0), state, show, |harness| {
+            assert!(harness.query_by_label("Keys").is_none());
+            let handle = harness.get_by_label("Show the session toolbar");
+            let at = handle.rect().center();
+            harness.hover_at(at);
+            harness.step();
+            harness.drag_at(at);
+            harness.step();
+            harness.drop_at(at);
+            harness.run_steps(20);
+            assert!(harness.query_by_label("Keys").is_some());
+        });
+        assert!(
+            !inputs(&out)
+                .iter()
+                .any(|e| matches!(e, InputEvent::MouseDown { .. } | InputEvent::MouseUp { .. })),
+            "{out:?}"
+        );
+    }
+
+    /// The shortcut as the window system delivers it, and what is held first.
+    fn summon(ctx: &egui::Context, state: &AppState) -> Vec<Action> {
+        let modifiers = Modifiers {
+            alt: true,
+            shift: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            command: true,
+        };
+        run_frame(ctx, state, Vec::new());
+        run_frame(ctx, state, vec![key(Key::ShiftLeft, true)]);
+        run_frame(
+            ctx,
+            state,
+            vec![egui::Event::Key {
+                key: Key::M,
+                physical_key: Some(Key::M),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+        )
+    }
+
+    #[test]
+    fn the_toolbar_shortcut_stays_here_and_lets_go_of_what_is_held_there() {
+        let state = controller_state();
+        let ctx = egui::Context::default();
+        let out = summon(&ctx, &state);
+        assert_eq!(inputs(&out), [&InputEvent::ReleaseAll], "{out:?}");
+
+        let typed = run_frame(&ctx, &state, vec![key(Key::A, true)]);
+        assert!(inputs(&typed).is_empty(), "the toolbar has it: {typed:?}");
+        run_frame(&ctx, &state, vec![key(Key::A, false)]);
+        let escape = run_frame(&ctx, &state, vec![key(Key::Escape, true)]);
+        assert!(inputs(&escape).is_empty(), "{escape:?}");
+        run_frame(&ctx, &state, vec![key(Key::Escape, false)]);
+        run_frame(&ctx, &state, Vec::new());
+        let back = run_frame(&ctx, &state, vec![key(Key::A, true)]);
+        assert!(
+            matches!(inputs(&back).as_slice(), [InputEvent::KeyDown { .. }]),
+            "and gives it back: {back:?}"
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_chat_and_is_not_sent() {
+        let mut state = controller_state();
         if let Some(session) = state.session.as_mut() {
+            session.channels_open = true;
             session.panel = SidePanel::Chat;
         }
-        let harness = egui_kittest::Harness::builder()
-            .with_size(vec2(1100.0, 700.0))
-            .build_ui_state(
-                |ui, state: &mut AppState| {
-                    let mut out = Vec::new();
-                    show(ui, state, &mut out);
-                },
-                state,
-            );
-        assert!(harness.query_by_label("Files · 1").is_some());
+        let ctx = egui::Context::default();
+        run_frame(&ctx, &state, Vec::new());
+        run_frame(&ctx, &state, Vec::new());
+        let out = run_frame(&ctx, &state, vec![key(Key::Escape, true)]);
+        assert_eq!(out, [Action::SetPanel(SidePanel::None)]);
     }
 
     fn with_displays() -> SessionUi {
@@ -1673,72 +1148,6 @@ mod tests {
             "display:1".into(),
         );
         session
-    }
-
-    #[test]
-    fn choosing_another_display_releases_the_host_before_asking_to_switch() {
-        let session = with_displays();
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
-        assert_eq!(
-            out,
-            vec![
-                Action::RemoteInput(InputEvent::ReleaseAll),
-                Action::SwitchDisplay("display:2".into())
-            ]
-        );
-    }
-
-    #[test]
-    fn choosing_the_display_already_shown_asks_for_nothing() {
-        let session = with_displays();
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[0], &mut out);
-        assert!(out.is_empty(), "{out:?}");
-    }
-
-    #[test]
-    fn nothing_is_asked_while_a_switch_is_pending() {
-        let mut session = with_displays();
-        session.pending_display = Some(crate::state::PendingSwitch {
-            display_id: "display:2".into(),
-            since: std::time::Instant::now(),
-        });
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
-        assert!(out.is_empty(), "{out:?}");
-        assert!(display_choice(&session, &session.displays[1]).is_err());
-    }
-
-    #[test]
-    fn nothing_is_asked_when_the_host_forbids_choosing_a_display() {
-        let mut session = with_displays();
-        session.permissions.display_switch = false;
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
-        assert!(out.is_empty(), "{out:?}");
-    }
-
-    #[test]
-    fn a_display_too_large_to_stream_cannot_be_chosen() {
-        let session = with_displays();
-        assert_eq!(
-            display_choice(&session, &session.displays[2]),
-            Err("Too large for the other desk to stream")
-        );
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[2], &mut out);
-        assert!(out.is_empty(), "{out:?}");
-    }
-
-    #[test]
-    fn a_single_display_needs_no_picker() {
-        let mut session = with_displays();
-        assert!(has_choice(&session));
-        session.displays.truncate(1);
-        assert!(!has_choice(&session));
-        session.displays.clear();
-        assert!(!has_choice(&session));
     }
 
     #[test]
@@ -1792,29 +1201,5 @@ mod tests {
                 assert!(!out.iter().any(|a| matches!(a, Action::RemoteInput(_))));
             }
         }
-    }
-
-    #[test]
-    fn an_unnamed_monitor_still_gets_a_label() {
-        let displays = vec![
-            remu_proto::DisplayInfo {
-                id: "display:1".into(),
-                name: String::new(),
-                width: 1920,
-                height: 1080,
-                primary: true,
-                accepts_input: true,
-            },
-            remu_proto::DisplayInfo {
-                id: "display:2".into(),
-                name: "  ".into(),
-                width: 1920,
-                height: 1080,
-                primary: false,
-                accepts_input: true,
-            },
-        ];
-        assert_eq!(display_name(&displays, &displays[0]), "Display 1");
-        assert_eq!(display_name(&displays, &displays[1]), "Display 2");
     }
 }
