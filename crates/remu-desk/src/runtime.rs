@@ -152,6 +152,10 @@ pub enum Update {
         error: bool,
         text: String,
     },
+    /// Someone asked to control this desk and it could not share its screen,
+    /// because macOS has not allowed screen recording. Its own update, not a
+    /// toast, because the answer is a button to press rather than words.
+    ScreenRecordingRefused,
 }
 
 impl std::fmt::Debug for Update {
@@ -194,6 +198,7 @@ impl std::fmt::Debug for Update {
             Update::DownloadDirPicked(path) => write!(f, "DownloadDirPicked({})", path.display()),
             Update::Stats(stats) => write!(f, "Stats({:.0} fps)", stats.fps),
             Update::Toast { error, text } => write!(f, "Toast(error={error}, {text:?})"),
+            Update::ScreenRecordingRefused => write!(f, "ScreenRecordingRefused"),
         }
     }
 }
@@ -218,7 +223,8 @@ impl Update {
             Update::Chat { .. }
             | Update::Toast { .. }
             | Update::Displays { .. }
-            | Update::Permissions(_) => Some(Shed::Other),
+            | Update::Permissions(_)
+            | Update::ScreenRecordingRefused => Some(Shed::Other),
             // The only answer a pending switch will get, so it must arrive.
             Update::DisplaySwitchFailed { .. } => None,
             Update::Link(_)
@@ -591,6 +597,37 @@ enum CaptureEvent {
     Stopped(String),
 }
 
+/// Why this desk could not start hosting a session it agreed to.
+#[derive(Debug, thiserror::Error)]
+enum HostStartError {
+    #[error("Screen capture failed: {0}")]
+    Capture(#[from] remu_capture::CaptureError),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for HostStartError {
+    fn from(text: String) -> Self {
+        HostStartError::Other(text)
+    }
+}
+
+impl HostStartError {
+    /// Tells the user why hosting did not start. A missing screen-recording
+    /// permission goes to the UI as its own update, which answers it with the
+    /// button that fixes it; everything else is a toast in words.
+    fn report(&self, ui: &Emitter) {
+        if matches!(
+            self,
+            HostStartError::Capture(remu_capture::CaptureError::PermissionDenied)
+        ) {
+            ui.send(Update::ScreenRecordingRefused);
+        } else {
+            ui.toast(true, self.to_string());
+        }
+    }
+}
+
 /// Why a display could not be switched to.
 #[derive(Debug, thiserror::Error)]
 enum SwitchFailure {
@@ -794,9 +831,9 @@ async fn drive(
                                         to: p.from,
                                         session_id: p.session_id,
                                         reason: RejectReason::CaptureFailed,
-                                        detail: Some(err.clone()),
+                                        detail: Some(err.to_string()),
                                     });
-                                    ui.toast(true, err);
+                                    err.report(&ui);
                                     ui.send(Update::Link(LinkStatus::Ready));
                                 }
                             }
@@ -1190,9 +1227,9 @@ async fn handle_relay_message(
                             to: from,
                             session_id,
                             reason: RejectReason::CaptureFailed,
-                            detail: Some(err.clone()),
+                            detail: Some(err.to_string()),
                         });
-                        ui.toast(true, err);
+                        err.report(ui);
                     }
                 }
             } else {
@@ -1417,9 +1454,8 @@ async fn begin_host(
     events: &mpsc::Sender<SessionEvent>,
     capture_events: &mpsc::UnboundedSender<(SessionId, CaptureEvent)>,
     relay: &RelayClient,
-) -> Result<Active, String> {
-    let targets =
-        remu_capture::list_displays().map_err(|e| format!("Screen capture failed: {e}"))?;
+) -> Result<Active, HostStartError> {
+    let targets = remu_capture::list_displays()?;
     let display = displays::initial_display(&targets)
         .cloned()
         .ok_or_else(|| "every display here is too large to stream".to_string())?;
@@ -1429,8 +1465,7 @@ async fn begin_host(
     // portal's screen picker.
     let capturer = tokio::task::spawn_blocking(move || remu_capture::open(&id, options))
         .await
-        .map_err(|e| format!("Screen capture failed: {e}"))?
-        .map_err(|e| format!("Screen capture failed: {e}"))?;
+        .map_err(|e| format!("Screen capture failed: {e}"))??;
 
     let peer = Arc::new(
         PeerSession::new(
@@ -2923,6 +2958,31 @@ mod tests {
         assert!(matches!(got[1], Update::Stats(_)));
         assert!(matches!(&got[2], Update::Transfer(r) if r == &saved_row()));
         assert!(matches!(got[3], Update::SessionEnded(_)), "and in order");
+    }
+
+    #[test]
+    fn a_refused_screen_recording_reaches_the_ui_as_something_to_fix() {
+        let (emitter, rx) = emitter(SHED_BUDGETS);
+        HostStartError::from(remu_capture::CaptureError::PermissionDenied).report(&emitter);
+        HostStartError::from("every display here is too large to stream".to_string())
+            .report(&emitter);
+        let got = drain(&emitter, &rx);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(matches!(got[0], Update::ScreenRecordingRefused));
+        assert!(
+            matches!(&got[1], Update::Toast { error: true, text } if text.contains("too large")),
+            "any other failure stays a toast in words: {got:?}"
+        );
+    }
+
+    #[test]
+    fn the_controller_is_still_told_why_capture_was_refused() {
+        // The reject's detail is this text; typing the error must not have
+        // changed what the desk on the other end reads.
+        assert_eq!(
+            HostStartError::from(remu_capture::CaptureError::PermissionDenied).to_string(),
+            "Screen capture failed: screen recording permission has not been granted"
+        );
     }
 
     #[test]

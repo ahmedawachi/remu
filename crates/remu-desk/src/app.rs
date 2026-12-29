@@ -282,6 +282,25 @@ impl DeskApp {
                     },
                     text,
                 ),
+                Update::ScreenRecordingRefused => {
+                    // Words alone are what left people stuck: bring back the
+                    // card with the button, even if "Not now" hid it.
+                    self.refresh_permissions();
+                    self.state.mac_setup.hidden = false;
+                    let shows_the_button = matches!(
+                        self.state.route,
+                        Route::NewConnection | Route::Settings | Route::Session
+                    );
+                    if !shows_the_button {
+                        self.state.route = Route::NewConnection;
+                    }
+                    self.toast_lasting(
+                        Duration::from_secs(10),
+                        ToastKind::Error,
+                        "Someone tried to connect, but this Mac can't share its screen yet. \
+                         Click Allow screen recording.",
+                    );
+                }
             }
         }
     }
