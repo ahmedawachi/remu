@@ -246,7 +246,9 @@ fn classify(err: WsError, target: &Target) -> DialError {
             let status = response.status().as_u16();
             match status {
                 429 => DialError::Busy { host },
-                503 => DialError::Unavailable { host },
+                // A reverse proxy answers 502 or 504 while the relay behind it
+                // is down or restarting, which every relay deploy does.
+                502..=504 => DialError::Unavailable { host },
                 // What an HTTPS server's plain port, or a TLS port given plain
                 // HTTP, typically answers. None of them proves TLS, hence the
                 // hedged sentence.
@@ -458,10 +460,12 @@ mod tests {
     fn http_refusals_map_to_busy_unavailable_and_not_a_relay() {
         let t = target("wss://relay.example.com");
         assert!(matches!(classify(http(429), &t), DialError::Busy { .. }));
-        assert!(matches!(
-            classify(http(503), &t),
-            DialError::Unavailable { .. }
-        ));
+        for status in [502, 503, 504] {
+            assert!(
+                matches!(classify(http(status), &t), DialError::Unavailable { .. }),
+                "HTTP {status}"
+            );
+        }
         assert_eq!(
             classify(http(404), &t),
             DialError::NotARelay {
