@@ -4153,7 +4153,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remu-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "remu-proto",
  "scap",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "remu-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "openh264",
  "thiserror 2.0.20",
@@ -4175,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "remu-desk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "remu-input"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "core-graphics 0.25.0",
  "enigo",
@@ -4219,7 +4219,7 @@ dependencies = [
 
 [[package]]
 name = "remu-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "hmac 0.12.1",
@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "remu-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4258,7 +4258,7 @@ dependencies = [
 
 [[package]]
 name = "remu-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
