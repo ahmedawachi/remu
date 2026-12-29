@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Download Remu</title>
+<meta name="description" content="Remu is a remote desktop app for Mac and Windows. Share a nine-digit ID, the other person accepts, and you see and control their screen, encrypted end to end.">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" type="image/png" href="/assets/favicon-64.png">
+<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
+<link rel="stylesheet" href="/assets/page.css">
+<script src="/assets/page.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href="/"><img src="/assets/remu-256.png" alt="" width="28" height="28"><span>Remu</span></a>
+    <a class="top-link" href="https://github.com/ahmedawachi/remu">Source code</a>
+  </div>
+</header>
+
+<main>
+  <section class="hero wrap">
+    <img class="hero-icon" src="/assets/remu-256.png" alt="" width="96" height="96">
+    <h1>Remu</h1>
+    <p class="lede">Help someone with their computer, or reach your own from anywhere. Share a nine-digit ID, the other person accepts, and you see and control their screen.</p>
+
+<!--RELEASE-->
+    <div class="downloads" id="downloads">
+      <a class="dl dl-primary" data-os="mac" href="/download/@VERSION@/@MAC_FILE@" download>
+        <span class="dl-title">Download for Mac</span>
+        <span class="dl-meta">Apple silicon and Intel · macOS 13.1 or later · @MAC_SIZE@</span>
+      </a>
+      <a class="dl" data-os="windows" href="/download/@VERSION@/@WIN_FILE@" download>
+        <span class="dl-title">Download for Windows</span>
+        <span class="dl-meta">Windows 10 or 11, 64-bit · @WIN_SIZE@</span>
+      </a>
+    </div>
+    <p class="release-line">Version @VERSION@ · @DATE@<!--LINUX--> · <a href="/download/@VERSION@/@LINUX_FILE@" download>Linux (AppImage, @LINUX_SIZE@)</a><!--/LINUX--> · <a href="#checksums">Checksums</a></p>
+<!--/RELEASE-->
+<!--NORELEASE-->
+    <div class="pending">
+      <p><strong>The first release is being prepared.</strong> Downloads for Mac and Windows will appear on this page.</p>
+    </div>
+<!--/NORELEASE-->
+  </section>
+
+  <section class="wrap steps" aria-labelledby="steps-title">
+    <h2 id="steps-title">Connected in three steps</h2>
+    <ol class="step-list">
+      <li>
+        <h3>Open it</h3>
+        <p><strong>Mac:</strong> open the disk image, drag Remu into Applications and open it from there.</p>
+        <p><strong>Windows:</strong> unzip it into a folder that stays, not Downloads, and run <code>remu.exe</code>. There is no installer.</p>
+      </li>
+      <li>
+        <h3>Share your ID</h3>
+        <p>Your nine-digit desk ID is at the top of the Remu window. Give it to the person who will connect to you.</p>
+      </li>
+      <li>
+        <h3>Connect</h3>
+        <p>Type the other computer's ID and press Connect. They see who is asking and choose whether to accept.</p>
+      </li>
+    </ol>
+  </section>
+
+  <section class="wrap features" aria-labelledby="features-title">
+    <h2 id="features-title">What it does</h2>
+    <ul class="feature-grid">
+      <li><h3>Remote control</h3><p>See the other screen and use its keyboard and mouse.</p></li>
+      <li><h3>Files</h3><p>Send files both ways. The other side is asked first.</p></li>
+      <li><h3>Clipboard and chat</h3><p>Copy on one computer, paste on the other. Talk in the session.</p></li>
+      <li><h3>Several monitors</h3><p>Choose which of the other computer's screens you see.</p></li>
+      <li><h3>Unattended access</h3><p>Reach your own computers with a password when nobody is there to accept.</p></li>
+      <li><h3>Private by design</h3><p>The server only introduces the two computers. Screen, keys and files travel encrypted between them.</p></li>
+    </ul>
+  </section>
+
+  <section class="wrap firstrun" aria-labelledby="firstrun-title">
+    <h2 id="firstrun-title">The first time</h2>
+    <details>
+      <summary>On a Mac</summary>
+      <p>If macOS refuses the first launch, open <strong>System Settings → Privacy &amp; Security</strong>, scroll down, click <strong>Open Anyway</strong> on the line about Remu and confirm.</p>
+      <p>Only the Mac whose screen is shared needs two permissions. In Remu, open <strong>Settings → System permissions</strong>, request <strong>Screen Recording</strong> and <strong>Accessibility</strong>, allow Remu in each list, then quit and reopen Remu.</p>
+      <p>On macOS 15 and later, click <strong>Allow</strong> if Remu asks to find devices on your local network.</p>
+      <p>After installing a newer version, remove Remu from both permission lists and grant them again: macOS ties them to one build.</p>
+    </details>
+    <details>
+      <summary>On Windows</summary>
+      <p>If SmartScreen says “Windows protected your PC”, click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
+      <p>When your first session starts, Windows asks whether Remu may use the network. Allow it and approve the administrator prompt. Do not click Cancel, which blocks it without asking again.</p>
+    </details>
+  </section>
+
+<!--RELEASE-->
+  <section class="wrap checksums" id="checksums" aria-labelledby="checksums-title">
+    <h2 id="checksums-title">Checksums</h2>
+    <p>SHA-256 of each file, to check a download is the one published here.</p>
+    <table>
+      <tr><th scope="row">@MAC_FILE@</th><td><code>@MAC_SHA@</code></td></tr>
+      <tr><th scope="row">@WIN_FILE@</th><td><code>@WIN_SHA@</code></td></tr>
+<!--LINUX-->
+      <tr><th scope="row">@LINUX_FILE@</th><td><code>@LINUX_SHA@</code></td></tr>
+<!--/LINUX-->
+    </table>
+  </section>
+<!--/RELEASE-->
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-row">
+    <p>Remu is open source, under the MIT or Apache 2.0 licence.</p>
+    <p><a href="https://github.com/ahmedawachi/remu">github.com/ahmedawachi/remu</a></p>
+  </div>
+</footer>
+</body>
+</html>
