@@ -209,6 +209,10 @@ struct Group<'a> {
 }
 
 const ROW_PADDING: egui::Vec2 = vec2(18.0, 14.0);
+/// The least width a setting's name and explanation still read well in.
+const NARROWEST_WORDS: f32 = 200.0;
+/// The height a control takes under its words, the gap included.
+const CONTROL_BELOW: f32 = 44.0;
 
 fn group(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Group<'_>)) {
     text(ui, Face::Heading, p.text, title);
@@ -234,21 +238,26 @@ impl Group<'_> {
     }
 
     /// A name and what it means on the left, `control` on the right in
-    /// `room`.
+    /// `room`. Where that would squeeze the words into a ribbon, the control
+    /// goes below them.
     fn row(&mut self, name: &str, hint: Hint, room: f32, control: impl FnOnce(&mut Ui)) {
         self.line();
         let (ui, p) = (&mut *self.ui, self.p);
-        let width = ui.available_width() - 2.0 * ROW_PADDING.x - 20.0 - room;
+        let whole = ui.available_width() - 2.0 * ROW_PADDING.x;
+        let beside = whole - 20.0 - room;
+        let below = beside < NARROWEST_WORDS;
+        let width = if below { whole } else { beside };
         let ctx = ui.ctx();
         let name = Face::Body.wrapped_galley(ctx, name, p.text, width);
         let hint = hint.map(|(words, ink)| Face::Small.wrapped_galley(ctx, &words, ink, width));
         let tall = name.size().y + hint.as_ref().map_or(0.0, |h| h.size().y);
-        let height = (tall + 2.0 * ROW_PADDING.y).max(60.0);
+        let under = if below { CONTROL_BELOW } else { 0.0 };
+        let height = (tall + under + 2.0 * ROW_PADDING.y).max(60.0);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let inside = rect.shrink2(vec2(ROW_PADDING.x, 0.0));
 
         let words = Rect::from_min_size(
-            pos2(inside.left(), rect.center().y - tall / 2.0),
+            pos2(inside.left(), rect.center().y - (tall + under) / 2.0),
             vec2(width, tall),
         );
         let mut left = ui.new_child(UiBuilder::new().max_rect(words));
@@ -257,7 +266,12 @@ impl Group<'_> {
         if let Some(hint) = hint {
             left.add(egui::Label::new(hint).selectable(false));
         }
-        let place = Rect::from_min_max(pos2(inside.right() - room, rect.top()), inside.max);
+        let place = if below {
+            let top = pos2(inside.left(), words.bottom() + 8.0);
+            Rect::from_min_size(top, vec2(room.min(whole), CONTROL_BELOW - 8.0))
+        } else {
+            Rect::from_min_max(pos2(inside.right() - room, rect.top()), inside.max)
+        };
         let mut right = ui.new_child(
             UiBuilder::new()
                 .max_rect(place)

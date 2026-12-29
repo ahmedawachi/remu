@@ -439,8 +439,11 @@ fn settings_other_sections() {
 }
 
 #[test]
-fn settings_network_in_a_narrow_window() {
-    shoot_narrow("settings_network", settings_section(Section::Network));
+fn settings_with_wide_controls_in_a_narrow_window() {
+    shots([
+        shoot_narrow("settings_network", settings_section(Section::Network)),
+        shoot_narrow("settings_files", settings_section(Section::Files)),
+    ]);
 }
 
 // --- the question ----------------------------------------------------------------

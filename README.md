@@ -337,7 +337,7 @@ head-of-line blocked every mouse move behind it).
   clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, attempts to steal an ID, a relay
   restart, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
-- **62 rendered UI snapshots** through wgpu, dark, light and narrow, committed as PNGs. Two layout bugs — cards stretching
+- **63 rendered UI snapshots** through wgpu, dark, light and narrow, committed as PNGs. Two layout bugs — cards stretching
   to the window bottom, the ID chip clipped against the frame — passed every assertion we had and
   were only visible in a picture. `UPDATE_SNAPSHOTS=1` to re-baseline.
 - **Codec tests assert exact BT.601 values** against an independent float reference, so the
