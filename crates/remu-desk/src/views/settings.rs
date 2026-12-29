@@ -6,12 +6,12 @@
 //! this frame.
 
 use egui::FontId;
-use remu_input::permissions::PrivacyPane;
 use remu_proto::{AcceptPolicy, Quality, Theme};
 
+use crate::mac_setup::Permission;
 use crate::state::{Action, AppState, Edit};
-use crate::theme::{space, StatusTone};
-use crate::widgets;
+use crate::theme::space;
+use crate::{views, widgets};
 
 pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     let palette = &state.palette;
@@ -29,7 +29,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             identity(&mut cols[0], state, &mut draft);
             connection(&mut cols[0], state, &mut draft, out);
             security(&mut cols[1], state, &mut draft, out);
-            permissions(&mut cols[1], state, out);
+            permissions(&mut cols[1], state, &mut draft, out);
         });
 
         ui.add_space(space::MD);
@@ -270,76 +270,32 @@ fn security(
     ui.add_space(space::MD);
 }
 
-fn permissions(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
+fn permissions(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    draft: &mut remu_proto::Settings,
+    out: &mut Vec<Action>,
+) {
     let palette = &state.palette;
     widgets::card(palette).show(ui, |ui| {
         widgets::section_title(ui, palette, "System permissions");
-
-        permission_row(
-            ui,
-            state,
-            "Screen recording",
-            &state.permissions.screen_recording,
-        );
-        permission_row(
-            ui,
-            state,
-            "Accessibility (remote input)",
-            &state.permissions.accessibility,
-        );
-
-        // One row per permission, request first: requesting is what puts Remu
-        // into the system list, so opening the list before it is empty.
-        ui.add_space(space::SM);
-        ui.horizontal_wrapped(|ui| {
-            if widgets::secondary_button(ui, palette, "Request screen recording", true).clicked() {
-                out.push(Action::RequestScreenRecording);
-            }
-            if widgets::secondary_button(ui, palette, "Open screen-recording settings", true)
-                .clicked()
-            {
-                out.push(Action::OpenPrivacySettings(PrivacyPane::ScreenRecording));
-            }
-        });
-        ui.add_space(space::XS);
-        ui.horizontal_wrapped(|ui| {
-            if widgets::secondary_button(ui, palette, "Request accessibility", true).clicked() {
-                out.push(Action::RequestAccessibility);
-            }
-            if widgets::secondary_button(ui, palette, "Open accessibility settings", true).clicked()
-            {
-                out.push(Action::OpenPrivacySettings(PrivacyPane::Accessibility));
-            }
-        });
+        // The same rows as the home screen's setup card, so the one-click
+        // "Allow" and the steps are identical wherever someone looks.
+        for permission in Permission::ALL {
+            views::mac_setup::row(ui, state, permission, out);
+        }
+        if crate::mac_setup::has_mac_permissions(&state.permissions) {
+            ui.checkbox(
+                &mut draft.mac_setup_auto_open,
+                views::mac_setup::AUTO_OPEN_SETTING,
+            );
+        }
         widgets::hint(
             ui,
             palette,
-            "Only needed on the Mac whose screen is shared. On macOS, request each one and \
-             allow Remu in the list that opens; screen recording takes effect once Remu is \
-             quit and reopened.",
+            "Only needed on the Mac whose screen is shared.",
         );
     });
-}
-
-fn permission_row(ui: &mut egui::Ui, state: &AppState, label: &str, value: &str) {
-    let palette = &state.palette;
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).color(palette.fg_secondary));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            widgets::pill(ui, palette, permission_tone(value), value);
-        });
-    });
-}
-
-/// Maps the runtime's permission wording onto a pill colour. An unrecognized
-/// word is shown as-is in the neutral tone rather than being claimed as good.
-fn permission_tone(value: &str) -> StatusTone {
-    match value {
-        "granted" | "not required" => StatusTone::Good,
-        "denied" => StatusTone::Bad,
-        "unknown" => StatusTone::Warn,
-        _ => StatusTone::Idle,
-    }
 }
 
 fn field_label(ui: &mut egui::Ui, state: &AppState, label: &str) {
@@ -389,6 +345,61 @@ mod tests {
     }
 
     #[test]
+    fn settings_asks_for_a_missing_permission_in_one_click() {
+        use egui_kittest::kittest::Queryable;
+        use remu_input::permissions::PermissionState;
+        let mut state = AppState::default();
+        state.permissions.accessibility = PermissionState::Denied;
+        let mut harness = settings_harness(state);
+        harness.state_mut().1.clear();
+        harness.get_by_label("Allow accessibility").click();
+        harness.run();
+        assert_eq!(
+            harness.state().1,
+            vec![Action::Allow(Permission::Accessibility)]
+        );
+    }
+
+    #[test]
+    fn the_automatic_opening_checkbox_edits_the_setting() {
+        use egui_kittest::kittest::Queryable;
+        use remu_input::permissions::PermissionState;
+        let mut state = AppState::default();
+        state.permissions.screen_recording = PermissionState::Denied;
+        state.permissions.accessibility = PermissionState::Granted;
+        let mut harness = settings_harness(state);
+        harness.state_mut().1.clear();
+        harness
+            .get_by_label(views::mac_setup::AUTO_OPEN_SETTING)
+            .click();
+        harness.run();
+        let edited = harness
+            .state()
+            .1
+            .iter()
+            .any(|a| matches!(a, Action::Edit(Edit::Settings(s)) if !s.mac_setup_auto_open));
+        assert!(edited, "{:?}", harness.state().1);
+    }
+
+    #[test]
+    fn a_machine_that_needs_no_permission_gets_no_button_for_one() {
+        use egui_kittest::kittest::Queryable;
+        use remu_input::permissions::PermissionState;
+        let mut state = AppState::default();
+        state.permissions.screen_recording = PermissionState::NotRequired;
+        state.permissions.accessibility = PermissionState::NotRequired;
+        let harness = settings_harness(state);
+        assert!(harness.query_by_label("Allow screen recording").is_none());
+        assert!(harness.query_by_label("Allow accessibility").is_none());
+        assert!(
+            harness
+                .query_by_label(views::mac_setup::AUTO_OPEN_SETTING)
+                .is_none(),
+            "Windows and Linux keep the card as it was"
+        );
+    }
+
+    #[test]
     fn choosing_a_download_folder_asks_the_shell_for_a_picker() {
         use egui_kittest::kittest::Queryable;
         let mut harness = settings_harness(AppState::default());
@@ -400,19 +411,6 @@ mod tests {
             out,
             &vec![Action::ChooseDownloadDir],
             "and no edit: {out:?}"
-        );
-    }
-
-    #[test]
-    fn permission_words_map_to_the_colour_they_deserve() {
-        assert_eq!(permission_tone("granted"), StatusTone::Good);
-        assert_eq!(permission_tone("not required"), StatusTone::Good);
-        assert_eq!(permission_tone("denied"), StatusTone::Bad);
-        assert_eq!(permission_tone("unknown"), StatusTone::Warn);
-        assert_eq!(
-            permission_tone("something a future platform said"),
-            StatusTone::Idle,
-            "an unknown word must not be claimed as granted"
         );
     }
 }

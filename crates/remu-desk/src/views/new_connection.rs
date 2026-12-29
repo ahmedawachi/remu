@@ -25,6 +25,9 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     // The shell owns the scroll container; nesting a second one here made the
     // inner area claim the full viewport height and stretched every card.
     {
+        // Above everything else: until it is done, this Mac cannot be
+        // controlled, and it is the first thing a new Mac user needs.
+        crate::views::mac_setup::card(ui, state, out);
         ui.columns(2, |cols| {
             this_desk(&mut cols[0], state, out);
             remote_desk(&mut cols[1], state, out);
