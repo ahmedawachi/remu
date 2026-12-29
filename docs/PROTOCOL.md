@@ -194,6 +194,7 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | `display-list` | host → controller | Available displays and which is active; see [Displays](#displays). |
 | `switch-display` | controller → host | Share a different display. |
 | `display-switch-failed` | host → controller | The switch did not happen, and why. |
+| `request-keyframe` | controller → host | Make the next picture a keyframe; see [Keyframes](#keyframes). |
 | `permissions` | host → controller | What the host currently allows. |
 | `stats` | host → controller | fps, bitrate, RTT, dropped frames. |
 | `file-meta` | either | Announces an incoming file. |
@@ -274,6 +275,26 @@ that is not acted on is answered with `display-switch-failed` and a `reason`:
 A reason this build does not know decodes as a generic failure. After a failure the display in the
 last `display-list` is still the one shared. A request for the display already shared is answered
 with the list again.
+
+### Keyframes
+
+The controller can only start decoding at a keyframe, and the host sends one when a stream starts,
+after a switch and after a resize, and otherwise only when asked. The opening one can be lost before
+it leaves the host: capture starts before the media path is keyed, and a picture written in that
+window is dropped by the sender, which the controller cannot see as loss. The controller still sends
+RTCP picture-loss reports, but the WebRTC stack a Remu host runs on never hands them to the
+application. So the controller asks on this channel as well, with `request-keyframe`, which has no
+fields:
+
+- as soon as the channels open, and then once a second until a picture decodes;
+- after a picture fails to decode or arrives with packets missing, at most once a second.
+
+The host answers with its next picture encoded as a keyframe, or, when the screen is still and the
+capturer has nothing new, with its last picture encoded again, so an answer comes within a frame or
+two either way. It forces at most one keyframe every 500 ms, holding a request that arrives sooner
+until then, so a peer that asks continuously costs it two keyframes a second and no more. A host also
+asks itself once when the channels open. A host that predates the message drops it as an unknown
+kind, and the controller's requests then go unanswered, as they did before.
 
 ---
 
