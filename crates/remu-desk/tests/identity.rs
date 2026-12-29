@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use remu_desk::runtime::{Command, Runtime, Update, Withdrawn};
+use remu_desk::state::LinkStatus;
 use remu_desk::store::{SecretBackend, Store};
 use remu_proto::{
     auth, AcceptPolicy, ClientToServer, DeskSecret, IdStatus, PeerId, RejectReason, SdpKind,
@@ -301,4 +302,59 @@ fn an_open_prompt_and_strangers_calling_do_not_stop_a_caller_with_the_password()
     wait_for(&host, "the prompt to go", |update| {
         matches!(update, Update::IncomingWithdrawn(Withdrawn::SignedInOver)).then_some(())
     });
+}
+
+/// Calls `to` from the app's own engine with the password box left empty, and
+/// waits for the person at `host` to be asked.
+fn ask_from_the_app(port: u16, host: &Runtime, to: PeerId) {
+    let caller = Runtime::start(
+        host_settings(port),
+        Some(Arc::new(DeskSecret::generate())),
+        || {},
+    );
+    let (caller_id, _) = standing(&caller);
+    caller.send(Command::Connect {
+        peer: to,
+        password: String::new(),
+    });
+    wait_for(host, "the prompt", |update| match update {
+        Update::Incoming {
+            from,
+            authenticated,
+            ..
+        } => {
+            assert_eq!((from, authenticated), (caller_id, false));
+            Some(())
+        }
+        _ => None,
+    });
+    wait_for(&caller, "word that it is waiting", |update| {
+        matches!(update, Update::Link(LinkStatus::Asking)).then_some(())
+    });
+}
+
+#[test]
+fn the_app_asks_the_person_there_when_its_password_box_is_empty() {
+    let (_serving, port) = relay(0, None);
+    let key = Some(Arc::new(DeskSecret::generate()));
+    let host = Runtime::start(host_settings(port), key, || {});
+    let (id, _) = standing(&host);
+    ask_from_the_app(port, &host, id);
+}
+
+#[test]
+fn the_app_can_still_ask_while_guessers_keep_the_password_shut() {
+    let (serving, port) = relay(0, None);
+    let key = Some(Arc::new(DeskSecret::generate()));
+    let host = Runtime::start(host_settings(port), key, || {});
+    let (id, _) = standing(&host);
+    serving.block_on(async {
+        for _ in 0..5 {
+            let mut guesser = Caller::new(port).await;
+            guesser.call(id, Some("guess")).await;
+        }
+        let refused = Caller::new(port).await.call(id, Some(PASSWORD)).await;
+        assert_eq!(refused.0, RejectReason::RateLimited);
+    });
+    ask_from_the_app(port, &host, id);
 }

@@ -1474,12 +1474,16 @@ async fn handle_relay_message(
             if expected != session_id || peer != from {
                 return;
             }
-            if needs_password && password.is_empty() {
-                ui.toast(true, "That desk requires an unattended access password");
-                ui.send(Update::Link(LinkStatus::Ready));
-                return;
-            }
-            let proof = needs_password.then(|| auth::challenge_response(&password, &nonce));
+            // Without a password the offer still goes, with no proof: the desk
+            // then asks the person there, which works even while strangers'
+            // guesses keep the password shut.
+            let proof = (needs_password && !password.is_empty())
+                .then(|| auth::challenge_response(&password, &nonce));
+            let status = if proof.is_some() {
+                LinkStatus::Negotiating
+            } else {
+                LinkStatus::Asking
+            };
 
             let ice = ice_config(settings, relay.ice_offer().as_ref());
             match start_controller(session_id, from, ice, session_tx).await {
@@ -1490,7 +1494,7 @@ async fn handle_relay_message(
                         sdp: offer,
                         auth: proof,
                     });
-                    ui.send(Update::Link(LinkStatus::Negotiating));
+                    ui.send(Update::Link(status));
                     // The controller needs this too, not just the host: it is
                     // what opens the session screen. Without it frames arrived
                     // with nowhere to be drawn. Sent now rather than on
@@ -1523,6 +1527,7 @@ async fn handle_relay_message(
                 if let Err(err) = a.peer.accept_answer(sdp).await {
                     ui.toast(true, format!("Bad answer from the peer: {err}"));
                 }
+                ui.send(Update::Link(LinkStatus::Negotiating));
             }
         }
 
@@ -1563,7 +1568,16 @@ async fn handle_relay_message(
                     stop_session(&a).await;
                 }
             }
-            let text = refusal_text(reason, detail);
+            let mut text = refusal_text(reason, detail);
+            // The host's own refusal of a password, not the relay's of a call.
+            if ends.active
+                && matches!(
+                    reason,
+                    RejectReason::BadPassword | RejectReason::RateLimited
+                )
+            {
+                text.push_str(" You can also leave the password empty to ask the person there.");
+            }
             ui.toast(true, format!("Connection refused — {text}"));
             ui.send(Update::SessionEnded(text));
             ui.send(Update::Link(LinkStatus::Ready));

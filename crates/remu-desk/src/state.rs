@@ -185,6 +185,8 @@ pub enum LinkStatus {
     Connecting,
     Ready,
     Calling,
+    /// The offer is out with no password, so it is up to the other desk.
+    Asking,
     Incoming,
     Negotiating,
     Connected,
@@ -198,6 +200,7 @@ impl LinkStatus {
             LinkStatus::Connecting => "Connecting…",
             LinkStatus::Ready => "Ready",
             LinkStatus::Calling => "Calling…",
+            LinkStatus::Asking => "Waiting to be let in…",
             LinkStatus::Incoming => "Incoming…",
             LinkStatus::Negotiating => "Negotiating…",
             LinkStatus::Connected => "Connected",
@@ -210,9 +213,10 @@ impl LinkStatus {
     pub fn tone(&self) -> StatusTone {
         match self {
             LinkStatus::Offline => StatusTone::Idle,
-            LinkStatus::Connecting | LinkStatus::Calling | LinkStatus::Negotiating => {
-                StatusTone::Working
-            }
+            LinkStatus::Connecting
+            | LinkStatus::Calling
+            | LinkStatus::Asking
+            | LinkStatus::Negotiating => StatusTone::Working,
             LinkStatus::Ready | LinkStatus::Connected => StatusTone::Good,
             LinkStatus::Incoming => StatusTone::Warn,
             LinkStatus::Failed(_) => StatusTone::Bad,

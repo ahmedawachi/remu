@@ -11,7 +11,9 @@ use egui::{
 };
 use remu_proto::{DisplayInfo, InputEvent};
 
-use crate::state::{Action, AppState, Edit, SessionUi, SidePanel, TransferPhase, TransferRow};
+use crate::state::{
+    Action, AppState, Edit, LinkStatus, SessionUi, SidePanel, TransferPhase, TransferRow,
+};
 use crate::theme::{radius, space, Palette, StatusTone};
 use crate::widgets;
 
@@ -156,12 +158,18 @@ fn can_send_files(session: &SessionUi) -> Result<(), &'static str> {
 fn placeholder(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) {
     let palette = &state.palette;
     let centre = stage.center();
+    let remote = session.remote.grouped();
+    let note = if state.link == LinkStatus::Asking {
+        format!("Waiting for {remote} to let you in…")
+    } else {
+        format!("Negotiating session with {remote}…")
+    };
     spinner(ui, palette.accent, centre - vec2(0.0, 24.0), 13.0);
     widgets::centered_note(
         ui,
         palette,
         Rect::from_center_size(centre + vec2(0.0, 14.0), vec2(stage.width(), 20.0)),
-        &format!("Negotiating session with {}…", session.remote.grouped()),
+        &note,
     );
     // Without this the arc freezes: egui only repaints on input.
     ui.ctx().request_repaint();
