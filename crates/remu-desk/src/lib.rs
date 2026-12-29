@@ -1,4 +1,5 @@
 pub mod app;
+pub mod autostart;
 pub mod clipboard;
 pub mod displays;
 pub mod fonts;

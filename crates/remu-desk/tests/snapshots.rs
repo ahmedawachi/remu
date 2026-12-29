@@ -19,6 +19,7 @@
 //! available rather than failing a CI box that has no display.
 
 use egui_kittest::Harness;
+use remu_desk::autostart::Autostart;
 use remu_desk::mac_setup::AppLocation;
 use remu_desk::state::{Action, AppState, Route};
 use remu_desk::theme::Palette;
@@ -230,6 +231,7 @@ fn needs_screen_recording(mut state: AppState) -> AppState {
     state.permissions.accessibility = PermissionState::Granted;
     state.mac_setup.location = AppLocation::Installed("/Applications/Remu.app".into());
     state.mac_setup.screen_recording_requested = true;
+    state.autostart = Autostart::Known(remu_autostart::State::On);
     state
 }
 

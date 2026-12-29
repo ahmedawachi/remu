@@ -20,6 +20,7 @@ crossbeam-channel = { workspace = true }
 bytes = { workspace = true }
 rfd = { workspace = true }
 remu-input = { workspace = true }
+remu-autostart = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 serde = { workspace = true }

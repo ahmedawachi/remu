@@ -267,7 +267,7 @@ Found something? [SECURITY.md](SECURITY.md).
 
 ## How it's built
 
-A Cargo workspace of seven crates. The split is not cosmetic: `remu-proto` depends on nothing so
+A Cargo workspace of eight crates. The split is not cosmetic: `remu-proto` depends on nothing so
 that one definition of the wire format serves every client, and `remu-session` knows nothing about
 codecs so that transport and media can be reasoned about separately.
 
@@ -278,6 +278,7 @@ codecs so that transport and media can be reasoned about separately.
 | `remu-capture` | Screen capture: ScreenCaptureKit, Windows.Graphics.Capture, PipeWire. |
 | `remu-codec` | H.264 via openh264, plus BT.601 colour conversion. |
 | `remu-input` | Input injection via enigo, keymap, OS permission checks. |
+| `remu-autostart` | The per-user entry that starts Remu at sign-in, on each system. |
 | `remu-session` | Relay client, WebRTC peer, file transfer. Transport only. |
 | `remu-desk` | The app. egui on wgpu. |
 

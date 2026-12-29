@@ -1,0 +1,23 @@
+[package]
+name = "remu-autostart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Starting Remu when its user signs in, on macOS, Windows and Linux."
+
+[dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Safe registry access; std has none. Builds with no C toolchain.
+winreg = "0.55"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+directories = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+directories = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -21,6 +21,7 @@ use remu_proto::{
 };
 use uuid::Uuid;
 
+use crate::autostart::Autostart;
 use crate::mac_setup::{MacSetup, Permission};
 use crate::special_keys;
 use crate::stage_view::ViewMode;
@@ -635,6 +636,8 @@ pub struct AppState {
     pub permissions: PermissionsUi,
     /// The macOS setup card: where Remu runs from and what was clicked.
     pub mac_setup: MacSetup,
+    /// Whether the system starts Remu at sign-in, as last read from it.
+    pub autostart: Autostart,
     /// False means secrets fell back to a `0600` file, which the status bar
     /// says out loud rather than downgrading silently.
     pub secret_backend_is_keychain: bool,
@@ -661,6 +664,7 @@ impl Default for AppState {
             new_contact_alias: String::new(),
             permissions: PermissionsUi::default(),
             mac_setup: MacSetup::default(),
+            autostart: Autostart::default(),
             secret_backend_is_keychain: false,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             platform: std::env::consts::OS.to_owned(),
@@ -755,6 +759,9 @@ pub enum Action {
     ToggleFullscreen,
     SetPanel(SidePanel),
     SaveSettings,
+    /// Start Remu at sign-in or stop doing so. Applied at once and kept by
+    /// the system rather than in the settings.
+    SetAutostart(bool),
     ReconnectRelay,
     AddContact,
     RemoveContact(PeerId),

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Align, Layout, Margin};
 
+use crate::autostart;
 use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
 use crate::runtime::{now_ms, Command, Runtime, Update};
 use crate::special_keys;
@@ -140,6 +141,7 @@ impl DeskApp {
         // Read once up front. Neither probe prompts, and without this the
         // setup card could not know whether to show on the first frame.
         app.refresh_permissions();
+        app.refresh_autostart();
         for migration in app.store.migrations().to_vec() {
             match migration {
                 // Longer than an ordinary toast: it is read once, on a launch
@@ -158,9 +160,6 @@ impl DeskApp {
 
     /// Applies everything the engine has reported since the last frame.
     fn drain_engine(&mut self, ctx: &egui::Context) {
-        if let Some(frame) = self.engine.take_frame() {
-            self.present_frame(ctx, frame.width, frame.height, frame.rgba);
-        }
         let updates: Vec<Update> = self.engine.drain().collect();
         for update in updates {
             match update {
@@ -172,6 +171,11 @@ impl DeskApp {
                     session_id,
                     authenticated,
                 } => {
+                    // A question nobody can see goes unanswered.
+                    if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     self.state.incoming = Some(crate::state::IncomingRequest {
                         from,
                         from_alias: alias,
@@ -387,7 +391,24 @@ impl DeskApp {
 
     fn apply(&mut self, ctx: &egui::Context, frame: &eframe::Frame, action: Action) {
         match action {
+            Action::SetAutostart(on) => {
+                let done = autostart::set(&self.state.mac_setup.location, on);
+                // Read back rather than assumed, so the box shows what the
+                // system now has.
+                self.refresh_autostart();
+                match done {
+                    Ok(()) if on => self.toast(
+                        ToastKind::Ok,
+                        "Remu will start when you sign in to this computer",
+                    ),
+                    Ok(()) => self.toast(ToastKind::Ok, "Remu will not start by itself"),
+                    Err(why) => self.toast(ToastKind::Error, why),
+                }
+            }
             Action::Navigate(route) => {
+                if route == Route::Settings {
+                    self.refresh_autostart();
+                }
                 // Leaving a live session by navigating would strand it; the
                 // session route is only left via End.
                 if self.state.route != Route::Session || self.state.session.is_none() {
@@ -638,6 +659,10 @@ impl DeskApp {
         }
     }
 
+    fn refresh_autostart(&mut self) {
+        self.state.autostart = autostart::read(&self.state.mac_setup.location);
+    }
+
     fn refresh_permissions(&mut self) {
         use remu_input::permissions;
         self.state.permissions = crate::state::PermissionsUi {
@@ -785,9 +810,22 @@ impl DeskApp {
 }
 
 impl eframe::App for DeskApp {
+    /// Runs while the window is minimized too, when `ui` does not, so a call
+    /// that comes in then is still seen.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_engine(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain_engine(&ctx);
+        // Here and not in `logic`: a texture uploaded while the window is
+        // hidden never reaches the GPU.
+        if let Some(frame) = self.engine.take_frame() {
+            self.present_frame(&ctx, frame.width, frame.height, frame.rgba);
+        }
+        if self.first_frame_at.is_none() && self.store.settings().start_minimized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         let p = self.state.palette;
         let now = Instant::now();
         self.state.prune_toasts(now);
@@ -823,6 +861,10 @@ impl eframe::App for DeskApp {
         let due = missing && self.permissions_read_at.elapsed() >= PERMISSION_RECHECK;
         if (focused && !self.focused) || due {
             self.refresh_permissions();
+        }
+        if focused && !self.focused {
+            // The user may be coming back from the system's own list.
+            self.refresh_autostart();
         }
         self.focused = focused;
         if missing {

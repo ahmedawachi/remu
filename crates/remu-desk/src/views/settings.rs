@@ -8,6 +8,9 @@
 use egui::FontId;
 use remu_proto::{AcceptPolicy, Quality, Theme};
 
+use remu_autostart::State;
+
+use crate::autostart::Autostart;
 use crate::mac_setup::Permission;
 use crate::state::{Action, AppState, Edit};
 use crate::theme::space;
@@ -26,7 +29,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         // hint and permission pill in it.
         ui.set_max_width(ui.available_width().min(980.0));
         ui.columns(2, |cols| {
-            identity(&mut cols[0], state, &mut draft);
+            identity(&mut cols[0], state, &mut draft, out);
             connection(&mut cols[0], state, &mut draft, out);
             security(&mut cols[1], state, &mut draft, out);
             permissions(&mut cols[1], state, &mut draft, out);
@@ -50,7 +53,12 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     }
 }
 
-fn identity(ui: &mut egui::Ui, state: &AppState, draft: &mut remu_proto::Settings) {
+fn identity(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    draft: &mut remu_proto::Settings,
+    out: &mut Vec<Action>,
+) {
     let palette = &state.palette;
     widgets::card(palette).show(ui, |ui| {
         widgets::section_title(ui, palette, "Identity");
@@ -75,9 +83,43 @@ fn identity(ui: &mut egui::Ui, state: &AppState, draft: &mut remu_proto::Setting
         });
 
         ui.add_space(space::SM);
-        ui.checkbox(&mut draft.start_minimized, "Start minimized to the tray");
+        field_label(ui, state, "Starting");
+        autostart(ui, state, out);
+        ui.checkbox(
+            &mut draft.start_minimized,
+            "Start with the window minimized",
+        );
     });
     ui.add_space(space::MD);
+}
+
+/// Not part of the draft: the system keeps it, and the box shows what it says.
+fn autostart(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
+    let palette = &state.palette;
+    let mut on = state.autostart == Autostart::Known(State::On);
+    let available = matches!(state.autostart, Autostart::Known(_));
+    let label = "Start Remu when I sign in to this computer";
+    if ui
+        .add_enabled(available, egui::Checkbox::new(&mut on, label))
+        .changed()
+    {
+        out.push(Action::SetAutostart(on));
+    }
+    let note = match &state.autostart {
+        Autostart::Unavailable(why) => why.clone(),
+        Autostart::Known(State::Elsewhere(what)) => {
+            format!("Another copy is set to start instead: {what}. Tick this to start this one.")
+        }
+        Autostart::Known(State::SwitchedOff) => {
+            "Switched off in this computer's own startup settings. Tick this to switch it back on."
+                .to_owned()
+        }
+        Autostart::Known(State::On) if state.platform == "macos" => {
+            "macOS can still switch it off, in System Settings › General › Login Items.".to_owned()
+        }
+        Autostart::Known(_) => return,
+    };
+    widgets::hint(ui, palette, &note);
 }
 
 fn connection(
@@ -358,6 +400,44 @@ mod tests {
             harness.state().1,
             vec![Action::Allow(Permission::Accessibility)]
         );
+    }
+
+    const AUTOSTART: &str = "Start Remu when I sign in to this computer";
+
+    #[test]
+    fn the_sign_in_checkbox_shows_the_system_and_asks_it_to_change() {
+        use egui_kittest::kittest::Queryable;
+        for (state, asked) in [
+            (State::Off, true),
+            (State::On, false),
+            (State::SwitchedOff, true),
+            (State::Elsewhere("/old/remu".into()), true),
+        ] {
+            let mut harness = settings_harness(AppState {
+                autostart: Autostart::Known(state),
+                ..AppState::default()
+            });
+            harness.state_mut().1.clear();
+            harness.get_by_label(AUTOSTART).click();
+            harness.run();
+            assert_eq!(harness.state().1, vec![Action::SetAutostart(asked)]);
+        }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_start_at_sign_in_says_why_and_cannot_be_ticked() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = settings_harness(AppState {
+            autostart: Autostart::Unavailable("Move Remu to Applications first.".into()),
+            ..AppState::default()
+        });
+        harness.state_mut().1.clear();
+        harness.get_by_label(AUTOSTART).click();
+        harness.run();
+        assert!(harness.state().1.is_empty());
+        assert!(harness
+            .query_by_label("Move Remu to Applications first.")
+            .is_some());
     }
 
     #[test]

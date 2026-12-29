@@ -120,6 +120,7 @@ spends anything on ICE gathering. A busy host declines there too.
 | H.264 decode | | ✅ `remu-codec` |
 | Input injection | ✅ `remu-input` | |
 | Input capture | | ✅ egui event loop |
+| Start at sign-in | ✅ `remu-autostart` | |
 | Video track | sends | receives |
 | Control channel | both | both |
 
