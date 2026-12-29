@@ -150,7 +150,9 @@ Two binaries land in `target/release`:
 <img src="docs/media/screenshot-settings.png" alt="Settings: identity, relay and TURN, security policy, and live system permission status" width="100%">
 </div>
 
-Point **Settings → Connection** at your relay. Your desk ID appears top-right, click to copy.
+A fresh install connects through Remu's public relay, `wss://remu.guardyn.dev`, with nothing to
+set up; to use your own, enter its address under **Settings → Connection**. Your desk ID appears
+top-right, click to copy.
 Type the other machine's ID into **Remote Desk** and press Connect; a prompt appears on the far
 side unless they have set an unattended password and you supplied it.
 
@@ -196,10 +198,11 @@ REMU_RELAY_TOKEN=$(openssl rand -hex 32) ./remu-relay --port 8765
 A relay reachable from the internet without a token is an open directory of reachable desks — it
 will hand an ID to anyone who asks. Give every desk the same token under **Settings → Connection**.
 
-The desk app speaks plain `ws://` to the relay; it is built without TLS support, so a `wss://` URL
-does not connect. Signalling is therefore readable on the path — desk IDs, aliases, addresses and
-session set-up, never media or input, which are encrypted peer to peer. Until the client grows
-TLS, reach a remote relay over a VPN rather than exposing it on the open internet.
+The desk app speaks `wss://` (TLS, rustls) and plain `ws://`. Put a public relay behind a reverse
+proxy with a certificate from a public authority such as Let's Encrypt, and give desks its
+`wss://` address. Over plain `ws://` the signalling is readable on the path — desk IDs, aliases,
+addresses, the token and session set-up, never media or input, which are encrypted peer to peer —
+so keep `ws://` to your own machine, a LAN or a VPN.
 
 <details>
 <summary><strong>All relay options</strong></summary>

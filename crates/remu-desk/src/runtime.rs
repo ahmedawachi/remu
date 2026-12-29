@@ -1057,9 +1057,9 @@ fn is_new_relay_problem(last: &mut Option<DialError>, err: DialError) -> bool {
 fn connect_relay(settings: &Settings, ui: &Emitter) -> RelayClient {
     ui.send(Update::Link(LinkStatus::Connecting));
     RelayClient::connect(
-        &settings.relay_url,
+        settings.effective_relay_url(),
         Some(settings.alias.clone()).filter(|a| !a.trim().is_empty()),
-        Some(settings.relay_token.clone()).filter(|t| !t.is_empty()),
+        settings.relay_token_to_send().map(str::to_owned),
     )
 }
 

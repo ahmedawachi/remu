@@ -20,7 +20,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use remu_proto::{ConnectionRecord, PeerId, Settings};
+use remu_proto::{ConnectionRecord, Migration, PeerId, Settings};
 
 /// Most contacts kept. The predecessor's cap, retained: it is generous for a
 /// human address book and bounds the file.
@@ -94,6 +94,8 @@ pub struct Store {
     settings: Settings,
     history: Vec<ConnectionRecord>,
     secrets: SecretBackend,
+    /// What loading changed in an older settings file, to tell the user once.
+    migrations: Vec<Migration>,
 }
 
 impl Store {
@@ -121,12 +123,32 @@ impl Store {
             read_secret(dir, secrets, KEY_UNATTENDED).unwrap_or_default();
         settings.relay_token = read_secret(dir, secrets, KEY_RELAY_TOKEN).unwrap_or_default();
 
-        Self {
+        // After the secrets, because a migration step may depend on whether a
+        // relay token is set.
+        let has_relay_token = !settings.relay_token.is_empty();
+        let migrations = remu_proto::migrate(&mut settings, has_relay_token);
+
+        let store = Self {
             dir: dir.to_path_buf(),
             settings,
             history,
             secrets,
+            migrations,
+        };
+        // Saved at once rather than at the next edit, so the notice that goes
+        // with a migration is shown on one launch, not on every launch until
+        // the user happens to press Save.
+        if !store.migrations.is_empty() {
+            if let Err(err) = store.save_settings() {
+                tracing::warn!(%err, "could not save the migrated settings");
+            }
         }
+        store
+    }
+
+    /// What loading changed in an older settings file.
+    pub fn migrations(&self) -> &[Migration] {
+        &self.migrations
     }
 
     pub fn settings(&self) -> &Settings {
@@ -388,6 +410,54 @@ mod tests {
         let store = Store::load_from(&dir, SecretBackend::File);
         assert_eq!(store.settings(), &Settings::default());
         assert!(store.history().is_empty());
+    }
+
+    #[test]
+    fn a_fresh_install_reports_no_migration_and_writes_nothing() {
+        let dir = temp_dir("fresh-migrations");
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert!(store.migrations().is_empty());
+        assert!(!dir.join(SETTINGS_FILE).exists());
+    }
+
+    #[test]
+    fn an_old_file_with_the_old_default_relay_is_moved_and_saved_once() {
+        let dir = temp_dir("legacy-relay");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"relayUrl":"ws://localhost:8765","alias":"Reception"}"#,
+        )
+        .unwrap();
+
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert_eq!(store.migrations(), &[Migration::RelayDefaultMovedToPublic]);
+        assert_eq!(
+            store.settings().relay_url,
+            remu_proto::settings::DEFAULT_RELAY_URL
+        );
+        assert_eq!(store.settings().alias, "Reception");
+
+        // Written straight away, so the next launch neither migrates again nor
+        // repeats the notice.
+        let again = Store::load_from(&dir, SecretBackend::File);
+        assert!(again.migrations().is_empty());
+        assert_eq!(again.settings(), store.settings());
+    }
+
+    #[test]
+    fn the_old_default_relay_with_a_token_in_the_vault_is_kept() {
+        let dir = temp_dir("legacy-relay-token");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"relayUrl":"ws://localhost:8765"}"#,
+        )
+        .unwrap();
+        write_secret(&dir, SecretBackend::File, KEY_RELAY_TOKEN, "s3cret").unwrap();
+
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert!(store.migrations().is_empty());
+        assert_eq!(store.settings().relay_url, "ws://localhost:8765");
+        assert_eq!(store.settings().relay_token, "s3cret");
     }
 
     #[test]

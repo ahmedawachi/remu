@@ -362,3 +362,19 @@ async fn a_ws_address_pointed_at_the_tls_port_did_not_answer_as_a_plain_relay() 
     assert!(matches!(err, DialError::NeedsTls { .. }), "got {err:?}");
     assert!(err.to_string().contains("wss://"));
 }
+
+/// The real thing: the public server's certificate chain, its proxy and the
+/// WebSocket upgrade, with only the roots a fresh install has. Needs the
+/// internet, so it runs with the other ignored tests.
+#[tokio::test]
+#[ignore = "needs the internet"]
+async fn the_public_relay_answers_through_tls() {
+    let socket = dial(
+        remu_proto::settings::DEFAULT_RELAY_URL,
+        &DialOptions::default(),
+    )
+    .await;
+    if let Err(err) = &socket {
+        panic!("{err}");
+    }
+}

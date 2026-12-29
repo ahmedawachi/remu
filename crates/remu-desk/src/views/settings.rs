@@ -94,14 +94,20 @@ fn connection(
         ui.add(
             egui::TextEdit::singleline(&mut draft.relay_url)
                 .id_salt("settings-relay-url")
-                .hint_text(remu_proto::settings::DEFAULT_RELAY_URL)
+                .hint_text(format!(
+                    "{} (Remu's public server)",
+                    remu_proto::settings::DEFAULT_RELAY_URL
+                ))
                 .desired_width(f32::INFINITY),
         );
         widgets::hint(
             ui,
             palette,
-            "A small WebSocket server brokers IDs and SDP/ICE exchange. \
-             Media and data flow peer-to-peer.",
+            "Desks find each other through this server; the screen, input and \
+             files then flow directly between them. Leave it as \
+             wss://remu.guardyn.dev (or empty) to use Remu's public server. \
+             Running your own? Enter its address, for example \
+             wss://relay.example.com.",
         );
 
         field_label(ui, state, "Relay token (optional)");
@@ -110,6 +116,12 @@ fn connection(
                 .id_salt("settings-relay-token")
                 .password(true)
                 .desired_width(f32::INFINITY),
+        );
+        widgets::hint(
+            ui,
+            palette,
+            "Only for a private relay started with a token. Never sent to \
+             Remu's public server.",
         );
 
         ui.add_space(space::SM);
