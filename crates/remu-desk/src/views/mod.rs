@@ -96,6 +96,7 @@ pub(crate) mod test_support {
     ) -> Vec<Action> {
         let mut harness = egui_kittest::Harness::builder()
             .with_size(size)
+            .with_step_dt(1.0 / 60.0)
             .build_ui_state(
                 move |ui, out: &mut Vec<Action>| view(ui, &state, out),
                 Vec::new(),
