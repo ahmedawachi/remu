@@ -371,7 +371,9 @@ reasons and relay error codes, and the `ice-servers` messages. A version 1 desk 
 message it does not know, so the change that added the fallbacks could not itself be compatible; a v2
 relay answers a v1 `register` with `unsupported-protocol`, and the reverse holds too. From version 2
 on, a new relay message type, reject reason or error code is a compatible addition: an older desk
-ignores the message, or shows the reason or code with its free text.
+ignores the message, or shows the reason or code with its free text. `lookup-result`'s `online` is
+optional to a v2 desk for the same reason, so a later relay can report presence in another field
+without breaking it.
 
 Adding an optional field is a compatible change. Adding a control message kind is compatible too: a
 receiver drops any control message it cannot decode, an unknown `kind` included, logs it and carries

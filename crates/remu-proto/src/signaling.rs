@@ -208,6 +208,10 @@ pub enum ServerToClient {
     #[serde(rename_all = "camelCase")]
     LookupResult {
         peer_id: PeerId,
+        /// Defaulted so that a later relay may answer with a richer presence
+        /// field in its place without every v2 desk failing to parse the
+        /// answer: absent reads as not known to be online.
+        #[serde(default)]
         online: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
@@ -491,6 +495,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(with_fields, ServerToClient::Unknown);
+    }
+
+    #[test]
+    fn a_lookup_result_without_online_still_decodes_as_not_online() {
+        let later = serde_json::from_str::<ServerToClient>(
+            r#"{"type":"lookup-result","peerId":"123456789","status":"online"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            later,
+            ServerToClient::LookupResult {
+                peer_id: peer(123_456_789),
+                online: false,
+                alias: None,
+            }
+        );
     }
 
     #[test]
