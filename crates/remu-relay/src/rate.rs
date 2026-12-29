@@ -104,12 +104,24 @@ impl TokenBucket {
 struct IpState {
     registrations: TokenBucket,
     messages: TokenBucket,
+    connects: TokenBucket,
+}
+
+/// Which budget an action is charged to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Registration,
+    Message,
+    /// A `connect`: each one makes a desk somewhere show a prompt or answer a
+    /// password challenge, so it is worth far more than an ordinary message.
+    Connect,
 }
 
 #[derive(Debug)]
 pub struct RateLimiter {
     registrations: Quota,
     messages: Quota,
+    connects: Quota,
     state: Mutex<HashMap<LimitKey, IpState>>,
 }
 
@@ -118,8 +130,15 @@ impl RateLimiter {
         Self {
             registrations,
             messages,
+            connects: Quota::unlimited(),
             state: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Adds a budget for `connect` messages.
+    pub fn with_connects(mut self, connects: Quota) -> Self {
+        self.connects = connects;
+        self
     }
 
     pub fn from_config(config: &RelayConfig) -> Self {
@@ -130,6 +149,10 @@ impl RateLimiter {
             ),
             Self::quota(config.messages_per_second, config.message_burst),
         )
+        .with_connects(Self::quota(
+            config.connects_per_minute / 60.0,
+            config.connect_burst,
+        ))
     }
 
     /// A non-positive rate or burst is how an operator turns a limiter off.
@@ -145,29 +168,44 @@ impl RateLimiter {
     }
 
     pub fn allow_registration(&self, key: LimitKey, now: Instant) -> bool {
-        self.take(key, now, true)
+        self.take(key, now, Kind::Registration)
     }
 
     pub fn allow_message(&self, key: LimitKey, now: Instant) -> bool {
-        self.take(key, now, false)
+        self.take(key, now, Kind::Message)
     }
 
-    fn take(&self, key: LimitKey, now: Instant, registration: bool) -> bool {
-        let quota = if registration {
-            &self.registrations
-        } else {
-            &self.messages
-        };
+    pub fn allow_connect(&self, key: LimitKey, now: Instant) -> bool {
+        self.take(key, now, Kind::Connect)
+    }
+
+    fn quota_for(&self, kind: Kind) -> &Quota {
+        match kind {
+            Kind::Registration => &self.registrations,
+            Kind::Message => &self.messages,
+            Kind::Connect => &self.connects,
+        }
+    }
+
+    fn take(&self, key: LimitKey, now: Instant, kind: Kind) -> bool {
+        let quota = self.quota_for(kind);
         if !quota.is_enforced() {
             return true;
         }
 
         let mut state = self.state.lock();
         if !state.contains_key(&key) && state.len() >= PRUNE_THRESHOLD {
-            let (regs, msgs) = (&self.registrations, &self.messages);
+            let (regs, msgs, conns) = (&self.registrations, &self.messages, &self.connects);
             state.retain(|_, s| {
-                let idle = now.saturating_duration_since(s.registrations.last.max(s.messages.last));
-                let rested = s.registrations.is_full(regs, now) && s.messages.is_full(msgs, now);
+                let last = s
+                    .registrations
+                    .last
+                    .max(s.messages.last)
+                    .max(s.connects.last);
+                let idle = now.saturating_duration_since(last);
+                let rested = s.registrations.is_full(regs, now)
+                    && s.messages.is_full(msgs, now)
+                    && s.connects.is_full(conns, now);
                 !(rested && idle >= IDLE_BEFORE_PRUNE)
             });
         }
@@ -175,12 +213,14 @@ impl RateLimiter {
         let entry = state.entry(key).or_insert_with(|| IpState {
             registrations: TokenBucket::new(&self.registrations, now),
             messages: TokenBucket::new(&self.messages, now),
+            connects: TokenBucket::new(&self.connects, now),
         });
-        if registration {
-            entry.registrations.try_take(&self.registrations, now)
-        } else {
-            entry.messages.try_take(&self.messages, now)
-        }
+        let bucket = match kind {
+            Kind::Registration => &mut entry.registrations,
+            Kind::Message => &mut entry.messages,
+            Kind::Connect => &mut entry.connects,
+        };
+        bucket.try_take(quota, now)
     }
 
     /// Addresses the limiter currently holds buckets for.
@@ -310,6 +350,41 @@ mod tests {
         let much_later = t0 + IDLE_BEFORE_PRUNE + Duration::from_secs(1);
         assert!(limiter.allow_message(ip(200), much_later));
         assert_eq!(limiter.tracked_addresses(), 1);
+    }
+
+    #[test]
+    fn connects_have_a_budget_of_their_own_that_ordinary_messages_do_not_spend() {
+        let limiter = limiter().with_connects(Quota {
+            burst: 2.0,
+            per_second: 10.0 / 60.0,
+        });
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            assert!(limiter.allow_message(ip(1), t0));
+        }
+        assert!(limiter.allow_connect(ip(1), t0));
+        assert!(limiter.allow_connect(ip(1), t0));
+        assert!(!limiter.allow_connect(ip(1), t0));
+        assert!(
+            limiter.allow_connect(ip(2), t0),
+            "another client is unaffected"
+        );
+        // Ten a minute: one more after six seconds.
+        assert!(limiter.allow_connect(ip(1), t0 + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn the_connect_budget_follows_the_relay_configuration() {
+        let limiter = RateLimiter::from_config(&RelayConfig {
+            connects_per_minute: 10.0,
+            connect_burst: 20,
+            ..RelayConfig::default()
+        });
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            assert!(limiter.allow_connect(ip(1), t0));
+        }
+        assert!(!limiter.allow_connect(ip(1), t0));
     }
 
     #[test]

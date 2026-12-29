@@ -30,6 +30,17 @@ use crate::turn::unix_now;
 /// worth holding a task open for.
 const FLUSH_GRACE: Duration = Duration::from_secs(2);
 
+/// WebSocket close code for a policy refusal: a person has to change
+/// something (the token, the version) before trying again helps.
+const CLOSE_POLICY: u16 = 1008;
+
+/// WebSocket close code for "try again later".
+const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
+
+/// What a desk is told when its client has spent its `connect` budget.
+const CONNECT_RATE_LIMITED: &str =
+    "Too many new connection attempts from this network. Wait a minute and try again.";
+
 /// A heartbeat this short is almost certainly a misconfiguration, and a zero
 /// interval would panic in `interval_at`.
 const MIN_HEARTBEAT: Duration = Duration::from_millis(10);
@@ -184,8 +195,30 @@ async fn write_loop(
 
 async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
     let mut me: Option<Identity> = None;
+    let register_timeout = ctx.state.config.register_timeout;
+    let register_by = tokio::time::Instant::now() + register_timeout;
 
-    while let Some(frame) = stream.next().await {
+    loop {
+        // A real desk registers at once. A socket that never does is only
+        // holding a slot, so it gets a deadline until it has an identity.
+        let next = if me.is_none() && !register_timeout.is_zero() {
+            match tokio::time::timeout_at(register_by, stream.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    debug!(ip = %ctx.client.ip, "closing a connection that never registered");
+                    let _ = ctx.outbox.try_send(Outbound::Close {
+                        code: CLOSE_POLICY,
+                        reason: "register timeout",
+                    });
+                    return;
+                }
+            }
+        } else {
+            stream.next().await
+        };
+        let Some(frame) = next else {
+            return;
+        };
         let frame = match frame {
             Ok(frame) => frame,
             Err(err) => {
@@ -321,6 +354,27 @@ fn handle(ctx: &Conn, me: &mut Option<Identity>, msg: ClientToServer) -> Control
         _ => {}
     }
 
+    if let ClientToServer::Connect { to, session_id } = &msg {
+        if !ctx
+            .state
+            .limiter
+            .allow_connect(ctx.client.key, Instant::now())
+        {
+            warn!(ip = %ctx.client.ip, "connect rate limited");
+            // In the target's name, like `peer-offline`, so the caller's
+            // attempt matches it and ends with a sentence it can show.
+            return push(
+                ctx,
+                ServerToClient::Reject {
+                    from: *to,
+                    session_id: *session_id,
+                    reason: remu_proto::RejectReason::RateLimited,
+                    detail: Some(CONNECT_RATE_LIMITED.to_owned()),
+                },
+            );
+        }
+    }
+
     let (Some(to), Some(session)) = (msg.destination(), msg.session()) else {
         // `destination()` covers every routed variant, so this is only
         // reachable if the protocol grows a local message handled above.
@@ -399,29 +453,35 @@ fn register(
         .allow_registration(ctx.client.key, Instant::now())
     {
         warn!(ip = %ctx.client.ip, "registration rate limited");
-        return push(
+        return refuse(
             ctx,
             protocol_error(
                 ErrorCode::RateLimited,
                 "too many registrations from this address",
             ),
+            CLOSE_TRY_AGAIN_LATER,
+            "registration rate limited",
         );
     }
     if protocol != PROTOCOL_VERSION {
-        return push(
+        return refuse(
             ctx,
             protocol_error(
                 ErrorCode::UnsupportedProtocol,
                 format!("this relay speaks protocol {PROTOCOL_VERSION}"),
             ),
+            CLOSE_POLICY,
+            "unsupported protocol",
         );
     }
     if !token_matches(ctx.state.config.token.as_deref(), token) {
         // The offered token is never logged, only the fact that it was wrong.
         warn!(ip = %ctx.client.ip, "registration refused: bad or missing token");
-        return push(
+        return refuse(
             ctx,
             protocol_error(ErrorCode::Unauthorized, "a valid token is required"),
+            CLOSE_POLICY,
+            "unauthorized",
         );
     }
 
@@ -552,6 +612,18 @@ fn protocol_error(code: ErrorCode, message: impl Into<String>) -> ServerToClient
         code,
         message: message.into(),
     }
+}
+
+/// Answers a refused `register` and hangs up.
+///
+/// Nothing a client can send next on this socket changes the answer, and an
+/// open socket with no identity only holds a slot. The close code says
+/// whether waiting will help (1013) or a person has to fix something (1008).
+fn refuse(ctx: &Conn, msg: ServerToClient, code: u16, reason: &'static str) -> ControlFlow<()> {
+    if push(ctx, msg).is_continue() {
+        let _ = ctx.outbox.try_send(Outbound::Close { code, reason });
+    }
+    ControlFlow::Break(())
 }
 
 /// Queues a message for this connection's own client.

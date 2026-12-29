@@ -81,6 +81,9 @@ pub enum RejectReason {
     ProtocolMismatch,
     /// Something else; see the accompanying `detail`.
     Other,
+    /// The relay refused the attempt because this client has made too many
+    /// new ones lately. Sent by the relay in the target's name.
+    RateLimited,
     /// A reason from a newer peer. Shown with the sender's own `detail`.
     #[serde(other)]
     Unknown,
@@ -463,6 +466,7 @@ mod tests {
             RejectReason::Cancelled,
             RejectReason::ProtocolMismatch,
             RejectReason::Other,
+            RejectReason::RateLimited,
             RejectReason::Unknown,
         ] {
             let json = serde_json::to_string(&reason).unwrap();

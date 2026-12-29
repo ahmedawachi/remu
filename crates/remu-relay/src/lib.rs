@@ -28,6 +28,7 @@ mod client_addr;
 mod config;
 mod connection;
 mod error;
+mod limits;
 mod net;
 mod rate;
 mod registry;

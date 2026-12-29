@@ -113,8 +113,9 @@ A relay message of a type the desk does not know decodes as `unknown` and is ign
 ### 3.4 Rejection reasons
 
 `declined`, `busy`, `peer-offline`, `bad-password`, `capture-failed`, `timeout`, `cancelled`,
-`protocol-mismatch`, `other`. An optional free-text `detail` may accompany any of them; the enum is
-what code branches on. A reason the receiver does not know decodes as `unknown` and is shown with its
+`protocol-mismatch`, `other`, `rate-limited`. An optional free-text `detail` may accompany any of them; the enum is
+what code branches on. `rate-limited` comes from the relay itself, in the target's name, when the
+caller's network has made too many `connect` attempts lately (10 a minute, bursts of 20, by default). A reason the receiver does not know decodes as `unknown` and is shown with its
 `detail`.
 
 ### 3.5 Relay error codes
@@ -128,6 +129,20 @@ what code branches on. A reason the receiver does not know decodes as `unknown` 
 Messages over `MAX_SIGNALING_MESSAGE_BYTES` (256 KiB) are dropped and the sender disconnected. A
 screen-share SDP runs a few kilobytes, so this never trips on a legitimate message, and it stops a
 hostile client from exhausting relay memory.
+
+A relay also refuses the following. "Client" means an IPv4 address or an IPv6 /64, and the numbers are
+the defaults:
+
+| Situation | The relay does |
+|---|---|
+| more than 64 open connections from one client | HTTP 429 on the upgrade |
+| more than 20000 open connections in total | HTTP 503 on the upgrade |
+| no `register` within 10 s of connecting | close 1008 `register timeout` |
+| `register` refused as `unauthorized` or `unsupported-protocol` | the `error`, then close 1008 |
+| `register` refused as `rate-limited` | the `error`, then close 1013 |
+| more than 10 `connect` attempts a minute from one client, after a burst of 20 | a `reject` with `rate-limited` in the target's name |
+
+1008 means a person has to change something before trying again helps; 1013 means wait and retry.
 
 ---
 

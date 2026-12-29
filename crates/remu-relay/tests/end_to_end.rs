@@ -270,6 +270,24 @@ impl Client {
             .expect("the relay hung up within the deadline")
     }
 
+    /// Reads until the relay hangs up and returns the close code it gave,
+    /// skipping anything said before it.
+    async fn close_code(&mut self) -> Option<u16> {
+        let read = async {
+            while let Some(frame) = self.ws.next().await {
+                match frame {
+                    Ok(Message::Close(frame)) => return frame.map(|f| u16::from(f.code)),
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                }
+            }
+            None
+        };
+        timeout(DEADLINE, read)
+            .await
+            .expect("the relay hung up within the deadline")
+    }
+
     /// Asserts the relay stays silent. Used only where the correct behaviour
     /// is the absence of a message, which nothing can be awaited for.
     async fn expect_silence(&mut self) {
@@ -1345,4 +1363,133 @@ async fn a_relay_with_no_ice_servers_says_so_with_empty_lists() {
             ttl_seconds: 0
         }
     );
+}
+
+/// The HTTP status an upgrade was refused with.
+async fn refused_upgrade_status(url: String) -> u16 {
+    match timeout(DEADLINE, connect_async(url))
+        .await
+        .expect("the relay answered within the deadline")
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status().as_u16(),
+        Err(other) => panic!("expected an HTTP refusal, got {other}"),
+        Ok(_) => panic!("the upgrade should have been refused"),
+    }
+}
+
+#[tokio::test]
+async fn refuses_an_upgrade_past_one_clients_connection_cap_with_429() {
+    let relay = TestRelay::start_with(RelayConfig {
+        max_connections_per_ip: 2,
+        ..Default::default()
+    })
+    .await;
+    let (_a, _) = relay.registered(None, None).await;
+    let (_b, _) = relay.registered(None, None).await;
+
+    assert_eq!(refused_upgrade_status(relay.url()).await, 429);
+}
+
+#[tokio::test]
+async fn refuses_every_upgrade_once_the_relay_is_full_with_503() {
+    let relay = TestRelay::start_with(RelayConfig {
+        max_connections: 1,
+        ..Default::default()
+    })
+    .await;
+    let (_only, _) = relay.registered(None, None).await;
+
+    assert_eq!(refused_upgrade_status(relay.url()).await, 503);
+}
+
+#[tokio::test]
+async fn closes_a_connection_that_never_registers() {
+    let relay = TestRelay::start_with(RelayConfig {
+        register_timeout: Duration::from_millis(200),
+        ..Default::default()
+    })
+    .await;
+    let mut idle = relay.client().await;
+    let (mut desk, _) = relay.registered(None, None).await;
+
+    assert_eq!(idle.close_code().await, Some(1008));
+    // A registered desk is past the deadline's reach.
+    desk.send(&ClientToServer::Ping).await;
+    assert_eq!(desk.recv().await, ServerToClient::Pong);
+}
+
+#[tokio::test]
+async fn hangs_up_after_refusing_a_register_with_a_code_that_says_whether_to_retry() {
+    let relay = TestRelay::start_with(RelayConfig {
+        token: Some("s3cret-token".into()),
+        registrations_per_minute: 1.0,
+        registration_burst: 1,
+        ..Default::default()
+    })
+    .await;
+
+    let mut wrong_token = relay.client().await;
+    assert!(matches!(
+        try_register(&mut wrong_token).await,
+        ServerToClient::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert_eq!(wrong_token.close_code().await, Some(1008));
+
+    let mut too_soon = relay.client().await;
+    assert!(matches!(
+        try_register(&mut too_soon).await,
+        ServerToClient::Error {
+            code: ErrorCode::RateLimited,
+            ..
+        }
+    ));
+    assert_eq!(too_soon.close_code().await, Some(1013));
+}
+
+#[tokio::test]
+async fn answers_a_flood_of_connects_with_rate_limited_rejects_in_the_targets_name() {
+    let relay = TestRelay::start_with(RelayConfig {
+        connects_per_minute: 0.001,
+        connect_burst: 2,
+        ..Default::default()
+    })
+    .await;
+    let (mut caller, _) = relay.registered(None, None).await;
+    let (mut host, host_id) = relay.registered(None, None).await;
+
+    for _ in 0..2 {
+        caller
+            .send(&ClientToServer::Connect {
+                to: host_id,
+                session_id: SessionId::random(),
+            })
+            .await;
+        assert!(matches!(host.recv().await, ServerToClient::Connect { .. }));
+    }
+
+    let refused = SessionId::random();
+    caller
+        .send(&ClientToServer::Connect {
+            to: host_id,
+            session_id: refused,
+        })
+        .await;
+    match caller.recv().await {
+        ServerToClient::Reject {
+            from,
+            session_id,
+            reason,
+            detail,
+        } => {
+            assert_eq!(from, host_id);
+            assert_eq!(session_id, refused);
+            assert_eq!(reason, RejectReason::RateLimited);
+            assert!(detail.unwrap_or_default().contains("Wait a minute"));
+        }
+        other => panic!("expected a rate-limited reject, got {other:?}"),
+    }
+    host.expect_silence().await;
 }

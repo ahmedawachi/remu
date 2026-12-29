@@ -93,6 +93,30 @@ struct Cli {
     #[arg(long, env = "REMU_RELAY_MESSAGE_BURST", default_value_t = 200)]
     message_burst: u32,
 
+    /// Sustained `connect` attempts allowed per client, per minute. 0
+    /// disables the limit.
+    #[arg(long, env = "REMU_RELAY_CONNECT_RATE", default_value_t = 10.0)]
+    connect_rate: f64,
+
+    /// `connect` attempts a client may make back to back.
+    #[arg(long, env = "REMU_RELAY_CONNECT_BURST", default_value_t = 20)]
+    connect_burst: u32,
+
+    /// Open connections the relay holds in total; past it, upgrades get 503.
+    /// 0 means no cap.
+    #[arg(long, env = "REMU_RELAY_MAX_CONNECTIONS", default_value_t = 20_000)]
+    max_connections: usize,
+
+    /// Open connections one client (IPv4 address or IPv6 /64) may hold; past
+    /// it, upgrades get 429. 0 means no cap.
+    #[arg(long, env = "REMU_RELAY_MAX_CONNECTIONS_PER_IP", default_value_t = 64)]
+    max_connections_per_ip: usize,
+
+    /// Seconds a new connection may go without registering before it is
+    /// closed. 0 means no limit.
+    #[arg(long, env = "REMU_RELAY_REGISTER_TIMEOUT_SECS", default_value_t = 10)]
+    register_timeout_secs: u64,
+
     /// Seconds between keepalive pings on an idle connection.
     #[arg(long, env = "REMU_RELAY_HEARTBEAT_SECS", default_value_t = 20)]
     heartbeat_secs: u64,
@@ -129,6 +153,11 @@ impl Cli {
             registration_burst: self.register_burst,
             messages_per_second: self.message_rate,
             message_burst: self.message_burst,
+            connects_per_minute: self.connect_rate,
+            connect_burst: self.connect_burst,
+            max_connections: self.max_connections,
+            max_connections_per_ip: self.max_connections_per_ip,
+            register_timeout: Duration::from_secs(self.register_timeout_secs),
             heartbeat: Duration::from_secs(self.heartbeat_secs),
             pong_timeout: Duration::from_secs(self.pong_timeout_secs),
             send_queue_depth: self.send_queue,

@@ -12,12 +12,13 @@ use axum::routing::{any, get};
 use axum::{Json, Router};
 use remu_proto::{PeerId, MAX_SIGNALING_MESSAGE_BYTES};
 use tokio::net::TcpListener;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::client_addr;
 use crate::config::RelayConfig;
 use crate::connection;
 use crate::error::RelayError;
+use crate::limits::{Connections, Refused};
 use crate::rate::RateLimiter;
 use crate::registry::Registry;
 
@@ -26,6 +27,7 @@ pub struct AppState {
     pub config: RelayConfig,
     pub registry: Registry,
     pub limiter: RateLimiter,
+    pub connections: Arc<Connections>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -70,6 +72,7 @@ impl Relay {
             .map_err(|source| RelayError::Bind { addr, source })?;
         let local_addr = listener.local_addr().map_err(RelayError::LocalAddr)?;
         let limiter = RateLimiter::from_config(&config);
+        let connections = Connections::new(config.max_connections, config.max_connections_per_ip);
         Ok(Self {
             listener,
             local_addr,
@@ -77,6 +80,7 @@ impl Relay {
                 config,
                 registry: Registry::new(),
                 limiter,
+                connections,
             }),
         })
     }
@@ -144,6 +148,7 @@ async fn stats(
     Json(serde_json::json!({
         "status": "ok",
         "uptimeSeconds": state.registry.started_at().elapsed().as_secs(),
+        "connections": state.connections.total(),
         "registered": state.registry.client_count(),
         "sessions": state.registry.session_count(),
         "limiterKeys": state.limiter.tracked_addresses(),
@@ -169,11 +174,27 @@ async fn ws_handler(
             return StatusCode::BAD_REQUEST.into_response();
         }
     };
+    // Counted before the upgrade, so a refusal costs one short HTTP answer;
+    // the slot is held by the connection's task and freed when it ends.
+    let slot = match state.connections.try_acquire(client.key) {
+        Ok(slot) => slot,
+        Err(Refused::PerAddress) => {
+            debug!(ip = %client.ip, "refused an upgrade: too many connections from this client");
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        Err(Refused::Total) => {
+            warn!("refused an upgrade: the relay is at its connection cap");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
     // The cap is enforced here, in tungstenite, so an oversized message is
     // refused while it is still arriving rather than after it is buffered.
     ws.max_message_size(MAX_SIGNALING_MESSAGE_BYTES)
         .max_frame_size(MAX_SIGNALING_MESSAGE_BYTES)
-        .on_upgrade(move |socket| connection::run(socket, client, state))
+        .on_upgrade(move |socket| async move {
+            connection::run(socket, client, state).await;
+            drop(slot);
+        })
 }
 
 /// The last `X-Forwarded-For` header: the one the nearest proxy wrote, if it

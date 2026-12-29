@@ -39,6 +39,18 @@ pub struct RelayConfig {
     /// limiter.
     pub messages_per_second: f64,
     pub message_burst: u32,
+    /// Sustained `connect` messages allowed per client, per minute. Zero
+    /// disables the limiter.
+    pub connects_per_minute: f64,
+    pub connect_burst: u32,
+    /// Open connections the relay holds in total. Zero means no cap.
+    pub max_connections: usize,
+    /// Open connections one client (an IPv4 address or an IPv6 /64) may hold.
+    /// Zero means no cap.
+    pub max_connections_per_ip: usize,
+    /// How long a new connection may go without registering before it is
+    /// closed. Zero means no limit.
+    pub register_timeout: Duration,
     /// How often the relay pings an idle connection.
     pub heartbeat: Duration,
     /// How long a connection may go without any frame from the client — pong
@@ -62,6 +74,11 @@ impl Default for RelayConfig {
             registration_burst: 10,
             messages_per_second: 50.0,
             message_burst: 200,
+            connects_per_minute: 10.0,
+            connect_burst: 20,
+            max_connections: 20_000,
+            max_connections_per_ip: 64,
+            register_timeout: Duration::from_secs(10),
             heartbeat: Duration::from_secs(20),
             pong_timeout: Duration::from_secs(60),
             send_queue_depth: 64,
