@@ -78,6 +78,7 @@ controller                  relay                    host
 | `ice` | An ICE candidate, either direction. |
 | `reject` | This attempt is refused; carries a `RejectReason`. |
 | `bye` | This session is over. |
+| `ice-servers` | Ask for a fresh `ice-servers` answer. A bare `{"type":"ice-servers"}`; answered only after `register`. |
 | `ping` | Liveness probe. |
 
 ### 3.3 Relay → client
@@ -89,16 +90,38 @@ plus `welcome`, `lookup-result`, `error` and `pong`.
 if it is currently free — that is how a client keeps its ID across a network blip so saved contacts
 still reach it.
 
+| Type | Meaning |
+|---|---|
+| `ice-servers` | The STUN and TURN servers this relay offers. Sent once after `welcome` and in answer to a request. Carries `stun` (URLs), `turn` (a list of `{ urls, username, credential }`) and `ttlSeconds`. Both lists may be empty: a relay with no TURN says so with nothing in them, so a desk can tell "none" from "not yet". |
+
+```json
+{"type":"ice-servers","stun":["stun:remu.guardyn.dev:3478"],
+ "turn":[{"urls":["turn:remu.guardyn.dev:3478"],
+          "username":"1798675200:5f0c9a1e7b3d2a48","credential":"q0Zt5nXcX0o9a8mM1l8v1J2x3yE="}],
+ "ttlSeconds":43200}
+```
+
+The TURN credential is a coturn REST credential the relay mints from a secret it shares with the TURN
+server (`use-auth-secret`): `username` is `"<unix expiry>:<label>"` and `credential` is
+`base64(HMAC-SHA1(secret, username))`. The desk never sees the secret. The label is derived from the
+desk's ID with the secret and is not the ID itself, because the username travels in clear in every
+STUN message. `ttlSeconds` is how long the credential is good for creating a *new* allocation; an
+allocation made in time lasts as long as the session.
+
+A relay message of a type the desk does not know decodes as `unknown` and is ignored.
+
 ### 3.4 Rejection reasons
 
 `declined`, `busy`, `peer-offline`, `bad-password`, `capture-failed`, `timeout`, `cancelled`,
 `protocol-mismatch`, `other`. An optional free-text `detail` may accompany any of them; the enum is
-what code branches on.
+what code branches on. A reason the receiver does not know decodes as `unknown` and is shown with its
+`detail`.
 
 ### 3.5 Relay error codes
 
 `malformed-message`, `not-registered`, `already-registered`, `unsupported-protocol`, `unauthorized`,
-`rate-limited`, `message-too-large`, `id-unavailable`, `peer-offline`.
+`rate-limited`, `message-too-large`, `id-unavailable`, `peer-offline`. A code the desk does not know decodes as
+`unknown` and is shown with the relay's `message`.
 
 ### 3.6 Limits
 
@@ -322,6 +345,13 @@ controller sends it on session end and on window focus loss.
 
 `PROTOCOL_VERSION` is sent in `register` and echoed in `welcome`. A mismatch is reported at the
 handshake with a clear message rather than tolerated into a session that fails halfway through.
+
+The current version is **2**. Version 2 added the `unknown` fallbacks for relay message types, reject
+reasons and relay error codes, and the `ice-servers` messages. A version 1 desk fails to parse any relay
+message it does not know, so the change that added the fallbacks could not itself be compatible; a v2
+relay answers a v1 `register` with `unsupported-protocol`, and the reverse holds too. From version 2
+on, a new relay message type, reject reason or error code is a compatible addition: an older desk
+ignores the message, or shows the reason or code with its free text.
 
 Adding an optional field is a compatible change. Adding a control message kind is compatible too: a
 receiver drops any control message it cannot decode, an unknown `kind` included, logs it and carries

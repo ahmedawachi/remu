@@ -36,7 +36,7 @@ pub use settings::{
 };
 pub use signaling::{
     ClientToServer, ErrorCode, IceCandidate, RejectReason, SdpKind, ServerToClient,
-    SessionDescription, MAX_SIGNALING_MESSAGE_BYTES,
+    SessionDescription, TurnServer, MAX_SIGNALING_MESSAGE_BYTES,
 };
 
 /// Version of the protocol in this crate.
@@ -44,7 +44,12 @@ pub use signaling::{
 /// Sent in `register` and echoed in `welcome`. A mismatch is reported rather
 /// than tolerated: two peers that disagree about framing fail at the handshake
 /// with a clear message instead of halfway through a session.
-pub const PROTOCOL_VERSION: u16 = 1;
+///
+/// Version 2 added fallbacks for message types, reject reasons and error codes
+/// a peer does not know, so that later additions need no further bump. A v1
+/// desk fails to parse any relay message it does not know, which is why the
+/// change that added them could not itself be compatible.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Name and version the relay reports in `welcome`, for the client status bar.
 pub fn server_banner() -> String {
@@ -67,6 +72,6 @@ mod tests {
         // A deliberate tripwire: changing the wire format means changing this
         // number, and changing this number means updating the relay's
         // compatibility check and this test together.
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
     }
 }
