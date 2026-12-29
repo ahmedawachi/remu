@@ -107,6 +107,7 @@ impl TestRelay {
                 key: None,
                 audience: None,
                 token: None,
+                yields: false,
             })
             .await;
         (client, id)
@@ -332,6 +333,7 @@ async fn two_clients_are_welcomed_with_distinct_nine_digit_ids() {
         key: None,
         audience: None,
         token: None,
+        yields: false,
     };
     first.send(&open).await;
     second.send(&open).await;
@@ -595,6 +597,7 @@ async fn refuses_every_message_sent_before_register() {
             key: None,
             audience: None,
             token: None,
+            yields: false,
         })
         .await;
     assert!(relay.handle.is_online(id));
@@ -613,6 +616,7 @@ async fn refuses_a_register_that_speaks_another_protocol_version() {
             key: None,
             audience: None,
             token: None,
+            yields: false,
         })
         .await;
 
@@ -646,6 +650,7 @@ async fn refuses_a_second_register_on_the_same_connection() {
             key: None,
             audience: None,
             token: None,
+            yields: false,
         })
         .await;
 
@@ -685,6 +690,7 @@ async fn accepts_the_configured_token_and_refuses_a_wrong_or_missing_one() {
             key: None,
             audience: None,
             token: Some("s3cret-token".into()),
+            yields: false,
         })
         .await;
     assert!(relay.handle.is_online(id));
@@ -699,6 +705,7 @@ async fn accepts_the_configured_token_and_refuses_a_wrong_or_missing_one() {
                 key: None,
                 audience: None,
                 token: offered.clone(),
+                yields: false,
             })
             .await;
         match client.recv().await {
@@ -1078,6 +1085,7 @@ async fn rate_limits_a_flood_of_messages_from_one_client() {
             key: None,
             audience: None,
             token: None,
+            yields: false,
         })
         .await;
 
@@ -1125,6 +1133,7 @@ async fn rate_limits_registrations_from_one_address() {
                 key: None,
                 audience: None,
                 token: None,
+                yields: false,
             })
             .await;
         outcomes.push(client.recv().await);
@@ -1159,6 +1168,7 @@ async fn try_register(client: &mut Client) -> ServerToClient {
             key: None,
             audience: None,
             token: None,
+            yields: false,
         })
         .await;
     client.recv().await
@@ -1301,6 +1311,7 @@ async fn a_registered_desk_is_offered_stun_and_a_turn_credential_coturn_accepts(
             key: None,
             audience: None,
             token: None,
+            yields: false,
         })
         .await;
     assert!(matches!(
@@ -1379,6 +1390,7 @@ async fn a_relay_with_no_ice_servers_says_so_with_empty_lists() {
             key: None,
             audience: None,
             token: None,
+            yields: false,
         })
         .await;
     assert!(matches!(
@@ -1528,6 +1540,7 @@ async fn an_outdated_desk_does_not_spend_the_registrations_of_current_desks_on_i
                 key: None,
                 audience: None,
                 token: None,
+                yields: false,
             })
             .await;
     }
@@ -1603,6 +1616,7 @@ fn register_with(secret: &DeskSecret, preferred: Option<PeerId>) -> ClientToServ
         token: None,
         key: Some(secret.public()),
         audience: Some(DIALLED.into()),
+        yields: false,
     }
 }
 
@@ -1851,6 +1865,42 @@ async fn a_second_connection_with_the_same_key_replaces_the_first() {
     new.send(&ClientToServer::Ping).await;
     assert_eq!(new.recv().await, ServerToClient::Pong);
     assert!(relay.handle.is_online(id));
+}
+
+#[tokio::test]
+async fn a_copy_that_yields_waits_for_the_id_instead_of_taking_it() {
+    let relay = TestRelay::start().await;
+    let desk = DeskSecret::generate();
+    let (first, id, _) = relay.keyed(&desk, None).await;
+    let mut register = register_with(&desk, None);
+    if let ClientToServer::Register { yields, .. } = &mut register {
+        *yields = true;
+    }
+
+    let mut polite = relay.client().await;
+    let nonce = polite.challenge(&register).await;
+    let answer = polite.prove(desk.sign_register(&nonce, DIALLED)).await;
+    assert!(
+        matches!(
+            answer,
+            ServerToClient::Error {
+                code: ErrorCode::InUse,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    assert!(relay.handle.is_online(id), "the first is undisturbed");
+
+    drop(first);
+    relay.wait_until_offline(id).await;
+    let mut polite = relay.client().await;
+    let nonce = polite.challenge(&register).await;
+    let answer = polite.prove(desk.sign_register(&nonce, DIALLED)).await;
+    assert!(
+        matches!(answer, ServerToClient::Welcome { peer_id, .. } if peer_id == id),
+        "{answer:?}"
+    );
 }
 
 #[tokio::test]

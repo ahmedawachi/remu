@@ -35,8 +35,9 @@ use crate::peer::{PeerId, SessionId};
 pub const MAX_SIGNALING_MESSAGE_BYTES: usize = 256 * 1024;
 
 /// WebSocket close code for a desk whose key has just registered on another
-/// connection. A desk that reads it must not reconnect by itself: two copies of
-/// one identity would otherwise evict each other forever.
+/// connection. A desk that reads it may only come back with `yield` set in its
+/// `register`: two copies of one identity would otherwise evict each other
+/// forever.
 pub const CLOSE_REPLACED: u16 = 4001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +109,8 @@ pub enum ErrorCode {
     MessageTooLarge,
     IdUnavailable,
     PeerOffline,
+    /// Another connection holds this key's ID, and `register` said to leave it.
+    InUse,
     /// A code from a newer relay. Shown with the relay's own `message`.
     #[serde(other)]
     Unknown,
@@ -148,6 +151,10 @@ pub struct TurnServer {
     pub credential: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ClientToServer {
@@ -177,6 +184,11 @@ pub enum ClientToServer {
         /// of what the proof signs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audience: Option<String>,
+        /// With a key: do not take the ID from another copy of this desk that
+        /// is online. The relay answers `in-use` instead. A relay from before
+        /// this field takes it over.
+        #[serde(rename = "yield", default, skip_serializing_if = "is_false")]
+        yields: bool,
     },
     /// Answers `register-challenge`; see
     /// [`register_message`](crate::identity::register_message).
@@ -403,6 +415,7 @@ mod tests {
             key: None,
             audience: None,
             token: None,
+            yields: false,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "register");
@@ -490,6 +503,7 @@ mod tests {
                 key: None,
                 audience: None,
                 token: None,
+                yields: false,
             },
             ClientToServer::RegisterProof {
                 signature: Sig::from_bytes([0; 64]),
@@ -732,5 +746,32 @@ mod tests {
         })
         .unwrap();
         assert_eq!(welcome["idStatus"], "kept");
+    }
+
+    #[test]
+    fn a_register_that_yields_says_so_and_an_ordinary_one_does_not_mention_it() {
+        let register = |yields| ClientToServer::Register {
+            protocol: 2,
+            preferred_id: None,
+            alias: None,
+            token: None,
+            key: None,
+            audience: None,
+            yields,
+        };
+        let polite = r#"{"type":"register","protocol":2,"yield":true}"#;
+        assert_eq!(serde_json::to_string(&register(true)).unwrap(), polite);
+        assert_eq!(
+            serde_json::from_str::<ClientToServer>(polite).unwrap(),
+            register(true)
+        );
+        assert_eq!(
+            serde_json::to_string(&register(false)).unwrap(),
+            r#"{"type":"register","protocol":2}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::InUse).unwrap(),
+            r#""in-use""#
+        );
     }
 }

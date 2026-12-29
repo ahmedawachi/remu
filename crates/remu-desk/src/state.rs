@@ -143,7 +143,8 @@ impl DeskIdUi {
             return Some(IdNotice {
                 short: "Desk in use elsewhere",
                 detail: "Another running copy of Remu has this desk's identity and took its ID \
-                         over. Close that copy, then use Reconnect relay in Settings."
+                         over. This one gets the ID back within a few minutes of that copy closing. To \
+                         take it back now, use Reconnect relay in Settings."
                     .into(),
             });
         }

@@ -65,6 +65,10 @@ pub enum DeliveryError {
 #[derive(Debug, PartialEq, Eq)]
 pub struct IdUnavailable;
 
+/// Another connection is online under the ID.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InUse;
+
 #[derive(Debug)]
 struct PeerEntry {
     conn: ConnId,
@@ -153,15 +157,20 @@ impl Registry {
     ///
     /// That is nearly always the same desk's previous connection, which the
     /// relay has not noticed is dead; otherwise it is a second copy of the
-    /// desk, and the close code tells it not to fight over the ID.
+    /// desk, and the close code tells it not to fight over the ID. With `yields`
+    /// nobody is hung up on: an ID in use is [`InUse`].
     pub fn take_over(
         &self,
         conn: ConnId,
         id: PeerId,
         alias: Option<String>,
         handle: PeerHandle,
-    ) -> Vec<PeerId> {
+        yields: bool,
+    ) -> Result<Vec<PeerId>, InUse> {
         let mut peers = self.peers.lock();
+        if yields && peers.contains_key(&id) {
+            return Err(InUse);
+        }
         let notified = match peers.remove(&id) {
             None => Vec::new(),
             Some(old) => {
@@ -186,7 +195,7 @@ impl Registry {
                 sessions: HashSet::new(),
             },
         );
-        notified
+        Ok(notified)
     }
 
     pub fn deliver(&self, to: PeerId, msg: ServerToClient) -> Result<(), DeliveryError> {
@@ -519,7 +528,9 @@ mod tests {
         let id = peer(123_456_789);
         let mut old = client(4);
         let old_conn = ConnId::next();
-        registry.take_over(old_conn, id, None, old.handle.clone());
+        registry
+            .take_over(old_conn, id, None, old.handle.clone(), false)
+            .unwrap();
         let mut partner = client(4);
         let p = registry
             .register(
@@ -533,8 +544,8 @@ mod tests {
         let session = SessionId::random();
         registry.note_session(id, p, session);
 
-        let notified = registry.take_over(ConnId::next(), id, None, client(4).handle);
-        assert_eq!(notified, vec![p]);
+        let notified = registry.take_over(ConnId::next(), id, None, client(4).handle, false);
+        assert_eq!(notified, Ok(vec![p]));
         assert_eq!(received(&mut partner.inbox), Some(bye(id, session)));
         assert!(matches!(
             old.inbox.try_recv(),

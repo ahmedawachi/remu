@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use remu_proto::{
-    ClientToServer, DeskSecret, IdStatus, PeerId, RegisterNonce, ServerToClient, CLOSE_REPLACED,
-    MAX_SIGNALING_MESSAGE_BYTES, PROTOCOL_VERSION,
+    ClientToServer, DeskSecret, ErrorCode, IdStatus, PeerId, RegisterNonce, ServerToClient,
+    CLOSE_REPLACED, MAX_SIGNALING_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
@@ -40,6 +40,14 @@ const HEARTBEAT: Duration = Duration::from_secs(25);
 /// A socket that opens and then says nothing is a relay that is not working,
 /// whatever TCP thinks; without a limit the desk would wait on it forever.
 pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a desk whose ID another copy has taken asks whether it is free
+/// again.
+///
+/// Both copies have the same key, so this is not a fight: the asking never
+/// takes the ID from a copy that is connected. It is what brings an unattended
+/// machine back once a second copy, opened by mistake, is closed.
+pub const STANDBY_RETRY: Duration = Duration::from_secs(120);
 
 /// The soonest a fresh `ice-servers` is asked for after the last one.
 ///
@@ -63,6 +71,9 @@ pub struct RelayOptions {
     /// The ID to ask for on the first connection: what this relay gave this
     /// desk last time. Later connections ask for the one just used.
     pub preferred_id: Option<PeerId>,
+    /// How long to wait before asking for the ID again while another copy of
+    /// this desk has it.
+    pub standby_retry: Duration,
 }
 
 impl Default for RelayOptions {
@@ -72,6 +83,7 @@ impl Default for RelayOptions {
             welcome_timeout: WELCOME_TIMEOUT,
             identity: None,
             preferred_id: None,
+            standby_retry: STANDBY_RETRY,
         }
     }
 }
@@ -105,8 +117,10 @@ pub enum RelayEvent {
         reason: String,
     },
     /// Another connection registered with this desk's key, so the relay closed
-    /// this one. The client has stopped: reconnecting would only take the ID
-    /// back and forth between two copies of the same desk.
+    /// this one. Taking the ID back would only start a fight between two copies
+    /// of the same desk, so the client stands by: it asks now and then, without
+    /// disturbing the other copy, and says nothing until it has the ID again
+    /// and reports [`RelayEvent::Welcome`].
     Replaced,
     /// Something went wrong that the user should see: an unreadable message or
     /// a protocol-version mismatch.
@@ -161,6 +175,7 @@ impl RelayClient {
         let driver = Driver {
             audience: dial::audience(url),
             challenged: false,
+            standing_by: false,
             url: url.to_string(),
             alias,
             token,
@@ -238,6 +253,9 @@ struct Driver {
     /// Whether this socket's challenge has been answered. One registration
     /// needs one signature, so a relay gets no second.
     challenged: bool,
+    /// Another copy of this desk has the ID. Until the relay gives it back,
+    /// this one only asks, and keeps its attempts to itself.
+    standing_by: bool,
     alias: Option<String>,
     token: Option<String>,
     options: RelayOptions,
@@ -264,18 +282,25 @@ impl Driver {
                 // Woken by `shutdown` mid-dial; the loop condition ends it.
                 None => continue,
                 Some(Ok(socket)) => {
-                    self.emit(RelayEvent::Connected);
+                    if !self.standing_by {
+                        self.emit(RelayEvent::Connected);
+                    }
                     match self.pump(socket, &mut backoff).await {
+                        Ended::Dropped(reason) if self.standing_by => {
+                            tracing::debug!(%reason, "the ID is not free yet");
+                        }
                         Ended::Dropped(reason) => self.emit(RelayEvent::Disconnected { reason }),
                         Ended::Replaced => {
-                            self.shutdown.store(true, Ordering::SeqCst);
+                            self.standing_by = true;
                             self.emit(RelayEvent::Replaced);
                         }
                     }
                 }
                 Some(Err(err)) => {
                     tracing::debug!(url = %self.url, %err, "relay dial failed");
-                    self.emit(RelayEvent::Unreachable(err));
+                    if !self.standing_by {
+                        self.emit(RelayEvent::Unreachable(err));
+                    }
                 }
             }
 
@@ -283,19 +308,27 @@ impl Driver {
                 break;
             }
 
-            let delay = backoff.next_delay();
+            let delay = if self.standing_by {
+                self.options.standby_retry
+            } else {
+                backoff.next_delay()
+            };
             tracing::debug!(
                 ?delay,
                 attempt = backoff.attempt(),
                 "relay reconnect pending"
             );
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = self.wake.notified() => {}
-                // Messages produced while offline are drained and dropped here
-                // rather than piling up to be flushed into a stale session.
-                Some(stale) = self.outbound.recv() => {
-                    tracing::debug!(?stale, "discarding a message queued while offline");
+            let until = tokio::time::Instant::now() + delay;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until) => break,
+                    _ = self.wake.notified() => break,
+                    // Messages produced while offline are drained and dropped
+                    // here rather than piling up to be flushed into a stale
+                    // session.
+                    Some(stale) = self.outbound.recv() => {
+                        tracing::debug!(?stale, "discarding a message queued while offline");
+                    }
                 }
             }
         }
@@ -329,6 +362,7 @@ impl Driver {
             token: self.token.clone(),
             key: self.options.identity.as_ref().map(|desk| desk.public()),
             audience,
+            yields: self.standing_by,
         };
         if let Err(reason) = send_json(&mut sink, &register).await {
             return reason.into();
@@ -358,9 +392,16 @@ impl Driver {
                         match self.on_text(text.as_str()) {
                             Heard::Welcome if !welcomed => {
                                 welcomed = true;
+                                self.standing_by = false;
                                 backoff.reset();
                             }
                             Heard::Welcome | Heard::Other => {}
+                            Heard::InUse => {
+                                // Closed from this side: the relay would hold a
+                                // refused connection open for a while first.
+                                let _ = sink.close().await;
+                                return "another copy of this desk has the ID".to_string().into();
+                            }
                             Heard::Challenge(proof) => {
                                 if let Err(reason) = send_json(&mut sink, &proof).await {
                                     return reason.into();
@@ -463,6 +504,19 @@ impl Driver {
             };
         }
 
+        // Only ever the answer to this client standing by, which its user has
+        // been told about once.
+        if matches!(
+            &msg,
+            ServerToClient::Error {
+                code: ErrorCode::InUse,
+                ..
+            }
+        ) && self.standing_by
+        {
+            return Heard::InUse;
+        }
+
         let welcome = matches!(msg, ServerToClient::Welcome { .. });
         if let ServerToClient::IceServers {
             stun,
@@ -543,7 +597,7 @@ impl Driver {
 enum Ended {
     /// It went down, for this reason. Reconnecting is the answer.
     Dropped(String),
-    /// Another copy of this desk took over. Reconnecting is not.
+    /// Another copy of this desk took over. Taking the ID back is not.
     Replaced,
 }
 
@@ -559,6 +613,8 @@ enum Heard {
     Welcome,
     /// The relay wants the desk's key proved; send this.
     Challenge(ClientToServer),
+    /// Another copy of this desk still has the ID.
+    InUse,
     Other,
 }
 
@@ -589,7 +645,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remu_proto::{ErrorCode, SessionId};
+    use remu_proto::SessionId;
 
     /// The driver's inbound handling is the part worth testing without a
     /// socket: build one wired to channels and feed it text directly.
@@ -600,6 +656,7 @@ mod tests {
             url: "ws://relay.invalid".into(),
             audience: Some("relay.invalid".into()),
             challenged: false,
+            standing_by: false,
             alias: None,
             token: None,
             options: RelayOptions::default(),
@@ -988,33 +1045,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_client_with_the_same_key_gets_the_same_id_and_the_old_one_stands_down() {
+    async fn a_replaced_client_leaves_the_other_copy_alone_and_gets_the_id_back_after_it() {
         let (url, serving) = relay(on_any_port()).await;
         let desk = Arc::new(DeskSecret::generate());
         let wanted = PeerId::new(123_456_789).unwrap();
+        let patient = |preferred| RelayOptions {
+            standby_retry: Duration::from_millis(50),
+            ..as_desk(&desk, preferred)
+        };
 
-        let first = RelayClient::connect_with(&url, None, None, as_desk(&desk, Some(wanted)));
+        let first = RelayClient::connect_with(&url, None, None, patient(Some(wanted)));
         let mut first_events = first.events().unwrap();
         assert_eq!(
             welcome(&mut first_events).await,
             (wanted, Some(IdStatus::New))
         );
 
-        let second = RelayClient::connect_with(&url, None, None, as_desk(&desk, None));
+        let second = RelayClient::connect_with(&url, None, None, patient(None));
         let mut second_events = second.events().unwrap();
         assert_eq!(
             welcome(&mut second_events).await,
             (wanted, Some(IdStatus::Kept))
         );
+        while next_event(&mut first_events).await != RelayEvent::Replaced {}
 
-        let mut last = None;
-        while let Some(event) = tokio::time::timeout(Duration::from_secs(5), first_events.recv())
-            .await
-            .expect("the replaced client stops instead of reconnecting")
-        {
-            last = Some(event);
-        }
-        assert_eq!(last, Some(RelayEvent::Replaced));
+        // Time enough for several tries, none of which either side notices.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(drain(&mut first_events), vec![]);
+        assert!(drain(&mut second_events)
+            .iter()
+            .all(|event| matches!(event, RelayEvent::Message(_))));
+
+        drop(second);
+        assert_eq!(
+            welcome(&mut first_events).await,
+            (wanted, Some(IdStatus::Kept))
+        );
         serving.abort();
     }
 

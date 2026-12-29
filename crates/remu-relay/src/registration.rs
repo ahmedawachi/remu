@@ -13,7 +13,9 @@ use remu_proto::{
 };
 use tracing::{debug, error, warn};
 
-use crate::connection::{protocol_error, push, refuse, Conn, Identity, Refusal, CLOSE_POLICY};
+use crate::connection::{
+    protocol_error, push, refuse, Conn, Identity, Refusal, CLOSE_POLICY, CLOSE_TRY_AGAIN_LATER,
+};
 use crate::registry::IdUnavailable;
 use crate::turn::unix_now;
 
@@ -21,15 +23,23 @@ use crate::turn::unix_now;
 /// millisecond; this is all network.
 const PROOF_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a desk with a key registered with.
+#[derive(Debug)]
+pub(crate) struct Named {
+    pub(crate) key: DeskKey,
+    pub(crate) audience: String,
+    pub(crate) preferred: Option<PeerId>,
+    pub(crate) alias: Option<String>,
+    /// Leave the ID to another connection that has it.
+    pub(crate) yields: bool,
+}
+
 /// A desk that has named its key and has yet to prove it.
 #[derive(Debug)]
 pub(crate) struct Proving {
     nonce: RegisterNonce,
     issued: Instant,
-    key: DeskKey,
-    audience: String,
-    preferred: Option<PeerId>,
-    alias: Option<String>,
+    named: Named,
 }
 
 /// Asks a desk to prove the key it named.
@@ -37,13 +47,14 @@ pub(crate) fn challenge(
     ctx: &Conn,
     refused: &mut Option<Refusal>,
     proving: &mut Option<Proving>,
-    key: DeskKey,
-    audience: String,
-    preferred: Option<PeerId>,
-    alias: Option<String>,
+    named: Named,
 ) -> ControlFlow<()> {
     let hosts = &ctx.state.config.public_hosts;
-    if !hosts.is_empty() && !hosts.iter().any(|h| h.eq_ignore_ascii_case(&audience)) {
+    if !hosts.is_empty()
+        && !hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&named.audience))
+    {
         // A desk that dialled another name was led here by whoever holds that
         // name, who could then register as it.
         warn!(ip = %ctx.client.ip, "registration refused: meant for another relay");
@@ -62,10 +73,7 @@ pub(crate) fn challenge(
     *proving = Some(Proving {
         nonce,
         issued: Instant::now(),
-        key,
-        audience,
-        preferred,
-        alias,
+        named,
     });
     push(ctx, ServerToClient::RegisterChallenge { nonce })
 }
@@ -92,9 +100,16 @@ pub(crate) async fn prove(
         };
         return push(ctx, protocol_error(code, message));
     };
-    let message = register_message(&proving.nonce, &proving.key, &proving.audience);
-    let proved = proving.issued.elapsed() <= PROOF_TIMEOUT
-        && proving.key.verify(&message, signature).is_ok();
+    let Named {
+        key,
+        audience,
+        preferred,
+        alias,
+        yields,
+    } = proving.named;
+    let message = register_message(&proving.nonce, &key, &audience);
+    let proved =
+        proving.issued.elapsed() <= PROOF_TIMEOUT && key.verify(&message, signature).is_ok();
     if !proved {
         warn!(ip = %ctx.client.ip, "registration refused: the desk did not prove its key");
         return refuse(
@@ -109,12 +124,6 @@ pub(crate) async fn prove(
         );
     }
 
-    let Proving {
-        key,
-        preferred,
-        alias,
-        ..
-    } = proving;
     let state = &ctx.state;
     let claim = state.bindings.claim(
         key,
@@ -143,9 +152,22 @@ pub(crate) async fn prove(
             return lend(ctx, me, Some(key), preferred, alias);
         }
     }
-    state
+    let handle = ctx.handle.clone();
+    let online = state
         .registry
-        .take_over(ctx.conn, claim.id, alias.clone(), ctx.handle.clone());
+        .take_over(ctx.conn, claim.id, alias.clone(), handle, yields);
+    if online.is_err() {
+        return refuse(
+            ctx,
+            refused,
+            protocol_error(
+                ErrorCode::InUse,
+                "another running copy of this desk is connected",
+            ),
+            CLOSE_TRY_AGAIN_LATER,
+            "in use by another copy of this desk",
+        );
+    }
     welcome(ctx, me, claim.id, alias, Some(claim.status))
 }
 

@@ -103,7 +103,7 @@ controller                  relay                    host
 
 | Type | Meaning |
 |---|---|
-| `register` | First message on every connection. Carries `protocol`, optional `preferredId`, `alias`, `token`, and for a desk with a key `key` and `audience`, which go together. |
+| `register` | First message on every connection. Carries `protocol`, optional `preferredId`, `alias`, `token`, and for a desk with a key `key` and `audience`, which go together, and `yield` (default false), which leaves the ID to another copy that is online. |
 | `register-proof` | Answers `register-challenge`. Carries `signature`; see [the desk key](#the-desk-key). |
 | `lookup` | Is this desk online, and what is it called? |
 | `connect` | Controller asks to start a session. |
@@ -141,12 +141,16 @@ A relay whose `--data-dir` is new grants none to a key for its first month: unti
 which numbers desks already use. Once a key owns an ID, it gets that one whatever it asks for.
 
 One key is online once. When a second connection proves the same key, it takes the ID over: the first
-is closed with code **4001**, whoever was in a session through it gets a `bye`, and a desk closed
-with 4001 does not reconnect by itself, or two copies would evict each other forever.
+is closed with code **4001**, and whoever was in a session through it gets a `bye`. A desk closed with
+4001 must not simply reconnect, or two copies would evict each other forever. It may come back with
+`yield` set: while another connection holds the ID the relay then refuses it with `in-use` and leaves
+that connection alone, and once the ID is free it registers as usual. Remu asks every two minutes, so a
+machine nobody is sitting at comes back by itself when a second copy is closed.
 
 A relay keeps an ID for 180 days after its desk was last there, by default, and for 30 days until
-the desk has been there on five separate days. After that the number is held back for a year more: only the key that owned it gets it, and asking for it gives the same answer as when
-it was owned. Only then can it go to someone else.
+the desk has been there on five separate days. After that the number is held back for a year more:
+only the key that owned it gets it, and asking for it gives the same answer as when it was owned. Only
+then can it go to someone else.
 
 | Type | Meaning |
 |---|---|
@@ -180,7 +184,7 @@ from the host, when there have been too many wrong passwords (§4). A reason the
 ### 3.5 Relay error codes
 
 `malformed-message`, `not-registered`, `already-registered`, `unsupported-protocol`, `unauthorized`,
-`rate-limited`, `message-too-large`, `id-unavailable`, `peer-offline`. A code the desk does not know decodes as
+`rate-limited`, `message-too-large`, `id-unavailable`, `peer-offline`, `in-use`. A code the desk does not know decodes as
 `unknown` and is shown with the relay's `message`.
 
 ### 3.6 Limits
@@ -204,6 +208,7 @@ the defaults:
 
 | `register-proof` with a signature that does not check out, or later than 30 s | `unauthorized`, then close 1008 after 30 s |
 | `register` with a key and an `audience` that is not one of `--public-host` | `unauthorized`, then close 1008 after 30 s |
+| `register` with `yield` while another connection holds the key's ID | `in-use`, then close 1013 after 30 s |
 | another connection proves the same key | close 4001 `replaced by a newer connection of the same desk` |
 | more than 6 new IDs an hour from one client (here an IPv4 address or an IPv6 /48), after a burst of 64, or eight times that from an IPv6 /40 | a `temporary` ID |
 | 500 IDs already kept for one client (again an IPv4 address or an IPv6 /48), or 4000 for an IPv6 /40 | a `temporary` ID to a desk with a new key |

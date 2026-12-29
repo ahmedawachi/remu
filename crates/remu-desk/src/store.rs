@@ -313,7 +313,7 @@ impl Store {
     }
 }
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     // An explicit override exists so two instances can run side by side on one
     // machine, which is the only practical way to try a session without a
     // second computer.
@@ -368,7 +368,7 @@ pub(crate) fn write_json_atomic<T: serde::Serialize>(
 
 /// Writes a file that is owner-only from its first byte: it may hold the key
 /// this desk's ID belongs to.
-fn write_private(path: &Path, body: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

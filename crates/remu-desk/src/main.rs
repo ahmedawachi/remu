@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use remu_desk::app::DeskApp;
+use remu_desk::instance::{self, Start};
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
@@ -13,6 +14,23 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    // Before the settings are read: a second copy must not touch them.
+    let instance = match instance::start() {
+        Start::First(instance) => instance,
+        Start::Shown => return Ok(()),
+        Start::Unanswered => {
+            tracing::error!("Remu is already running and does not answer");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Remu is already running")
+                .set_description(
+                    "Another copy of Remu is running but did not answer. Quit it first, then open \
+                     Remu again.",
+                )
+                .show();
+            return Ok(());
+        }
+    };
     // Before anything can open a TLS connection; see the function's docs.
     remu_session::tls::install_process_provider();
 
@@ -49,6 +67,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Remu",
         options,
-        Box::new(|cc| Ok(Box::new(DeskApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(DeskApp::new(cc, instance)))),
     )
 }

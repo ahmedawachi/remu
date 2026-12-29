@@ -11,7 +11,7 @@ run.
 [![ci](https://github.com/ahmedawachi/remu/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmedawachi/remu/actions/workflows/ci.yml)
 [![tests](https://img.shields.io/badge/tests-797%20passing-34c878)](#tests)
 [![platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2f7bff)](#platform-notes)
-[![rust](https://img.shields.io/badge/rust-1.85%2B-2f7bff?logo=rust&logoColor=white)](#requirements)
+[![rust](https://img.shields.io/badge/rust-1.89%2B-2f7bff?logo=rust&logoColor=white)](#requirements)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-2f7bff)](#license)
 [![status](https://img.shields.io/badge/status-alpha-f4b740)](#status)
 
@@ -111,7 +111,7 @@ from keeping that sequence intact. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 
 
 ## Requirements
 
-- [Rust](https://rustup.rs) **1.85+** (`rustup` installs everything else)
+- [Rust](https://rustup.rs) **1.89+** (`rustup` installs everything else)
 - A GPU or software adapter for `wgpu` — anything from the last decade
 - **Linux only:** PipeWire and D-Bus headers, `clang` for the bindings generated from them, and the
   X11 and xkbcommon headers
@@ -164,6 +164,8 @@ side unless they have set an unattended password and you supplied it.
 REMU_CONFIG_DIR=/tmp/remu-a ./target/release/remu &
 REMU_CONFIG_DIR=/tmp/remu-b ./target/release/remu
 ```
+
+Without one of its own, a second copy only brings the first one's window forward and exits.
 
 <table>
 <tr>

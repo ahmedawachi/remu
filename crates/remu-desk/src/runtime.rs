@@ -124,8 +124,8 @@ pub enum Update {
         /// Whether to ask this relay for this ID from now on.
         remember: bool,
     },
-    /// Another copy of this desk took its ID over. The engine has stopped
-    /// trying until it is told to reconnect.
+    /// Another copy of this desk took its ID over. The engine leaves it alone
+    /// until that copy is gone, or until it is told to reconnect.
     IdInUseElsewhere,
     /// The desks that have signed in here with the password, newest first,
     /// after one more did.

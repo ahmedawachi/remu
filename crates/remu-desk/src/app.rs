@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Align, Layout, Margin};
 
+use crate::instance::Instance;
 use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
 use crate::runtime::{now_ms, Command, Runtime, Update, Withdrawn};
 use crate::state::{
@@ -82,10 +83,12 @@ pub struct DeskApp {
     /// When the first frame was drawn, which the launch chain waits on so the
     /// card is on screen before System Settings comes up in front of it.
     first_frame_at: Option<Instant>,
+    /// Held so that no second copy runs beside this one.
+    _instance: Option<Instance>,
 }
 
 impl DeskApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut instance: Option<Instance>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
 
         let store = Store::load();
@@ -129,7 +132,16 @@ impl DeskApp {
             ctx.request_repaint()
         });
 
+        if let Some(instance) = instance.as_mut() {
+            let ctx = cc.egui_ctx.clone();
+            instance.on_second_start(move || {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            });
+        }
+
         let mut app = Self {
+            _instance: instance,
             state,
             store,
             next_toast: 1,

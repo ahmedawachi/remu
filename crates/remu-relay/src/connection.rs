@@ -21,7 +21,7 @@ use tracing::{debug, error, warn};
 
 use crate::client_addr::ClientAddr;
 use crate::config::sanitize_alias;
-use crate::registration::{self, Proving};
+use crate::registration::{self, Named, Proving};
 use crate::registry::{ConnId, DeliveryError, Outbound, PeerHandle};
 use crate::server::Shared;
 use crate::turn::unix_now;
@@ -36,7 +36,7 @@ const FLUSH_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const CLOSE_POLICY: u16 = 1008;
 
 /// WebSocket close code for "try again later".
-const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
+pub(crate) const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
 /// What a desk is told when its client has spent its `connect` budget.
 const CONNECT_RATE_LIMITED: &str =
@@ -371,6 +371,7 @@ fn handle(
         token,
         key,
         audience,
+        yields,
     } = msg
     {
         if me.is_some() || proving.is_some() {
@@ -391,7 +392,14 @@ fn handle(
             None => registration::lend(ctx, me, None, preferred_id, alias),
             Some(key) => {
                 let audience = audience.unwrap_or_default();
-                registration::challenge(ctx, refused, proving, key, audience, preferred_id, alias)
+                let named = Named {
+                    key,
+                    audience,
+                    preferred: preferred_id,
+                    alias,
+                    yields,
+                };
+                registration::challenge(ctx, refused, proving, named)
             }
         };
     }
@@ -807,6 +815,7 @@ mod tests {
                 key: None,
                 audience: None,
                 token: None,
+                yields: false,
             },
         ] {
             assert!(for_peer(msg, peer(111_111_111), None).is_none());
