@@ -358,3 +358,31 @@ fn the_app_can_still_ask_while_guessers_keep_the_password_shut() {
     });
     ask_from_the_app(port, &host, id);
 }
+
+#[test]
+fn the_app_says_a_wrong_password_was_refused_and_how_else_to_get_in() {
+    let (_serving, port) = relay(0, None);
+    let key = Some(Arc::new(DeskSecret::generate()));
+    let host = Runtime::start(host_settings(port), key, || {});
+    let (id, _) = standing(&host);
+    let caller = Runtime::start(
+        host_settings(port),
+        Some(Arc::new(DeskSecret::generate())),
+        || {},
+    );
+    standing(&caller);
+    caller.send(Command::Connect {
+        peer: id,
+        password: "guess".into(),
+    });
+    let end = wait_for(&caller, "the refusal", |update| match update {
+        Update::SessionEnded(end) => Some(end),
+        _ => None,
+    });
+    assert!(end.never_opened);
+    assert_eq!(end.reconnect, None, "a refused first call is not repeated");
+    assert_eq!(
+        end.why,
+        "The password is not right. You can also leave the password empty to ask the person there."
+    );
+}

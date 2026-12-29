@@ -20,6 +20,7 @@ crossbeam-channel = { workspace = true }
 bytes = { workspace = true }
 rfd = { workspace = true }
 remu-input = { workspace = true }
+remu-autostart = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 serde = { workspace = true }
@@ -30,6 +31,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
+zeroize = { workspace = true }
 arboard = { workspace = true }
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store"] }
 

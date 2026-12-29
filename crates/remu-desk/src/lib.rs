@@ -1,12 +1,17 @@
 pub mod app;
+pub mod autostart;
 pub mod clipboard;
 pub mod displays;
 pub mod fonts;
 pub mod guard;
 pub mod instance;
 pub mod keyframes;
+pub mod lock_screen;
 pub mod mac_setup;
+pub mod reconnect;
 pub mod runtime;
+pub mod special_keys;
+pub mod stage_view;
 pub mod state;
 pub mod store;
 pub mod theme;

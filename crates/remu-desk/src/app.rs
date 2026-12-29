@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Align, Layout, Margin};
 
+use crate::autostart;
 use crate::instance::Instance;
 use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
 use crate::runtime::{now_ms, Command, Runtime, Update, Withdrawn};
+use crate::special_keys;
 use crate::state::{
     transfer_toast, Action, AppState, DeskIdUi, Edit, IdStanding, LinkStatus, Route, SessionUi,
     SidePanel, ToastKind, TransferPhase,
@@ -24,7 +26,8 @@ use crate::state::{
 use crate::store::Store;
 use crate::theme::{self, space, Palette};
 use crate::views;
-use remu_proto::{IdStatus, Migration, PeerId};
+use remu_proto::{IdStatus, InputEvent, Migration, PeerId};
+use zeroize::Zeroize;
 
 /// Vertical room reserved at the top of the sidebar for the macOS traffic
 /// lights, which float over the content because the window uses a full-size
@@ -85,6 +88,10 @@ pub struct DeskApp {
     first_frame_at: Option<Instant>,
     /// Held so that no second copy runs beside this one.
     _instance: Option<Instance>,
+    /// The window was made fullscreen from the session toolbar, so it goes
+    /// back when the session does. One the user filled the screen with
+    /// themselves is left alone.
+    fullscreen_for_session: bool,
 }
 
 impl DeskApp {
@@ -150,10 +157,12 @@ impl DeskApp {
             focused: true,
             permissions_read_at: Instant::now(),
             first_frame_at: None,
+            fullscreen_for_session: false,
         };
         // Read once up front. Neither probe prompts, and without this the
         // setup card could not know whether to show on the first frame.
         app.refresh_permissions();
+        app.refresh_autostart();
         for migration in app.store.migrations().to_vec() {
             match migration {
                 // Longer than an ordinary toast: it is read once, on a launch
@@ -172,9 +181,6 @@ impl DeskApp {
 
     /// Applies everything the engine has reported since the last frame.
     fn drain_engine(&mut self, ctx: &egui::Context) {
-        if let Some(frame) = self.engine.take_frame() {
-            self.present_frame(ctx, frame.width, frame.height, frame.rgba);
-        }
         let updates: Vec<Update> = self.engine.drain().collect();
         for update in updates {
             match update {
@@ -204,6 +210,11 @@ impl DeskApp {
                     session_id,
                     authenticated,
                 } => {
+                    // A question nobody can see goes unanswered.
+                    if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     self.state.incoming = Some(crate::state::IncomingRequest {
                         from,
                         from_alias: alias,
@@ -237,23 +248,31 @@ impl DeskApp {
                     if !controller {
                         session.permissions = self.state.settings.host_permissions();
                     }
-                    self.state.session = Some(session);
-                    self.state.route = Route::Session;
+                    self.state.begin_session(session);
                     // Only a connection that actually happened is worth
                     // remembering, which is why this is here and not at Connect.
                     let _ = self.store.touch_contact(remote, now_ms());
                     self.state.history = self.store.history().to_vec();
                 }
-                Update::SessionEnded(reason) => {
-                    self.state.session = None;
-                    if self.state.route == Route::Session {
-                        self.state.route = Route::NewConnection;
+                Update::SessionEnded(end) => {
+                    if !self.state.end_session(&end) {
+                        let (kind, text) = end.toast();
+                        self.toast(kind, text);
                     }
-                    self.toast(ToastKind::Info, format!("Session ended — {reason}"));
+                }
+                Update::Reconnect(state) => {
+                    if let Some(ended) = self.state.ended.as_mut() {
+                        ended.reconnect = state;
+                    }
                 }
                 // The pixels are in the frame slot, taken once per frame below,
                 // so this only has to exist to wake the UI.
                 Update::FrameReady { .. } => {}
+                Update::HostOs(os) => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.host_os = Some(os);
+                    }
+                }
                 Update::Permissions(permissions) => {
                     if let Some(session) = self.state.session.as_mut() {
                         session.permissions = permissions;
@@ -310,6 +329,12 @@ impl DeskApp {
                 Update::ChannelsOpen => {
                     if let Some(session) = self.state.session.as_mut() {
                         session.channels_open = true;
+                        if session.role_is_controller {
+                            self.state.ended = None;
+                            // It has done its work. The engine keeps its own
+                            // copy, for as long as a lost session may need it.
+                            self.state.connect_password.zeroize();
+                        }
                     }
                 }
                 Update::DownloadDirPicked(path) => match path.to_str() {
@@ -451,7 +476,32 @@ impl DeskApp {
 
     fn apply(&mut self, ctx: &egui::Context, frame: &eframe::Frame, action: Action) {
         match action {
+            Action::SetAutostart(on) => {
+                let done = autostart::set(&self.state.mac_setup.location, on);
+                // Read back rather than assumed, so the box shows what the
+                // system now has.
+                self.refresh_autostart();
+                match done {
+                    Ok(()) if on => self.toast(
+                        ToastKind::Ok,
+                        "Remu will start when you sign in to this computer",
+                    ),
+                    Ok(()) => self.toast(ToastKind::Ok, "Remu will not start by itself"),
+                    Err(why) => self.toast(ToastKind::Error, why),
+                }
+            }
+            Action::Reconnect => self.engine.send(Command::Reconnect),
+            Action::StopReconnecting => self.engine.send(Command::StopReconnecting),
             Action::Navigate(route) => {
+                if route != Route::Session
+                    && self.state.session.is_none()
+                    && self.state.ended.take().is_some()
+                {
+                    self.engine.send(Command::ForgetSession);
+                }
+                if route == Route::Settings {
+                    self.refresh_autostart();
+                }
                 // Leaving a live session by navigating would strand it; the
                 // session route is only left via End.
                 if self.state.route != Route::Session || self.state.session.is_none() {
@@ -536,8 +586,9 @@ impl DeskApp {
                 }
             }
             Action::ToggleFullscreen => {
-                let now = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!now));
+                let on = !self.state.fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+                self.fullscreen_for_session = on;
             }
             Action::SetPanel(panel) => {
                 if let Some(session) = self.state.session.as_mut() {
@@ -588,12 +639,49 @@ impl DeskApp {
                         .state
                         .session
                         .as_ref()
-                        .is_some_and(|s| s.role_is_controller && s.permissions.clipboard);
+                        .is_some_and(|s| {
+                            s.role_is_controller && !s.view_only && s.permissions.clipboard
+                        });
                 if shareable {
                     self.engine.send(Command::ShareClipboard(text));
                 }
             }
-            Action::RemoteInput(event) => self.engine.send(Command::RemoteInput(event)),
+            Action::RemoteInput(event) => {
+                // The view holds input back as well; asked again here because
+                // an action can be older than the switch that stops it.
+                let goes = event == InputEvent::ReleaseAll
+                    || self
+                        .state
+                        .session
+                        .as_ref()
+                        .is_some_and(SessionUi::input_reaches_host);
+                if goes {
+                    self.engine.send(Command::RemoteInput(event));
+                }
+            }
+            Action::SetViewMode(mode) => {
+                if let Some(session) = self.state.session.as_mut() {
+                    session.view_mode = mode;
+                }
+            }
+            Action::SetViewOnly(on) => {
+                if let Some(session) = self.state.session.as_mut() {
+                    session.view_only = on;
+                }
+            }
+            Action::SendSpecialKey(send) => {
+                let reaches = self
+                    .state
+                    .session
+                    .as_ref()
+                    .is_some_and(SessionUi::input_reaches_host);
+                if reaches {
+                    self.engine.send(match send {
+                        special_keys::Send::Keys(codes) => Command::SendKeys(codes),
+                        special_keys::Send::LockScreen => Command::LockScreen,
+                    });
+                }
+            }
             Action::ReconnectRelay => {
                 self.engine
                     .send(Command::ConnectRelay(Box::new(self.state.settings.clone())));
@@ -662,6 +750,10 @@ impl DeskApp {
             }
             Err(err) => self.toast(ToastKind::Error, format!("Could not save: {err}")),
         }
+    }
+
+    fn refresh_autostart(&mut self) {
+        self.state.autostart = autostart::read(&self.state.mac_setup.location);
     }
 
     fn refresh_permissions(&mut self) {
@@ -766,12 +858,71 @@ impl DeskApp {
         }
         self.relaunch(ctx, target);
     }
+    /// The sidebar and the two bars around every screen.
+    fn chrome(&self, ui: &mut egui::Ui, out: &mut Vec<Action>) {
+        let p = self.state.palette;
+        // Sidebar spans the full height so the macOS traffic lights sit over it
+        // rather than over a light strip of their own, matching the predecessor.
+        egui::Panel::left("sidebar")
+            .exact_size(SIDEBAR_WIDTH)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_surface)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .inner_margin(Margin {
+                        left: space::MD as i8,
+                        right: space::MD as i8,
+                        top: (space::MD + TITLEBAR_INSET) as i8,
+                        bottom: space::MD as i8,
+                    }),
+            )
+            .show(ui, |ui| views::sidebar::show(ui, &self.state, out));
+
+        egui::Panel::top("topbar")
+            .exact_size(TOPBAR_HEIGHT)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(p.bg_surface).inner_margin(Margin {
+                left: space::LG as i8,
+                right: space::LG as i8,
+                top: space::SM as i8,
+                bottom: space::SM as i8,
+            }))
+            .show(ui, |ui| views::topbar::show(ui, &self.state, out));
+
+        egui::Panel::bottom("statusbar")
+            .exact_size(STATUSBAR_HEIGHT)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_surface)
+                    .inner_margin(Margin::symmetric(space::LG as i8, space::XS as i8)),
+            )
+            .show(ui, |ui| views::statusbar::show(ui, &self.state, out));
+    }
 }
 
 impl eframe::App for DeskApp {
+    fn on_exit(&mut self) {
+        self.engine.shutdown();
+    }
+
+    /// Runs while the window is minimized too, when `ui` does not, so a call
+    /// that comes in then is still seen.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_engine(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain_engine(&ctx);
+        // Here and not in `logic`: a texture uploaded while the window is
+        // hidden never reaches the GPU.
+        if let Some(frame) = self.engine.take_frame() {
+            self.present_frame(&ctx, frame.width, frame.height, frame.rgba);
+        }
+        if self.first_frame_at.is_none() && self.store.settings().start_minimized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         let p = self.state.palette;
         let now = Instant::now();
         self.state.prune_toasts(now);
@@ -796,11 +947,21 @@ impl eframe::App for DeskApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
+        self.state.fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.fullscreen_for_session && self.state.session.is_none() {
+            self.fullscreen_for_session = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+
         let focused = ctx.input(|i| i.focused);
         let missing = mac_setup::anything_missing(&self.state.permissions);
         let due = missing && self.permissions_read_at.elapsed() >= PERMISSION_RECHECK;
         if (focused && !self.focused) || due {
             self.refresh_permissions();
+        }
+        if focused && !self.focused {
+            // The user may be coming back from the system's own list.
+            self.refresh_autostart();
         }
         self.focused = focused;
         if missing {
@@ -824,44 +985,10 @@ impl eframe::App for DeskApp {
 
         let mut out: Vec<Action> = Vec::new();
 
-        // Sidebar spans the full height so the macOS traffic lights sit over it
-        // rather than over a light strip of their own, matching the predecessor.
-        egui::Panel::left("sidebar")
-            .exact_size(SIDEBAR_WIDTH)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_surface)
-                    .stroke(egui::Stroke::new(1.0, p.border))
-                    .inner_margin(Margin {
-                        left: space::MD as i8,
-                        right: space::MD as i8,
-                        top: (space::MD + TITLEBAR_INSET) as i8,
-                        bottom: space::MD as i8,
-                    }),
-            )
-            .show(ui, |ui| views::sidebar::show(ui, &self.state, &mut out));
-
-        egui::Panel::top("topbar")
-            .exact_size(TOPBAR_HEIGHT)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(p.bg_surface).inner_margin(Margin {
-                left: space::LG as i8,
-                right: space::LG as i8,
-                top: space::SM as i8,
-                bottom: space::SM as i8,
-            }))
-            .show(ui, |ui| views::topbar::show(ui, &self.state, &mut out));
-
-        egui::Panel::bottom("statusbar")
-            .exact_size(STATUSBAR_HEIGHT)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_surface)
-                    .inner_margin(Margin::symmetric(space::LG as i8, space::XS as i8)),
-            )
-            .show(ui, |ui| views::statusbar::show(ui, &self.state, &mut out));
+        let immersive = self.state.immersive();
+        if !immersive {
+            self.chrome(ui, &mut out);
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -869,7 +996,9 @@ impl eframe::App for DeskApp {
                     .fill(p.bg_base)
                     // The session view fills its area edge to edge; every other
                     // screen is a document and wants breathing room.
-                    .inner_margin(if self.state.route == Route::Session {
+                    .inner_margin(if immersive {
+                        Margin::ZERO
+                    } else if self.state.route == Route::Session {
                         Margin::same(space::SM as i8)
                     } else {
                         Margin::symmetric(space::XL as i8, space::LG as i8)

@@ -597,6 +597,29 @@ impl InputForwarder {
         out
     }
 
+    /// The host's cursor under a pointer that stayed still while the picture
+    /// moved beneath it.
+    pub fn follow(&mut self, picture: Rect, pointer: Pos2) -> Option<InputEvent> {
+        let (x, y) = normalize_in_picture(picture, pointer);
+        if (x, y) == self.last_pos {
+            return None;
+        }
+        self.last_pos = (x, y);
+        Some(InputEvent::MouseMove { x, y })
+    }
+
+    /// Stops forwarding: lifts whatever is still down on the host, and forgets
+    /// it, so a key let go of later is not released there a second time.
+    pub fn suspend(&mut self) -> Vec<InputEvent> {
+        let holding = !self.held_buttons.is_empty() || !self.held_keys.is_empty();
+        let mut out = Vec::new();
+        if holding {
+            self.release_all(&mut out);
+        }
+        self.keyboard_was_live = false;
+        out
+    }
+
     /// Tells the host to drop everything, and forgets what we were holding.
     ///
     /// Our bookkeeping has to follow the host's: after this the host holds no
@@ -634,8 +657,8 @@ impl InputForwarder {
     /// pressed.
     ///
     /// When no command modifier is held on the host there is nothing for the
-    /// letter to combine with. The session view is never told which OS the host
-    /// runs, so the fallback is the platform-neutral Ctrl form: right on
+    /// letter to combine with. An older host never says which OS it runs, so
+    /// the fallback is the platform-neutral Ctrl form: right on
     /// Windows and Linux, and no worse than nothing on macOS.
     fn clipboard_chord(&mut self, code: KeyCode, out: &mut Vec<InputEvent>) {
         let mut modifiers = self.held_modifiers();

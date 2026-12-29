@@ -4241,6 +4241,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "remu-autostart"
+version = "0.2.0"
+dependencies = [
+ "directories",
+ "tempfile",
+ "thiserror 2.0.20",
+ "winreg",
+]
+
+[[package]]
 name = "remu-capture"
 version = "0.2.0"
 dependencies = [
@@ -4276,6 +4286,7 @@ dependencies = [
  "egui_kittest",
  "keyring",
  "parking_lot",
+ "remu-autostart",
  "remu-capture",
  "remu-codec",
  "remu-input",
@@ -4293,6 +4304,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
@@ -7032,6 +7044,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winreg"
+version = "0.55.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb5a765337c50e9ec252c2069be9bf91c7df47afb103b642ba3a53bf8101be97"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

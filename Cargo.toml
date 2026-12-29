@@ -16,6 +16,7 @@ remu-capture = { path = "crates/remu-capture" }
 remu-codec = { path = "crates/remu-codec" }
 remu-input = { path = "crates/remu-input" }
 remu-session = { path = "crates/remu-session" }
+remu-autostart = { path = "crates/remu-autostart" }
 
 # --- serialization / errors ---
 serde = { version = "1", features = ["derive"] }
@@ -42,6 +43,7 @@ subtle = "2"
 rand = "0.8"
 # 2.x, not 3: 3.0 sits on the digest 0.11 line, see above. Pure Rust.
 ed25519-dalek = "2.2"
+zeroize = "1"
 
 # --- media ---
 scap = "0.0.8"
