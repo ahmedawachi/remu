@@ -20,7 +20,7 @@ use crate::runtime::{now_ms, Command, Runtime, Update, Withdrawn};
 use crate::special_keys;
 use crate::state::{
     transfer_toast, Action, AppState, CallingUi, DeskForm, DeskIdUi, Edit, IdStanding, LinkStatus,
-    RefusedField, RefusedUi, Route, Section, SessionUi, SidePanel, ToastKind, TransferPhase,
+    RefusedField, RefusedUi, Route, SessionUi, SidePanel, ToastKind, TransferPhase,
 };
 use crate::store::Store;
 use crate::theme::{self, Palette};
@@ -367,10 +367,7 @@ impl DeskApp {
                     // Words alone are what left people stuck: bring back the
                     // card with the button, even if "Not now" hid it.
                     self.refresh_permissions();
-                    self.state.mac_setup.hidden = false;
-                    if !self.shows_the_mac_setup() {
-                        self.state.route = Route::Home;
-                    }
+                    self.state.bring_back_mac_setup();
                     self.toast_lasting(
                         Duration::from_secs(10),
                         ToastKind::Error,
@@ -683,9 +680,12 @@ impl DeskApp {
                 self.state.connect_password.zeroize();
                 self.call(peer, String::new());
             }
-            Action::AcceptIncoming => self.engine.send(Command::AcceptIncoming),
+            Action::AcceptIncoming => {
+                self.state.answer_incoming();
+                self.engine.send(Command::AcceptIncoming);
+            }
             Action::DeclineIncoming => {
-                self.state.incoming = None;
+                self.state.answer_incoming();
                 self.engine.send(Command::DeclineIncoming);
             }
             Action::EndSession => self.engine.send(Command::EndSession),
@@ -904,16 +904,6 @@ impl DeskApp {
         }
     }
 
-    /// Whether the button that fixes a missing permission is on the screen, or
-    /// the screen is one not to be taken away.
-    fn shows_the_mac_setup(&self) -> bool {
-        match self.state.route {
-            Route::Home | Route::Session => true,
-            Route::Settings => self.state.section == Section::Permissions,
-            Route::Desks | Route::About => false,
-        }
-    }
-
     /// Someone has started asking to control this desk. If a permission is
     /// missing, open its pane and bring the card back, whatever "Not now" or
     /// the launch chain did, at most once a minute.
@@ -928,10 +918,7 @@ impl DeskApp {
             return;
         };
         self.state.mac_setup.knock_opened_at = Some(now);
-        self.state.mac_setup.hidden = false;
-        if !self.shows_the_mac_setup() {
-            self.state.route = Route::Home;
-        }
+        self.state.bring_back_mac_setup();
         self.allow(permission);
     }
 

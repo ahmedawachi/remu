@@ -145,6 +145,37 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 #[cfg(test)]
+mod tests {
+    use egui_kittest::kittest::Queryable;
+    use remu_input::permissions::PermissionState;
+
+    use super::*;
+    use crate::views::test_support::{click_in, populated, settle};
+
+    #[test]
+    fn a_yes_that_cannot_be_kept_leaves_the_button_that_fixes_it() {
+        let mut state = populated();
+        state.session = None;
+        state.route = Route::Desks;
+        state.platform = "macos".into();
+        state.permissions.screen_recording = PermissionState::Denied;
+        state.mac_setup.hidden = true;
+        assert!(state.incoming.is_some());
+
+        // Accepted, and then the capture is refused.
+        state.answer_incoming();
+        state.bring_back_mac_setup();
+        let out = click_in(egui::vec2(1180.0, 900.0), state, window, |h| {
+            settle(h);
+            assert!(h.query_by_label("Accept").is_none());
+            h.get_by_label("Allow screen recording").click();
+        });
+        let allow = Action::Allow(crate::mac_setup::Permission::ScreenRecording);
+        assert!(out.contains(&allow), "{out:?}");
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod test_support {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};

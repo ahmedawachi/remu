@@ -904,6 +904,27 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// The request has its answer, either way. The engine takes an answer only
+    /// once, and hosting can still fail after a yes, so the question does not
+    /// wait for what comes of it.
+    pub fn answer_incoming(&mut self) {
+        self.incoming = None;
+    }
+
+    /// Puts the button that fixes a missing permission on the screen, whatever
+    /// "Not now" did, unless the screen is one not to be taken away.
+    pub fn bring_back_mac_setup(&mut self) {
+        self.mac_setup.hidden = false;
+        let stays = match self.route {
+            Route::Home | Route::Session => true,
+            Route::Settings => self.section == Section::Permissions,
+            Route::Desks | Route::About => false,
+        };
+        if !stays {
+            self.route = Route::Home;
+        }
+    }
+
     /// A session is being set up. One that is a lost session coming back
     /// looks the way the lost one did.
     ///
