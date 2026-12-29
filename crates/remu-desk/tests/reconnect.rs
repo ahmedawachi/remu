@@ -4,6 +4,12 @@
 //! The controller is the real engine. The host is a script: a real one needs
 //! a screen to share, and what matters here is what it says and when it goes
 //! quiet, which a script can do to the letter.
+//!
+//! No display and no internet are needed, only a network interface:
+//!
+//! ```text
+//! cargo test -p remu-desk --test reconnect -- --ignored
+//! ```
 
 use std::time::{Duration, Instant};
 
@@ -231,6 +237,7 @@ fn connected(info: Option<bool>) -> (tokio::runtime::Runtime, Runtime, Host, Hos
 }
 
 #[test]
+#[ignore = "binds real sockets and runs ICE; needs a usable network interface; run with --ignored"]
 fn an_unattended_desk_that_vanishes_is_called_back_with_the_same_password() {
     let (tokio, engine, mut host, first) = connected(Some(true));
     host.vanish(&first);
@@ -252,6 +259,7 @@ fn an_unattended_desk_that_vanishes_is_called_back_with_the_same_password() {
 }
 
 #[test]
+#[ignore = "binds real sockets and runs ICE; needs a usable network interface; run with --ignored"]
 fn a_desk_that_says_goodbye_is_left_alone() {
     let (tokio, engine, mut host, session) = connected(Some(true));
     tokio.block_on(async {
@@ -268,6 +276,7 @@ fn a_desk_that_says_goodbye_is_left_alone() {
 }
 
 #[test]
+#[ignore = "binds real sockets and runs ICE; needs a usable network interface; run with --ignored"]
 fn a_goodbye_that_only_the_relay_carried_counts_too() {
     let (tokio, engine, mut host, session) = connected(Some(true));
     host.relay.send(ClientToServer::Reject {
@@ -281,6 +290,7 @@ fn a_goodbye_that_only_the_relay_carried_counts_too() {
 }
 
 #[test]
+#[ignore = "binds real sockets and runs ICE; needs a usable network interface; run with --ignored"]
 fn an_attended_desk_that_vanishes_is_called_only_when_the_user_asks() {
     let (tokio, engine, mut host, session) = connected(Some(false));
     host.vanish(&session);
@@ -295,6 +305,7 @@ fn an_attended_desk_that_vanishes_is_called_only_when_the_user_asks() {
 }
 
 #[test]
+#[ignore = "binds real sockets and runs ICE; needs a usable network interface; run with --ignored"]
 fn an_older_desk_hanging_up_is_taken_at_its_word() {
     let (tokio, engine, mut host, session) = connected(None);
     host.vanish(&session);
@@ -303,6 +314,7 @@ fn an_older_desk_hanging_up_is_taken_at_its_word() {
 }
 
 #[test]
+#[ignore = "binds real sockets and runs ICE; needs a usable network interface; run with --ignored"]
 fn ending_or_quitting_here_tells_the_other_desk_and_calls_nobody() {
     for quit in [false, true] {
         let (tokio, engine, mut host, mut session) = connected(Some(true));
@@ -334,6 +346,7 @@ fn ending_or_quitting_here_tells_the_other_desk_and_calls_nobody() {
 }
 
 #[test]
+#[ignore = "binds real sockets and runs ICE; needs a usable network interface; run with --ignored"]
 fn moving_on_from_a_lost_session_stops_the_calls() {
     let (tokio, engine, mut host, session) = connected(Some(true));
     host.vanish(&session);

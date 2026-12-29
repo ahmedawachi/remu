@@ -305,11 +305,11 @@ head-of-line blocked every mouse move behind it).
 ## Tests
 
 ```bash
-./scripts/check.sh              # format, lints, 465 tests, release build
-./scripts/check.sh --hardware   # also the 10 tests needing a real display, keyboard or clipboard
+./scripts/check.sh              # format, lints, 774 tests, release build
+./scripts/check.sh --hardware   # also the 20 tests needing a real display, keyboard, clipboard or network
 ```
 
-465 tests, and the interesting ones are not unit tests of getters:
+774 tests, and the interesting ones are not unit tests of getters:
 
 - **One real session, end to end**, under `--hardware`: two engines, a real relay on an ephemeral
   port, real WebRTC, real capture, real H.264 — asserting a decoded frame arrives, that the stream
@@ -318,7 +318,7 @@ head-of-line blocked every mouse move behind it).
   peer.
   It is the only test that can catch the layers disagreeing.
 
-- **Losing a session and getting it back**, through a real relay and real WebRTC, without a screen: a
+- **Losing a session and getting it back**, under `--hardware`, through a real relay and real WebRTC, without a screen: a
   scripted host vanishes, says goodbye, or predates the difference, and the controller calls back
   with a fresh proof of the password only when it should.
 - **34 relay integration tests** drive a real server on an ephemeral port with real WebSocket
