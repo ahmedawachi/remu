@@ -557,6 +557,9 @@ pub struct SessionUi {
     pub channels_open: bool,
     /// When that was, for how long the session lasted.
     pub opened_at: Option<Instant>,
+    /// Controller side: the call was placed with a password, so nobody may be
+    /// there to accept another one without it.
+    pub with_password: bool,
     /// Controller side: the toolbar stays down.
     pub pinned: bool,
     pub recording: bool,
@@ -587,6 +590,7 @@ impl SessionUi {
             view_mode: ViewMode::default(),
             channels_open: false,
             opened_at: None,
+            with_password: false,
             pinned: false,
             recording: false,
             frame: None,
@@ -784,6 +788,8 @@ pub struct EndedUi {
     pub lasted: Duration,
     /// The way back the engine still holds, for a session nobody ended.
     pub reconnect: Option<Reconnect>,
+    /// The call for it was placed with a password.
+    pub with_password: bool,
     /// How the session was being looked at, for when it is back.
     pub view_only: bool,
     pub view_mode: ViewMode,
@@ -811,6 +817,16 @@ impl EndedUi {
             self.reconnect,
             Some(Reconnect::Waiting { .. } | Reconnect::Calling)
         )
+    }
+
+    /// Whether calling again takes the password, and it is no longer kept:
+    /// without it the call would ask a person who may not be there.
+    pub fn needs_password(&self) -> bool {
+        match self.reconnect {
+            Some(Reconnect::Offered { password_gone, .. }) => password_gone,
+            Some(_) => false,
+            None => self.with_password,
+        }
     }
 
     pub fn remote_label(&self) -> String {
@@ -934,12 +950,17 @@ impl AppState {
     pub fn begin_session(&mut self, mut session: SessionUi) {
         self.incoming = None;
         session.remote_alias = self.name_of(session.remote).map(str::to_owned);
+        session.with_password = session.role_is_controller
+            && self
+                .calling
+                .is_some_and(|c| c.peer == session.remote && c.with_password);
         match self
             .ended
             .as_ref()
             .filter(|e| session.role_is_controller && e.remote == session.remote && e.returning())
         {
             Some(ended) => {
+                session.with_password = ended.with_password;
                 session.view_only = ended.view_only;
                 session.view_mode = ended.view_mode;
                 session.pinned = ended.pinned;
@@ -997,6 +1018,7 @@ impl AppState {
                     .opened_at
                     .map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
                 reconnect: end.reconnect.clone(),
+                with_password: session.with_password,
                 view_only: session.view_only,
                 view_mode: session.view_mode,
                 pinned: session.pinned,
@@ -1101,6 +1123,8 @@ pub enum Action {
     BadDeskId,
     /// Bring up the connect field, ready to type in.
     FocusConnect,
+    /// The same for the password beside it, once the ID is filled in.
+    FocusPassword,
     AcceptIncoming,
     DeclineIncoming,
     EndSession,
@@ -1267,6 +1291,34 @@ mod tests {
         assert!(session.view_only);
         assert_eq!(session.view_mode, ViewMode::Original);
         assert!(state.ended.is_none());
+    }
+
+    #[test]
+    fn a_session_remembers_that_it_took_a_password_even_after_coming_back() {
+        for with_password in [true, false] {
+            let mut state = AppState {
+                calling: Some(CallingUi {
+                    peer: peer(DESK),
+                    with_password,
+                }),
+                ..AppState::default()
+            };
+            state.begin_session(SessionUi::new(peer(DESK), true));
+            state.open_session(Instant::now());
+            state.end_session(&lost(waiting(), "It vanished."), Instant::now());
+            assert!(
+                !state.ended.as_ref().unwrap().needs_password(),
+                "the engine still has it"
+            );
+            state.begin_session(SessionUi::new(peer(DESK), true));
+            state.open_session(Instant::now());
+            let end = SessionEnd {
+                by: EndedBy::You,
+                ..lost(None, "")
+            };
+            state.end_session(&end, Instant::now());
+            assert_eq!(state.ended.unwrap().needs_password(), with_password);
+        }
     }
 
     #[test]

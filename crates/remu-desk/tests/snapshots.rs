@@ -675,6 +675,7 @@ fn over(by: EndedBy, reconnect: Option<Reconnect>) -> AppState {
         why: "The other desk went offline.".to_owned(),
         lasted: Duration::from_secs(12 * 60),
         reconnect,
+        with_password: false,
         view_only: false,
         view_mode: remu_desk::stage_view::ViewMode::Fit,
         pinned: false,
@@ -703,6 +704,15 @@ fn session_that_was_lost() {
         password_gone: true,
     };
     shoot("session_lost", over(EndedBy::Nobody, Some(offered)));
+}
+
+#[test]
+fn session_that_ended_and_took_a_password() {
+    let mut state = over(EndedBy::You, None);
+    if let Some(ended) = state.ended.as_mut() {
+        ended.with_password = true;
+    }
+    shoot("session_ended_password", state);
 }
 
 fn being_controlled() -> AppState {

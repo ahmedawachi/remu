@@ -601,7 +601,12 @@ impl DeskApp {
             }
             Action::FocusConnect => {
                 if self.state.calling.is_none() {
-                    ctx.memory_mut(|m| m.request_focus(views::home::connect_field()));
+                    views::home::give_keyboard(ctx, views::home::connect_field());
+                }
+            }
+            Action::FocusPassword => {
+                if self.state.calling.is_none() {
+                    views::home::give_keyboard(ctx, views::home::password_field());
                 }
             }
             Action::AddContact => self.add_contact(),

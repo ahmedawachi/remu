@@ -56,18 +56,12 @@ fn over(ui: &mut Ui, state: &AppState, ended: &EndedUi, out: &mut Vec<Action>) {
         if !ended.controller {
             let [home] = button_row(ui, p, [Button::primary("Back to Home").large().id(main)]);
             if settled && home.clicked() {
-                out.push(Action::Navigate(Route::Home));
+                go_home(out);
             }
             return;
         }
-        let password_gone = matches!(
-            ended.reconnect,
-            Some(Reconnect::Offered {
-                password_gone: true,
-                ..
-            })
-        );
-        let again = if password_gone {
+        let needs_password = ended.needs_password();
+        let again = if needs_password {
             "Enter the password again\u{2026}"
         } else {
             "Reconnect"
@@ -84,11 +78,12 @@ fn over(ui: &mut Ui, state: &AppState, ended: &EndedUi, out: &mut Vec<Action>) {
         };
         let [home, back] = button_row(ui, p, buttons);
         if settled && home.clicked() {
-            out.push(Action::Navigate(Route::Home));
+            go_home(out);
         } else if settled && back.clicked() {
-            if password_gone {
+            if needs_password {
                 out.push(Action::Navigate(Route::Home));
                 out.push(Action::Edit(Edit::ConnectId(ended.remote.grouped())));
+                out.push(Action::FocusPassword);
             } else if ended.reconnect.is_some() {
                 out.push(Action::Reconnect);
             } else {
@@ -105,8 +100,16 @@ fn over(ui: &mut Ui, state: &AppState, ended: &EndedUi, out: &mut Vec<Action>) {
     // With a request up, Escape is the answer to that.
     let mine = settled && state.incoming.is_none();
     if mine && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        out.push(Action::Navigate(Route::Home));
+        go_home(out);
     }
+}
+
+/// Back to Home with the keyboard in the ID field. Asked for outright, because
+/// a button here still has the keyboard as Home first draws, and Home leaves
+/// one that is in use alone.
+fn go_home(out: &mut Vec<Action>) {
+    out.push(Action::Navigate(Route::Home));
+    out.push(Action::FocusConnect);
 }
 
 /// Who or what ended it, and how long it had been up.
@@ -230,7 +233,10 @@ mod tests {
 
     use super::*;
     use crate::stage_view::ViewMode;
+    use crate::views::home;
     use crate::views::test_support::{click_in, peer, settle};
+
+    const HOME: [Action; 2] = [Action::Navigate(Route::Home), Action::FocusConnect];
 
     fn left(by: EndedBy, reconnect: Option<Reconnect>) -> EndedUi {
         EndedUi {
@@ -241,6 +247,7 @@ mod tests {
             controller: true,
             by,
             lasted: Duration::ZERO,
+            with_password: false,
             pinned: false,
             frame: None,
             view_only: false,
@@ -281,6 +288,7 @@ mod tests {
             vec![
                 Action::Navigate(Route::Home),
                 Action::Edit(Edit::ConnectId("987 654 321".into())),
+                Action::FocusPassword,
             ]
         );
         assert_eq!(
@@ -295,10 +303,7 @@ mod tests {
             click(lost(Reconnect::Calling), "Stop trying"),
             vec![Action::StopReconnecting]
         );
-        assert_eq!(
-            click(lost(offered(false)), "Back to Home"),
-            vec![Action::Navigate(Route::Home)]
-        );
+        assert_eq!(click(lost(offered(false)), "Back to Home"), HOME);
     }
 
     #[test]
@@ -388,9 +393,75 @@ mod tests {
             })
         };
         let [you, them, lost] = every_ending();
-        assert_eq!(entered(you), [Action::Navigate(Route::Home)]);
-        assert_eq!(entered(them), [Action::Navigate(Route::Home)]);
+        assert_eq!(entered(you), HOME);
+        assert_eq!(entered(them), HOME);
         assert_eq!(entered(lost), [Action::Reconnect]);
+    }
+
+    /// The window as the app runs it, as far as leaving this screen goes.
+    fn leaving(ended: EndedUi) -> egui_kittest::Harness<'static, AppState> {
+        let state = AppState {
+            route: Route::Session,
+            ended: Some(ended),
+            ..AppState::default()
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1180.0, 760.0))
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                |ui, state: &mut AppState| {
+                    let mut out = Vec::new();
+                    crate::views::window(ui, state, &mut out);
+                    let focus = |field| home::give_keyboard(ui.ctx(), field);
+                    for action in out {
+                        match action {
+                            Action::Navigate(route) => {
+                                state.ended = None;
+                                state.route = route;
+                            }
+                            Action::Edit(edit) => state.apply_edit(edit),
+                            Action::FocusConnect => focus(home::connect_field()),
+                            Action::FocusPassword => focus(home::password_field()),
+                            other => panic!("not expected here: {other:?}"),
+                        }
+                    }
+                },
+                state,
+            );
+        harness.run_steps(3);
+        settle(&mut harness);
+        harness
+    }
+
+    #[test]
+    fn a_desk_reached_by_password_asks_for_it_again_ready_to_type() {
+        for by in [EndedBy::You, EndedBy::Them] {
+            let mut h = leaving(EndedUi {
+                with_password: true,
+                ..left(by, None)
+            });
+            assert!(h.query_by_label("Reconnect").is_none());
+            h.get_by_label("Enter the password again\u{2026}").click();
+            h.run_steps(3);
+            h.event(egui::Event::Text("hunter2".into()));
+            h.run_steps(2);
+            assert_eq!(h.state().connect_id, "987 654 321");
+            assert_eq!(h.state().connect_password, "hunter2");
+        }
+    }
+
+    #[test]
+    fn going_home_leaves_the_keyboard_in_the_id_field() {
+        for key in [egui::Key::Enter, egui::Key::Escape] {
+            let mut h = leaving(left(EndedBy::You, None));
+            h.key_down(key);
+            h.run_steps(3);
+            h.key_up(key);
+            h.run_steps(3);
+            h.event(egui::Event::Text("111".into()));
+            h.run_steps(2);
+            assert_eq!(h.state().connect_id, "111", "{key:?}");
+        }
     }
 
     #[test]
@@ -407,7 +478,7 @@ mod tests {
             settle(h);
             h.key_press(egui::Key::Escape);
         });
-        assert_eq!(out, [Action::Navigate(Route::Home)]);
+        assert_eq!(out, HOME);
     }
 
     #[test]

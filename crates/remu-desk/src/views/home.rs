@@ -32,8 +32,22 @@ pub fn connect_field() -> Id {
     Id::new("connect-id")
 }
 
-fn password_field() -> Id {
+/// The password beside it, for a desk whose password has to be typed again.
+pub fn password_field() -> Id {
     Id::new("connect-password")
+}
+
+fn wanted() -> Id {
+    Id::new("remu-home-keyboard")
+}
+
+/// Puts the keyboard in one of the two fields the next time they are drawn.
+///
+/// Not at once: Home may not be on the screen yet, and the accessibility tree
+/// must never name a focus that is not in it.
+pub fn give_keyboard(ctx: &egui::Context, field: Id) {
+    ctx.data_mut(|d| d.insert_temp(wanted(), Some(field)));
+    ctx.request_repaint();
 }
 
 pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
@@ -472,7 +486,21 @@ fn connect(
 
     let ready = widgets::parse_desk_id(&state.connect_id).is_some();
     let mut go = false;
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    // Not a repeat: Enter may still be held from the button that led here.
+    let enter = ui.input(|i| {
+        let pressed = |event: &egui::Event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        };
+        i.events.iter().any(pressed)
+    });
     ui.horizontal(|ui| {
         let button = 130.0;
         let mut id = state.connect_id.clone();
@@ -543,7 +571,9 @@ fn connect(
 
     // The keyboard starts in the ID field each time Home comes up.
     let just_opened = appeared(&ctx, connect_field());
-    if just_opened && ctx.memory(|m| m.focused().is_none()) && state.incoming.is_none() {
+    if let Some(Some(field)) = ctx.data_mut(|d| d.remove_temp::<Option<Id>>(wanted())) {
+        ctx.memory_mut(|m| m.request_focus(field));
+    } else if just_opened && ctx.memory(|m| m.focused().is_none()) && state.incoming.is_none() {
         ctx.memory_mut(|m| m.request_focus(connect_field()));
     }
 }
