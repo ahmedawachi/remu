@@ -30,7 +30,8 @@ use remu_proto::{
     InputEvent, PeerId, RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats,
     Settings, TransferError,
 };
-use remu_session::peer::{ConnState, IceConfig, PeerSession, Role, SessionEvent};
+use remu_session::ice::{self, IceConfig, IceOffer};
+use remu_session::peer::{ConnState, PeerSession, Role, SessionEvent};
 use remu_session::transfer::{FileReceiver, FileSender};
 use remu_session::{DialError, RelayClient, RelayEvent, SessionError};
 use tokio::sync::mpsc;
@@ -1189,7 +1190,8 @@ async fn handle_relay_message(
             }
             let proof = needs_password.then(|| auth::challenge_response(&password, &nonce));
 
-            match start_controller(session_id, from, settings, session_tx).await {
+            let ice = ice_config(settings, relay.ice_offer().as_ref());
+            match start_controller(session_id, from, ice, session_tx).await {
                 Ok((peer_session, offer)) => {
                     relay.send(ClientToServer::Offer {
                         to: from,
@@ -1275,18 +1277,12 @@ async fn handle_relay_message(
 async fn start_controller(
     session_id: SessionId,
     remote: PeerId,
-    settings: &Settings,
+    ice: IceConfig,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<(Arc<PeerSession>, SessionDescription), String> {
-    let peer = PeerSession::new(
-        session_id,
-        Role::Controller,
-        remote,
-        ice_config(settings),
-        events.clone(),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let peer = PeerSession::new(session_id, Role::Controller, remote, ice, events.clone())
+        .await
+        .map_err(|e| e.to_string())?;
     let peer = Arc::new(peer);
     let offer = peer.create_offer().await.map_err(|e| e.to_string())?;
     Ok((peer, offer))
@@ -1324,7 +1320,7 @@ async fn begin_host(
             waiting.session_id,
             Role::Host,
             waiting.from,
-            ice_config(settings),
+            ice_config(settings, relay.ice_offer().as_ref()),
             events.clone(),
         )
         .await
@@ -1361,11 +1357,19 @@ async fn begin_host(
     Ok(active)
 }
 
-fn ice_config(settings: &Settings) -> IceConfig {
-    IceConfig {
-        turn: settings.turn.is_configured().then(|| settings.turn.clone()),
-        ..IceConfig::default()
+/// The STUN and TURN servers for a session starting now: what the relay
+/// offered, the user's own TURN entry, and the public STUN server when the
+/// relay offered no STUN. See `remu_session::ice::plan`.
+fn ice_config(settings: &Settings, offered: Option<&IceOffer>) -> IceConfig {
+    let (config, dropped) = ice::plan(&ice::IceInputs {
+        offered,
+        own_turn: &settings.turn,
+        now: Instant::now(),
+    });
+    for (url, why) in dropped {
+        tracing::warn!(%url, %why, "ICE server left out of this session");
     }
+    config
 }
 
 /// Decode → RGBA → UI, on its own thread.
@@ -2512,16 +2516,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ice_config_carries_turn_only_when_one_is_configured() {
+    fn a_session_uses_the_relays_turn_and_always_has_stun() {
         let mut settings = Settings::default();
-        assert!(ice_config(&settings).turn.is_none());
+        let alone = ice_config(&settings, None);
+        assert_eq!(alone.servers.len(), 1, "STUN only, with nothing offered");
         assert!(
-            !ice_config(&settings).stun.is_empty(),
+            !alone.servers[0].urls.is_empty(),
             "STUN must always be present or nothing traverses NAT"
         );
 
-        settings.turn.url = "turn:turn.example.com:3478".into();
-        assert!(ice_config(&settings).turn.is_some());
+        let offer = IceOffer {
+            stun: vec!["stun:relay.example.com:3478".into()],
+            turn: vec![remu_proto::TurnServer {
+                urls: vec!["turn:relay.example.com:3478?transport=udp".into()],
+                username: "1798675200:ab".into(),
+                credential: "cred".into(),
+            }],
+            ttl: Duration::from_secs(43_200),
+            received: Instant::now(),
+        };
+        settings.turn = remu_proto::TurnConfig {
+            url: "turn:turn.example.org:3478".into(),
+            username: "me".into(),
+            credential: "pw".into(),
+        };
+        let config = ice_config(&settings, Some(&offer));
+        let urls: Vec<&str> = config
+            .servers
+            .iter()
+            .flat_map(|s| s.urls.iter().map(String::as_str))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "stun:relay.example.com:3478",
+                "turn:relay.example.com:3478?transport=udp",
+                "turn:turn.example.org:3478"
+            ]
+        );
+        assert_eq!(config.servers[1].credential, "cred");
     }
 
     fn emitter(budgets: [usize; 4]) -> (Emitter, Receiver<Update>) {

@@ -5,6 +5,7 @@
 pub mod backoff;
 pub mod dial;
 pub mod error;
+pub mod ice;
 pub mod peer;
 pub mod relay;
 pub mod sdp;
@@ -15,6 +16,7 @@ pub mod video;
 pub use backoff::Backoff;
 pub use dial::{dial, DialError, DialOptions, RelaySocket};
 pub use error::SessionError;
+pub use ice::{IceOffer, IceServer, IceWarning};
 pub use peer::{
     event_channel, ConnState, IceConfig, PeerSession, Role, SessionEvent, EVENT_CHANNEL_CAPACITY,
 };

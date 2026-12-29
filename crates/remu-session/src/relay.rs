@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::backoff::Backoff;
 use crate::dial::{dial, DialError, DialOptions, RelaySocket};
+use crate::ice::IceOffer;
 
 /// How often the client sends an application-level `ping`.
 ///
@@ -38,6 +39,15 @@ const HEARTBEAT: Duration = Duration::from_secs(25);
 /// A socket that opens and then says nothing is a relay that is not working,
 /// whatever TCP thinks; without a limit the desk would wait on it forever.
 pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The soonest a fresh `ice-servers` is asked for after the last one.
+///
+/// The request is due at half the credential's lifetime; this floor keeps a
+/// relay announcing a one-second lifetime from turning the desk into a
+/// request loop.
+const MIN_ICE_REFRESH: Duration = Duration::from_secs(30);
+
+type SharedOffer = Arc<parking_lot::Mutex<Option<IceOffer>>>;
 
 /// How the relay connection dials and how long it waits.
 #[derive(Debug, Clone)]
@@ -99,6 +109,9 @@ pub struct RelayClient {
     /// rather than behind the mutex so `peer_id()` is safe to call from a UI
     /// paint loop.
     peer_id: Arc<AtomicU32>,
+    /// The latest `ice-servers` from this relay. Kept across a reconnect: the
+    /// credential stays good for its lifetime whether or not the socket does.
+    ice_offer: SharedOffer,
     shutdown: Arc<AtomicBool>,
     /// Wakes the driver out of a reconnect sleep so `shutdown()` is immediate
     /// rather than waiting out a 30-second backoff.
@@ -125,6 +138,7 @@ impl RelayClient {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
         let peer_id = Arc::new(AtomicU32::new(0));
+        let ice_offer = SharedOffer::default();
         let shutdown = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Notify::new());
 
@@ -136,6 +150,8 @@ impl RelayClient {
             outbound: outbound_rx,
             events: event_tx,
             peer_id: Arc::clone(&peer_id),
+            ice_offer: Arc::clone(&ice_offer),
+            refresh_ice_at: None,
             shutdown: Arc::clone(&shutdown),
             wake: Arc::clone(&wake),
         };
@@ -145,6 +161,7 @@ impl RelayClient {
             outbound: outbound_tx,
             events: parking_lot::Mutex::new(Some(event_rx)),
             peer_id,
+            ice_offer,
             shutdown,
             wake,
         }
@@ -175,6 +192,11 @@ impl RelayClient {
         PeerId::new(self.peer_id.load(Ordering::Relaxed)).ok()
     }
 
+    /// The ICE servers this relay last offered, if it has offered any.
+    pub fn ice_offer(&self) -> Option<IceOffer> {
+        self.ice_offer.lock().clone()
+    }
+
     /// Stops the driver and prevents any further reconnect. Idempotent.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
@@ -199,6 +221,9 @@ struct Driver {
     outbound: mpsc::UnboundedReceiver<ClientToServer>,
     events: mpsc::UnboundedSender<RelayEvent>,
     peer_id: Arc<AtomicU32>,
+    ice_offer: SharedOffer,
+    /// When to ask the relay for fresh ICE servers, on this socket.
+    refresh_ice_at: Option<tokio::time::Instant>,
     shutdown: Arc<AtomicBool>,
     wake: Arc<Notify>,
 }
@@ -277,12 +302,16 @@ impl Driver {
         let welcome_deadline = tokio::time::sleep(self.options.welcome_timeout);
         tokio::pin!(welcome_deadline);
         let mut welcomed = false;
+        // A registration brings a fresh offer unasked; any refresh scheduled on
+        // the previous socket is moot.
+        self.refresh_ice_at = None;
 
         loop {
             if self.stopping() {
                 let _ = sink.close().await;
                 return "closed by the local user".to_string();
             }
+            let refresh_ice_at = self.refresh_ice_at;
 
             tokio::select! {
                 incoming = stream.next() => match incoming {
@@ -320,6 +349,12 @@ impl Driver {
                 },
                 _ = heartbeat.tick() => {
                     if let Err(reason) = send_json(&mut sink, &ClientToServer::Ping).await {
+                        return reason;
+                    }
+                }
+                _ = sleep_until(refresh_ice_at), if refresh_ice_at.is_some() => {
+                    self.refresh_ice_at = None;
+                    if let Err(reason) = send_json(&mut sink, &ClientToServer::IceServers).await {
                         return reason;
                     }
                 }
@@ -370,6 +405,14 @@ impl Driver {
         }
 
         let welcome = matches!(msg, ServerToClient::Welcome { .. });
+        if let ServerToClient::IceServers {
+            stun,
+            turn,
+            ttl_seconds,
+        } = &msg
+        {
+            self.keep_ice_offer(stun, turn, *ttl_seconds);
+        }
         if let ServerToClient::Welcome {
             peer_id, protocol, ..
         } = &msg
@@ -390,6 +433,18 @@ impl Driver {
         welcome
     }
 
+    fn keep_ice_offer(&mut self, stun: &[String], turn: &[remu_proto::TurnServer], ttl: u32) {
+        let ttl = Duration::from_secs(u64::from(ttl));
+        *self.ice_offer.lock() = Some(IceOffer {
+            stun: stun.to_vec(),
+            turn: turn.to_vec(),
+            ttl,
+            received: std::time::Instant::now(),
+        });
+        self.refresh_ice_at = (!turn.is_empty() && !ttl.is_zero())
+            .then(|| tokio::time::Instant::now() + (ttl / 2).max(MIN_ICE_REFRESH));
+    }
+
     fn emit(&self, event: RelayEvent) {
         if self.events.send(event).is_err() {
             // The application dropped its receiver; stop doing work for it.
@@ -399,6 +454,14 @@ impl Driver {
 
     fn stopping(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
+    }
+}
+
+/// Sleeps until `at`, or forever when there is nothing scheduled.
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -436,6 +499,8 @@ mod tests {
             outbound: outbound_rx,
             events: event_tx,
             peer_id: Arc::new(AtomicU32::new(0)),
+            ice_offer: SharedOffer::default(),
+            refresh_ice_at: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
         };
@@ -554,6 +619,49 @@ mod tests {
 
         let seen = drain(&mut events);
         assert_eq!(seen, vec![RelayEvent::Message(ServerToClient::Pong)]);
+    }
+
+    #[test]
+    fn an_ice_servers_offer_is_kept_and_a_refresh_is_scheduled_at_half_life() {
+        let (mut driver, mut events) = driver();
+        let before = tokio::time::Instant::now();
+        driver.on_text(
+            r#"{"type":"ice-servers","stun":["stun:remu.guardyn.dev:3478"],
+                "turn":[{"urls":["turn:remu.guardyn.dev:3478?transport=udp"],
+                         "username":"1798675200:5f0c","credential":"q0Zt="}],
+                "ttlSeconds":43200}"#,
+        );
+
+        let offer = driver.ice_offer.lock().clone().expect("the offer is kept");
+        assert_eq!(offer.stun, vec!["stun:remu.guardyn.dev:3478"]);
+        assert_eq!(offer.turn[0].username, "1798675200:5f0c");
+        assert_eq!(offer.ttl, Duration::from_secs(43_200));
+        let refresh = driver.refresh_ice_at.expect("a refresh is scheduled");
+        assert!(refresh >= before + Duration::from_secs(21_600));
+        assert!(refresh <= tokio::time::Instant::now() + Duration::from_secs(21_600));
+        // Still forwarded, for anyone else who wants to see it.
+        assert!(matches!(
+            drain(&mut events)[..],
+            [RelayEvent::Message(ServerToClient::IceServers { .. })]
+        ));
+    }
+
+    #[test]
+    fn a_tiny_lifetime_cannot_turn_the_refresh_into_a_request_loop() {
+        let (mut driver, _events) = driver();
+        driver.on_text(
+            r#"{"type":"ice-servers","turn":[{"urls":["turn:a.example"],"username":"u","credential":"c"}],"ttlSeconds":1}"#,
+        );
+        let refresh = driver.refresh_ice_at.expect("scheduled");
+        assert!(refresh >= tokio::time::Instant::now() + MIN_ICE_REFRESH - Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_offer_without_turn_schedules_no_refresh() {
+        let (mut driver, _events) = driver();
+        driver.on_text(r#"{"type":"ice-servers","stun":[],"turn":[],"ttlSeconds":0}"#);
+        assert!(driver.ice_offer.lock().is_some(), "none is an answer too");
+        assert_eq!(driver.refresh_ice_at, None);
     }
 
     #[test]

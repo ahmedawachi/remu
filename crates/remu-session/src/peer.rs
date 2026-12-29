@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use remu_proto::{
     bulk, ControlMessage, IceCandidate, PeerId, SessionDescription, SessionId, SessionStats,
-    TurnConfig, BULK_CHANNEL, BULK_CHUNK_BYTES, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
+    BULK_CHANNEL, BULK_CHUNK_BYTES, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
 };
 
 use rtc::data_channel::{RTCDataChannelInit, RTCDataChannelMessage, RTCDataChannelState};
@@ -55,7 +55,7 @@ use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, Registry,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState, Registry,
 };
 use webrtc::rtp_transceiver::RtpSender;
 
@@ -130,56 +130,7 @@ pub enum Role {
     Host,
 }
 
-/// ICE servers to gather candidates from.
-#[derive(Debug, Clone)]
-pub struct IceConfig {
-    /// STUN URLs, tried in order.
-    pub stun: Vec<String>,
-    /// A relay of last resort, for peers behind symmetric NAT.
-    pub turn: Option<TurnConfig>,
-}
-
-impl Default for IceConfig {
-    /// Google's public STUN servers and no TURN.
-    ///
-    /// Two of them, not one: a single unreachable STUN server means no
-    /// server-reflexive candidate at all, and the predecessor shipped the same
-    /// pair for exactly that reason.
-    fn default() -> Self {
-        Self {
-            stun: vec![
-                "stun:stun.l.google.com:19302".to_string(),
-                "stun:stun1.l.google.com:19302".to_string(),
-            ],
-            turn: None,
-        }
-    }
-}
-
-impl IceConfig {
-    /// ICE servers in the form webrtc-rs configures.
-    ///
-    /// A TURN entry whose URL is blank is dropped rather than passed on: an
-    /// empty URL fails configuration validation and would take the working STUN
-    /// servers down with it.
-    fn to_servers(&self) -> Vec<RTCIceServer> {
-        let mut servers = Vec::with_capacity(self.stun.len() + 1);
-        if !self.stun.is_empty() {
-            servers.push(RTCIceServer {
-                urls: self.stun.clone(),
-                ..Default::default()
-            });
-        }
-        if let Some(turn) = self.turn.as_ref().filter(|t| t.is_configured()) {
-            servers.push(RTCIceServer {
-                urls: vec![turn.url.clone()],
-                username: turn.username.clone(),
-                credential: turn.credential.clone(),
-            });
-        }
-        servers
-    }
-}
+pub use crate::ice::IceConfig;
 
 /// Where the connection is, in Remu's own terms.
 ///
@@ -1145,12 +1096,9 @@ mod tests {
     }
 
     /// No STUN: every test here is either offline or on loopback, and reaching
-    /// out to Google would make them slow and network-dependent.
+    /// out to a public server would make them slow and network-dependent.
     fn local_ice() -> IceConfig {
-        IceConfig {
-            stun: vec![],
-            turn: None,
-        }
+        IceConfig::default()
     }
 
     async fn session(role: Role) -> (PeerSession, Receiver<SessionEvent>) {
@@ -1196,43 +1144,6 @@ mod tests {
             encode_control(&ControlMessage::Clipboard { text }),
             Err(SessionError::ControlMessageTooLarge { .. })
         ));
-    }
-
-    #[test]
-    fn the_default_ice_config_offers_two_public_stun_servers() {
-        let servers = IceConfig::default().to_servers();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].urls.len(), 2);
-        assert!(servers[0].urls.iter().all(|url| url.starts_with("stun:")));
-        assert!(servers[0].username.is_empty());
-    }
-
-    #[test]
-    fn a_configured_turn_server_carries_its_credentials() {
-        let config = IceConfig {
-            stun: vec!["stun:example.test:3478".into()],
-            turn: Some(TurnConfig {
-                url: "turn:relay.example.test:3478".into(),
-                username: "desk".into(),
-                credential: "secret".into(),
-            }),
-        };
-        let servers = config.to_servers();
-        assert_eq!(servers.len(), 2);
-        assert_eq!(servers[1].urls, vec!["turn:relay.example.test:3478"]);
-        assert_eq!(servers[1].username, "desk");
-        assert_eq!(servers[1].credential, "secret");
-    }
-
-    /// An unset TURN entry is all-empty, and an empty URL fails webrtc-rs's
-    /// configuration validation — it must not reach the builder.
-    #[test]
-    fn an_unconfigured_turn_server_is_left_out_entirely() {
-        let config = IceConfig {
-            stun: vec!["stun:example.test:3478".into()],
-            turn: Some(TurnConfig::default()),
-        };
-        assert_eq!(config.to_servers().len(), 1);
     }
 
     #[test]
