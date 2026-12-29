@@ -93,10 +93,10 @@ pub fn primary_button(ui: &mut Ui, palette: &Palette, label: &str, enabled: bool
         ui,
         label,
         ButtonSkin {
-            fill: palette.accent,
-            hover: palette.accent_hover,
-            fg: palette.on_accent,
-            border: palette.accent,
+            fill: palette.blue,
+            hover: palette.blue_hover,
+            fg: egui::Color32::WHITE,
+            border: palette.blue,
         },
         enabled,
     )
@@ -108,10 +108,10 @@ pub fn danger_button(ui: &mut Ui, palette: &Palette, label: &str, enabled: bool)
         ui,
         label,
         ButtonSkin {
-            fill: palette.danger,
-            hover: palette.danger.gamma_multiply(1.15),
+            fill: palette.bad,
+            hover: palette.bad.gamma_multiply(1.15),
             fg: Color32::WHITE,
-            border: palette.danger,
+            border: palette.bad,
         },
         enabled,
     )
@@ -123,10 +123,10 @@ pub fn secondary_button(ui: &mut Ui, palette: &Palette, label: &str, enabled: bo
         ui,
         label,
         ButtonSkin {
-            fill: palette.bg_sunken,
-            hover: palette.bg_hover,
-            fg: palette.fg_primary,
-            border: palette.border,
+            fill: palette.raised,
+            hover: palette.hover,
+            fg: palette.text,
+            border: palette.line,
         },
         enabled,
     )
@@ -143,16 +143,16 @@ pub fn ghost_button(
 ) -> Response {
     let skin = if active {
         ButtonSkin {
-            fill: palette.accent_soft,
-            hover: palette.accent_soft,
-            fg: palette.accent,
-            border: palette.accent_soft,
+            fill: palette.soft,
+            hover: palette.soft,
+            fg: palette.blue,
+            border: palette.soft,
         }
     } else {
         ButtonSkin {
             fill: Color32::TRANSPARENT,
-            hover: palette.bg_hover,
-            fg: palette.fg_secondary,
+            hover: palette.hover,
+            fg: palette.text_2,
             border: Color32::TRANSPARENT,
         }
     };
@@ -162,8 +162,8 @@ pub fn ghost_button(
 /// The predecessor's `.card`: a bordered surface with generous padding.
 pub fn card(palette: &Palette) -> egui::Frame {
     egui::Frame::new()
-        .fill(palette.bg_surface)
-        .stroke(Stroke::new(1.0, palette.border))
+        .fill(palette.surface)
+        .stroke(Stroke::new(1.0, palette.line))
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(Margin::same(space::LG as i8))
 }
@@ -171,8 +171,8 @@ pub fn card(palette: &Palette) -> egui::Frame {
 /// The panel variant: the same surface, tighter, for side panels and rows.
 pub fn subtle_card(palette: &Palette) -> egui::Frame {
     egui::Frame::new()
-        .fill(palette.bg_raised)
-        .stroke(Stroke::new(1.0, palette.border))
+        .fill(palette.raised)
+        .stroke(Stroke::new(1.0, palette.line))
         .corner_radius(CornerRadius::same(radius::SM))
         .inner_margin(Margin::same(space::SM as i8))
 }
@@ -183,30 +183,26 @@ pub fn section_title(ui: &mut Ui, palette: &Palette, label: &str) {
         egui::RichText::new(label.to_uppercase())
             .size(text::SECTION)
             .strong()
-            .color(palette.fg_muted),
+            .color(palette.text_3),
     );
     ui.add_space(space::XS);
 }
 
 pub fn hint(ui: &mut Ui, palette: &Palette, body: &str) {
-    ui.label(egui::RichText::new(body).size(12.0).color(palette.fg_muted));
+    ui.label(egui::RichText::new(body).size(12.0).color(palette.text_3));
 }
 
 /// A status pill: a coloured dot and a word, in a rounded outline.
 pub fn pill(ui: &mut Ui, palette: &Palette, tone: StatusTone, label: &str) -> Response {
     egui::Frame::new()
-        .fill(palette.bg_raised)
-        .stroke(Stroke::new(1.0, palette.border))
+        .fill(palette.raised)
+        .stroke(Stroke::new(1.0, palette.line))
         .corner_radius(CornerRadius::same(radius::PILL))
         .inner_margin(Margin::symmetric(10, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 dot(ui, status_color(palette, tone));
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(12.0)
-                        .color(palette.fg_secondary),
-                );
+                ui.label(egui::RichText::new(label).size(12.0).color(palette.text_2));
             });
         })
         .response
@@ -224,7 +220,7 @@ pub fn desk_id(ui: &mut Ui, palette: &Palette, id: Option<PeerId>, size: f32) {
     ui.label(
         egui::RichText::new(label)
             .font(FontId::monospace(size))
-            .color(palette.fg_primary),
+            .color(palette.text),
     );
 }
 
@@ -928,7 +924,7 @@ pub fn centered_note(ui: &Ui, palette: &Palette, rect: Rect, body: &str) {
         Align2::CENTER_CENTER,
         body,
         FontId::proportional(13.0),
-        palette.fg_secondary,
+        palette.text_2,
     );
 }
 

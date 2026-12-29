@@ -56,17 +56,13 @@ fn shoot_at(name: &str, size: egui::Vec2, mut state: AppState) {
         }
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_base)
-                    .inner_margin(if immersive {
-                        egui::Margin::ZERO
-                    } else if state.route == Route::Session {
-                        egui::Margin::same(theme::space::SM as i8)
-                    } else {
-                        egui::Margin::symmetric(theme::space::XL as i8, theme::space::LG as i8)
-                    }),
-            )
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(if immersive {
+                egui::Margin::ZERO
+            } else if state.route == Route::Session {
+                egui::Margin::same(theme::space::SM as i8)
+            } else {
+                egui::Margin::symmetric(theme::space::XL as i8, theme::space::LG as i8)
+            }))
             .show(ui, |ui| views::show_route(ui, &state, &mut out));
 
         if state.incoming.is_some() {
@@ -89,8 +85,8 @@ fn chrome(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         .resizable(false)
         .frame(
             egui::Frame::new()
-                .fill(p.bg_surface)
-                .stroke(egui::Stroke::new(1.0, p.border))
+                .fill(p.surface)
+                .stroke(egui::Stroke::new(1.0, p.line))
                 .inner_margin(egui::Margin {
                     left: theme::space::MD as i8,
                     right: theme::space::MD as i8,
@@ -105,7 +101,7 @@ fn chrome(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         .resizable(false)
         .frame(
             egui::Frame::new()
-                .fill(p.bg_surface)
+                .fill(p.surface)
                 .inner_margin(egui::Margin::symmetric(
                     theme::space::LG as i8,
                     theme::space::SM as i8,
@@ -118,7 +114,7 @@ fn chrome(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         .resizable(false)
         .frame(
             egui::Frame::new()
-                .fill(p.bg_surface)
+                .fill(p.surface)
                 .inner_margin(egui::Margin::symmetric(
                     theme::space::LG as i8,
                     theme::space::XS as i8,

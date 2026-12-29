@@ -46,12 +46,7 @@ pub fn card(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     widgets::card(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(TITLE)
-                    .size(15.0)
-                    .strong()
-                    .color(palette.fg_primary),
-            );
+            ui.label(RichText::new(TITLE).size(15.0).strong().color(palette.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.link("Not now").clicked() {
                     out.push(Action::HideMacSetup);
@@ -103,7 +98,7 @@ fn move_notice(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     let palette = &state.palette;
     widgets::subtle_card(palette).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(MOVE_FIRST).color(palette.warning));
+        ui.label(RichText::new(MOVE_FIRST).color(palette.warn));
         ui.add_space(space::XS);
         if state.mac_setup.move_failed {
             widgets::hint(ui, palette, MOVE_BY_HAND);
@@ -132,7 +127,7 @@ pub fn row(ui: &mut egui::Ui, state: &AppState, permission: Permission, out: &mu
     };
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(name).color(palette.fg_secondary));
+        ui.label(RichText::new(name).color(palette.text_2));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             widgets::pill(ui, palette, tone(value), label(value));
         });

@@ -21,7 +21,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         ui.label(
             egui::RichText::new(state.route.label())
                 .size(13.0)
-                .color(palette.fg_secondary),
+                .color(palette.text_2),
         );
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -37,7 +37,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
 
     let line = ui.available_rect_before_wrap();
     ui.painter()
-        .hline(line.x_range(), line.min.y, Stroke::new(1.0, palette.border));
+        .hline(line.x_range(), line.min.y, Stroke::new(1.0, palette.line));
 }
 
 /// The desk's own ID, click-to-copy. Disabled until the relay has issued one:
@@ -61,7 +61,7 @@ fn my_id(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     ui.label(
         egui::RichText::new("YOUR ID")
             .size(text::SECTION)
-            .color(palette.fg_muted),
+            .color(palette.text_3),
     );
 }
 

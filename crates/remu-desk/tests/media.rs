@@ -60,7 +60,7 @@ fn render_into(
 /// The rounded-square mark: a desk seen from another desk.
 fn draw_mark(painter: &egui::Painter, rect: Rect, corner: u8) {
     let p = Palette::DARK;
-    painter.rect_filled(rect, CornerRadius::same(corner), p.accent);
+    painter.rect_filled(rect, CornerRadius::same(corner), p.blue);
 
     // Two overlapping screens: the near one solid, the far one outlined, which
     // is the whole idea of the product in one glyph.
@@ -121,7 +121,7 @@ fn app_icon() {
 fn banner() {
     render("banner", vec2(1200.0, 340.0), |painter, rect| {
         let p = Palette::DARK;
-        painter.rect_filled(rect, CornerRadius::ZERO, p.bg_base);
+        painter.rect_filled(rect, CornerRadius::ZERO, p.bg);
 
         // A wide, very low-alpha accent wash behind the wordmark keeps the
         // banner from reading as a flat black bar.
@@ -135,7 +135,7 @@ fn banner() {
             painter.rect_filled(
                 band,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha),
+                Color32::from_rgba_unmultiplied(p.blue.r(), p.blue.g(), p.blue.b(), alpha),
             );
         }
 
@@ -145,7 +145,7 @@ fn banner() {
             .layout_no_wrap(
                 "Remote desktop that owns its own pixels".to_owned(),
                 FontId::proportional(25.0),
-                p.fg_secondary,
+                p.text_2,
             )
             .rect
             .width()
@@ -155,7 +155,7 @@ fn banner() {
                         "Rust  ·  WebRTC  ·  self-hosted relay  ·  macOS · Windows · Linux"
                             .to_owned(),
                         FontId::proportional(16.0),
-                        p.fg_muted,
+                        p.text_3,
                     )
                     .rect
                     .width(),
@@ -171,21 +171,21 @@ fn banner() {
             Align2::LEFT_CENTER,
             "Remu",
             FontId::proportional(78.0),
-            p.fg_primary,
+            p.text,
         );
         painter.text(
             pos2(text_x + 4.0, rect.center().y + 26.0),
             Align2::LEFT_CENTER,
             "Remote desktop that owns its own pixels",
             FontId::proportional(25.0),
-            p.fg_secondary,
+            p.text_2,
         );
         painter.text(
             pos2(text_x + 4.0, rect.center().y + 66.0),
             Align2::LEFT_CENTER,
             "Rust  ·  WebRTC  ·  self-hosted relay  ·  macOS · Windows · Linux",
             FontId::proportional(16.0),
-            p.fg_muted,
+            p.text_3,
         );
 
         // A hairline of accent along the bottom edge, the same device the
@@ -196,7 +196,7 @@ fn banner() {
                 vec2(rect.width(), 4.0),
             ),
             CornerRadius::ZERO,
-            p.accent,
+            p.blue,
         );
     });
 }

@@ -23,6 +23,7 @@ remu-input = { workspace = true }
 remu-autostart = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
+egui-phosphor = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

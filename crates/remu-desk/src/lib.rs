@@ -1,6 +1,7 @@
 pub mod app;
 pub mod autostart;
 pub mod clipboard;
+pub mod controls;
 pub mod displays;
 pub mod fonts;
 pub mod guard;
@@ -10,6 +11,7 @@ pub mod lock_screen;
 pub mod mac_setup;
 pub mod reconnect;
 pub mod runtime;
+pub mod screens;
 pub mod special_keys;
 pub mod stage_view;
 pub mod state;

@@ -328,7 +328,7 @@ jobs:
           # step that decides whether a first session works at all. The relay
           # gets its own, because it is the one Windows binary that listens.
           Copy-Item packaging/windows/README.txt "$stage/$desk/Read Me.txt"
-          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "$stage/$desk/"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.md "$stage/$desk/"
           Copy-Item packaging/windows/relay-README.txt "$stage/$relay/Read Me.txt"
           Copy-Item LICENSE-MIT, LICENSE-APACHE "$stage/$relay/"
 

@@ -10,7 +10,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, _out: &mut Vec<Action>) {
 
     widgets::card(palette).show(ui, |ui| {
         ui.heading("Remu");
-        ui.label(egui::RichText::new("An open remote-desktop client.").color(palette.fg_muted));
+        ui.label(egui::RichText::new("An open remote-desktop client.").color(palette.text_3));
         ui.add_space(space::MD);
 
         for point in [
@@ -21,8 +21,8 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, _out: &mut Vec<Action>) {
             "Cross-platform: macOS, Windows, Linux.",
         ] {
             ui.horizontal_top(|ui| {
-                ui.label(egui::RichText::new("·").color(palette.fg_muted));
-                ui.label(egui::RichText::new(point).color(palette.fg_secondary));
+                ui.label(egui::RichText::new("·").color(palette.text_3));
+                ui.label(egui::RichText::new(point).color(palette.text_2));
             });
         }
 

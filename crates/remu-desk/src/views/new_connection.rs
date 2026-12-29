@@ -54,11 +54,7 @@ fn this_desk(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             } else {
                 state.settings.alias.trim()
             };
-            ui.label(
-                egui::RichText::new(alias)
-                    .size(12.0)
-                    .color(palette.fg_muted),
-            );
+            ui.label(egui::RichText::new(alias).size(12.0).color(palette.text_3));
             ui.add_space(space::LG);
         });
 
@@ -96,7 +92,7 @@ fn remote_desk(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         widgets::section_title(ui, palette, "Remote Desk");
         ui.label(
             egui::RichText::new("Enter the ID of the remote desk you want to connect to:")
-                .color(palette.fg_secondary),
+                .color(palette.text_2),
         );
         ui.add_space(space::SM);
 
@@ -151,7 +147,7 @@ fn remote_desk(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             ui.label(
                 egui::RichText::new("A desk ID is nine digits.")
                     .size(12.0)
-                    .color(palette.warning),
+                    .color(palette.warn),
             );
         }
 
@@ -202,15 +198,15 @@ fn tile(
     if ui.is_rect_visible(rect) {
         let dim = if enabled { 1.0 } else { 0.45 };
         let fill = if enabled && response.hovered() {
-            palette.bg_hover
+            palette.hover
         } else {
-            palette.bg_raised
+            palette.raised
         };
         ui.painter().rect(
             rect,
             egui::CornerRadius::same(crate::theme::radius::SM),
             fill.gamma_multiply(dim),
-            egui::Stroke::new(1.0, palette.border.gamma_multiply(dim)),
+            egui::Stroke::new(1.0, palette.line.gamma_multiply(dim)),
             egui::StrokeKind::Inside,
         );
         ui.painter().text(
@@ -218,14 +214,14 @@ fn tile(
             egui::Align2::CENTER_CENTER,
             icon,
             FontId::proportional(17.0),
-            palette.fg_secondary.gamma_multiply(dim),
+            palette.text_2.gamma_multiply(dim),
         );
         ui.painter().text(
             rect.center() + vec2(0.0, 13.0),
             egui::Align2::CENTER_CENTER,
             label,
             FontId::proportional(12.0),
-            palette.fg_secondary.gamma_multiply(dim),
+            palette.text_2.gamma_multiply(dim),
         );
     }
     response
@@ -244,7 +240,7 @@ fn recent_strip(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                     // few pixels, so a row of identical cards looked crooked.
                     ui.set_min_size(RECENT_CARD_INNER);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("🖵").size(18.0).color(palette.accent));
+                        ui.label(egui::RichText::new("🖵").size(18.0).color(palette.blue));
                         ui.vertical(|ui| {
                             ui.label(
                                 egui::RichText::new(record.peer_id.grouped())
@@ -258,7 +254,7 @@ fn recent_strip(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                                         .unwrap_or_else(|| "No alias".to_owned()),
                                 )
                                 .size(11.0)
-                                .color(palette.fg_muted),
+                                .color(palette.text_3),
                             );
                         });
                     });

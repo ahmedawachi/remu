@@ -167,6 +167,7 @@ lipo -create -output "$APP/Contents/MacOS/remu" \
 chmod +x "$APP/Contents/MacOS/remu"
 
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Remu.icns"
+cp THIRD-PARTY-NOTICES.md "$APP/Contents/Resources/"
 
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
 # plutil edits the copy by key, rather than sed replacing a placeholder in the

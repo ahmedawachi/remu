@@ -31,7 +31,7 @@ fn add_contact(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         ui.label(
             egui::RichText::new("Remote ID")
                 .size(12.0)
-                .color(palette.fg_muted),
+                .color(palette.text_3),
         );
         let mut id = state.new_contact_id.clone();
         ui.add(
@@ -49,7 +49,7 @@ fn add_contact(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         ui.label(
             egui::RichText::new("Alias (optional)")
                 .size(12.0)
-                .color(palette.fg_muted),
+                .color(palette.text_3),
         );
         let mut alias = state.new_contact_alias.clone();
         ui.add(
@@ -72,7 +72,7 @@ fn add_contact(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             ui.label(
                 egui::RichText::new("Enter a valid ID")
                     .size(12.0)
-                    .color(palette.warning),
+                    .color(palette.warn),
             );
         }
     });
@@ -105,7 +105,7 @@ fn saved_contacts(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                             ui.label(
                                 egui::RichText::new(record.peer_id.grouped())
                                     .font(FontId::monospace(11.0))
-                                    .color(palette.fg_muted),
+                                    .color(palette.text_3),
                             );
                         });
                     });
@@ -139,13 +139,13 @@ fn avatar(ui: &mut egui::Ui, state: &AppState, alias: &str) {
         .unwrap_or_else(|| "?".to_owned());
     let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
     ui.painter()
-        .circle_filled(rect.center(), 18.0, palette.accent_soft);
+        .circle_filled(rect.center(), 18.0, palette.soft);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         initial,
         FontId::proportional(15.0),
-        palette.accent,
+        palette.blue,
     );
 }
 

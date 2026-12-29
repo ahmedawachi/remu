@@ -237,7 +237,7 @@ fn paint_stage(
             stage,
             CornerRadius::same(radius::MD),
             palette.stage,
-            Stroke::new(1.0, palette.border),
+            Stroke::new(1.0, palette.line),
             StrokeKind::Inside,
         );
     }
@@ -314,8 +314,8 @@ fn drop_overlay(ui: &egui::Ui, palette: &Palette, session: &SessionUi, stage: Re
     ui.painter().rect(
         stage,
         CornerRadius::same(radius::MD),
-        palette.accent_soft.gamma_multiply(0.9),
-        Stroke::new(2.0, palette.accent),
+        palette.soft.gamma_multiply(0.9),
+        Stroke::new(2.0, palette.blue),
         StrokeKind::Inside,
     );
     let note = match can_send_files(session) {
@@ -355,7 +355,7 @@ fn placeholder(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect
     } else {
         format!("Negotiating session with {remote}…")
     };
-    spinner(ui, palette.accent, centre - vec2(0.0, 24.0), 13.0);
+    spinner(ui, palette.blue, centre - vec2(0.0, 24.0), 13.0);
     widgets::centered_note(
         ui,
         palette,
@@ -397,7 +397,7 @@ fn host_card(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) 
         Align2::CENTER_CENTER,
         "Sharing your screen",
         FontId::proportional(16.0),
-        palette.fg_primary,
+        palette.text,
     );
     y += 28.0;
     painter.text(
@@ -405,7 +405,7 @@ fn host_card(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) 
         Align2::CENTER_CENTER,
         format!("Connected to {}.", session.remote.grouped()),
         FontId::proportional(13.0),
-        palette.fg_secondary,
+        palette.text_2,
     );
     y += 28.0;
     let showing = session
@@ -434,7 +434,7 @@ fn host_card(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) 
             Align2::CENTER_CENTER,
             line,
             FontId::proportional(13.0),
-            palette.fg_muted,
+            palette.text_3,
         );
         y += 20.0;
     }
@@ -623,7 +623,7 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
                     }
                 ))
                 .size(11.5)
-                .color(palette.fg_muted),
+                .color(palette.text_3),
             );
         }
         if session.role_is_controller && session.view_only {
@@ -821,9 +821,9 @@ fn chat_panel(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mu
                         };
                         ui.with_layout(layout, |ui| {
                             let (fill, fg) = if line.mine {
-                                (palette.accent, palette.on_accent)
+                                (palette.blue, egui::Color32::WHITE)
                             } else {
-                                (palette.bg_sunken, palette.fg_primary)
+                                (palette.raised, palette.text)
                             };
                             egui::Frame::new()
                                 .fill(fill)
@@ -876,7 +876,7 @@ fn files_panel(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &m
             match sendable {
                 Ok(()) => widgets::hint(ui, palette, "Or drop files onto this window."),
                 Err(why) => {
-                    ui.label(egui::RichText::new(why).size(12.0).color(palette.warning));
+                    ui.label(egui::RichText::new(why).size(12.0).color(palette.warn));
                 }
             }
 
@@ -921,11 +921,7 @@ fn transfer_row(ui: &mut egui::Ui, palette: &Palette, row: &TransferRow, out: &m
             ui.add(
                 egui::ProgressBar::new(row.fraction())
                     .desired_height(4.0)
-                    .fill(if failed {
-                        palette.danger
-                    } else {
-                        palette.accent
-                    })
+                    .fill(if failed { palette.bad } else { palette.blue })
                     .corner_radius(CornerRadius::same(radius::SM)),
             );
         }
@@ -941,11 +937,7 @@ fn transfer_row(ui: &mut egui::Ui, palette: &Palette, row: &TransferRow, out: &m
         let status = ui.label(
             egui::RichText::new(format!("{size} · {}", row.status_text()))
                 .size(11.0)
-                .color(if failed {
-                    palette.danger
-                } else {
-                    palette.fg_muted
-                }),
+                .color(if failed { palette.bad } else { palette.text_3 }),
         );
         if let TransferPhase::Saved(path) = &row.phase {
             status.on_hover_text(path.display().to_string());

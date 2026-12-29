@@ -225,7 +225,7 @@ say "Deploying dependencies into the AppDir"
     ${library_args[@]+"${library_args[@]}"}
 
 chmod +x "$APPDIR/AppRun"
-install -m644 README.md LICENSE-MIT LICENSE-APACHE "$APPDIR/usr/share/doc/remu/"
+install -m644 README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$APPDIR/usr/share/doc/remu/"
 
 # ---------------------------------------------------------------- verify -----
 
@@ -345,7 +345,7 @@ patchelf --set-rpath '$ORIGIN/lib' "$FLAT/remu"
 # and the window's app id both say dev.remu.desk.
 install -m644 "$STAGE/dev.remu.desk.desktop" "$FLAT/dev.remu.desk.desktop"
 install -m644 "$STAGE/dev.remu.desk.png" "$FLAT/dev.remu.desk.png"
-install -m644 README.md LICENSE-MIT LICENSE-APACHE "$FLAT/"
+install -m644 README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$FLAT/"
 check_bundled_libs "$FLAT/lib" "tarball"
 tar --owner=0 --group=0 --numeric-owner -czf \
     "$OUT_DIR/remu-$VERSION-$ARCH-linux.tar.gz" -C "$WORK_DIR" "remu-$VERSION-$ARCH-linux"

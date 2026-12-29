@@ -28,8 +28,8 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, _out: &mut Vec<Action>) {
             // Newest at the bottom, nearest the user's attention.
             for toast in live {
                 egui::Frame::new()
-                    .fill(palette.bg_raised)
-                    .stroke(Stroke::new(1.0, palette.border_strong))
+                    .fill(palette.raised)
+                    .stroke(Stroke::new(1.0, palette.edge))
                     .corner_radius(CornerRadius::same(radius::MD))
                     .inner_margin(Margin::symmetric(14, 10))
                     .shadow(ui.style().visuals.window_shadow)
@@ -40,7 +40,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, _out: &mut Vec<Action>) {
                             ui.label(
                                 egui::RichText::new(&toast.text)
                                     .size(13.0)
-                                    .color(palette.fg_primary),
+                                    .color(palette.text),
                             );
                         });
                     });

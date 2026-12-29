@@ -26,12 +26,12 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         ui.label(
             egui::RichText::new(format!("v{} · WebRTC", state.version))
                 .size(text::SECTION)
-                .color(palette.fg_muted),
+                .color(palette.text_3),
         );
         ui.add_space(space::SM);
         let line = ui.available_rect_before_wrap();
         ui.painter()
-            .hline(line.x_range(), line.max.y, Stroke::new(1.0, palette.border));
+            .hline(line.x_range(), line.max.y, Stroke::new(1.0, palette.line));
     });
 }
 
@@ -42,8 +42,8 @@ fn brand(ui: &mut egui::Ui, state: &AppState) {
         ui.painter().rect(
             rect,
             CornerRadius::same(radius::MD),
-            palette.bg_sunken,
-            Stroke::new(1.0, palette.border_strong),
+            palette.raised,
+            Stroke::new(1.0, palette.edge),
             StrokeKind::Inside,
         );
         ui.painter().text(
@@ -51,21 +51,21 @@ fn brand(ui: &mut egui::Ui, state: &AppState) {
             egui::Align2::CENTER_CENTER,
             "R",
             FontId::proportional(18.0),
-            palette.accent,
+            palette.blue,
         );
         ui.vertical(|ui| {
             ui.label(egui::RichText::new("Remu").strong().size(14.0));
             ui.label(
                 egui::RichText::new("Remote desktop")
                     .size(text::SECTION)
-                    .color(palette.fg_muted),
+                    .color(palette.text_3),
             );
         });
     });
     ui.add_space(space::MD);
     let line = ui.available_rect_before_wrap();
     ui.painter()
-        .hline(line.x_range(), line.min.y, Stroke::new(1.0, palette.border));
+        .hline(line.x_range(), line.min.y, Stroke::new(1.0, palette.line));
 }
 
 fn nav_row(ui: &mut egui::Ui, state: &AppState, route: Route) -> egui::Response {
@@ -79,9 +79,9 @@ fn nav_row(ui: &mut egui::Ui, state: &AppState, route: Route) -> egui::Response 
 
     if ui.is_rect_visible(rect) {
         let fill = if active {
-            palette.accent_soft
+            palette.soft
         } else if response.hovered() {
-            palette.bg_raised
+            palette.raised
         } else {
             Color32::TRANSPARENT
         };
@@ -95,18 +95,14 @@ fn nav_row(ui: &mut egui::Ui, state: &AppState, route: Route) -> egui::Response 
                 vec2(2.5, rect.height() - 12.0),
             );
             ui.painter()
-                .rect_filled(stripe, CornerRadius::same(radius::SM), palette.accent);
+                .rect_filled(stripe, CornerRadius::same(radius::SM), palette.blue);
         }
 
-        let icon_color = if active {
-            palette.accent
-        } else {
-            palette.fg_muted
-        };
+        let icon_color = if active { palette.blue } else { palette.text_3 };
         let text_color = if active || response.hovered() {
-            palette.fg_primary
+            palette.text
         } else {
-            palette.fg_secondary
+            palette.text_2
         };
         ui.painter().text(
             rect.left_center() + vec2(space::MD + 6.0, 0.0),

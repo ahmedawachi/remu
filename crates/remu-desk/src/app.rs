@@ -868,8 +868,8 @@ impl DeskApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg_surface)
-                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0, p.line))
                     .inner_margin(Margin {
                         left: space::MD as i8,
                         right: space::MD as i8,
@@ -882,7 +882,7 @@ impl DeskApp {
         egui::Panel::top("topbar")
             .exact_size(TOPBAR_HEIGHT)
             .resizable(false)
-            .frame(egui::Frame::new().fill(p.bg_surface).inner_margin(Margin {
+            .frame(egui::Frame::new().fill(p.surface).inner_margin(Margin {
                 left: space::LG as i8,
                 right: space::LG as i8,
                 top: space::SM as i8,
@@ -895,7 +895,7 @@ impl DeskApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg_surface)
+                    .fill(p.surface)
                     .inner_margin(Margin::symmetric(space::LG as i8, space::XS as i8)),
             )
             .show(ui, |ui| views::statusbar::show(ui, &self.state, out));
@@ -993,7 +993,7 @@ impl eframe::App for DeskApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg_base)
+                    .fill(p.bg)
                     // The session view fills its area edge to edge; every other
                     // screen is a document and wants breathing room.
                     .inner_margin(if immersive {

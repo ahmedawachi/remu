@@ -64,6 +64,9 @@ eframe = { version = "0.35", default-features = false, features = [
     "x11",
 ] }
 egui = "0.35"
+# Icons, as two embedded TTFs. 0.13 is the last line for egui 0.35; bump them
+# together.
+egui-phosphor = { version = "0.13", features = ["fill"] }
 egui_extras = { version = "0.35", features = ["image"] }
 
 # --- utility ---

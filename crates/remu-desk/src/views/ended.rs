@@ -18,7 +18,7 @@ pub fn show(ui: &mut egui::Ui, palette: &Palette, ended: &EndedUi, out: &mut Vec
                 ended.remote_label()
             ))
             .font(FontId::proportional(18.0))
-            .color(palette.fg_primary),
+            .color(palette.text),
         );
         ui.add_space(space::XS);
         widgets::hint(ui, palette, &ended.why);

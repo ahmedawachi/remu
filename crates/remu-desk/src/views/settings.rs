@@ -247,7 +247,7 @@ fn security(
                     "Anyone who knows this desk's ID can take it over without being asked.",
                 )
                 .size(12.0)
-                .color(palette.danger),
+                .color(palette.bad),
             );
         }
 
@@ -283,7 +283,7 @@ fn security(
                     "This password is ignored while the policy is \"Always ask me\".",
                 )
                 .size(12.0)
-                .color(palette.warning),
+                .color(palette.warn),
             );
         }
 
@@ -345,7 +345,7 @@ fn field_label(ui: &mut egui::Ui, state: &AppState, label: &str) {
     ui.label(
         egui::RichText::new(label)
             .font(FontId::proportional(12.0))
-            .color(state.palette.fg_muted),
+            .color(state.palette.text_3),
     );
 }
 

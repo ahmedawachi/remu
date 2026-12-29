@@ -40,7 +40,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                     ui.label(
                         egui::RichText::new(label)
                             .size(text::SECTION)
-                            .color(palette.fg_muted),
+                            .color(palette.text_3),
                     );
                 }
                 ui.end_row();
@@ -50,9 +50,9 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                     // anyone who cannot see the colour, so the glyph
                     // changes too.
                     let (glyph, colour) = if record.favorite {
-                        ("★", palette.warning)
+                        ("★", palette.warn)
                     } else {
-                        ("☆", palette.fg_muted)
+                        ("☆", palette.text_3)
                     };
                     if ui
                         .add(
@@ -72,7 +72,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                     ui.label(record.alias.clone().unwrap_or_else(|| "—".to_owned()));
                     ui.label(
                         egui::RichText::new(widgets::format_ago(now, record.last_connected_at))
-                            .color(palette.fg_muted),
+                            .color(palette.text_3),
                     );
 
                     ui.horizontal(|ui| {

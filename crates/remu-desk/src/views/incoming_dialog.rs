@@ -16,8 +16,8 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         .backdrop_color(egui::Color32::from_black_alpha(115))
         .frame(
             egui::Frame::new()
-                .fill(palette.bg_surface)
-                .stroke(Stroke::new(1.0, palette.border))
+                .fill(palette.surface)
+                .stroke(Stroke::new(1.0, palette.line))
                 .corner_radius(CornerRadius::same(radius::MD))
                 .inner_margin(Margin::same(space::LG as i8))
                 .shadow(ui.style().visuals.window_shadow),
@@ -28,13 +28,13 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
                 ui.painter()
-                    .circle_filled(rect.center(), 26.0, palette.accent_soft);
+                    .circle_filled(rect.center(), 26.0, palette.soft);
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     "🖵",
                     FontId::proportional(22.0),
-                    palette.accent,
+                    palette.blue,
                 );
                 ui.add_space(space::SM);
                 ui.vertical(|ui| {
@@ -46,7 +46,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                     ui.label(
                         egui::RichText::new(incoming.from.grouped())
                             .font(FontId::monospace(13.0))
-                            .color(palette.fg_secondary),
+                            .color(palette.text_2),
                     );
                     if let Some(alias) = incoming
                         .from_alias
@@ -58,7 +58,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                         ui.label(
                             egui::RichText::new(format!("calls itself “{alias}”"))
                                 .size(11.0)
-                                .color(palette.fg_muted),
+                                .color(palette.text_3),
                         );
                     }
                 });
@@ -71,14 +71,14 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                      Make sure you trust them before accepting.",
                 )
                 .size(13.0)
-                .color(palette.fg_secondary),
+                .color(palette.text_2),
             );
             if incoming.needs_password {
                 ui.add_space(space::XS);
                 ui.label(
                     egui::RichText::new("They did not present the unattended access password.")
                         .size(12.0)
-                        .color(palette.warning),
+                        .color(palette.warn),
                 );
             }
 

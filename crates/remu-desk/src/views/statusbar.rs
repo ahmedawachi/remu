@@ -9,7 +9,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     let palette = &state.palette;
     let line = ui.available_rect_before_wrap();
     ui.painter()
-        .hline(line.x_range(), line.min.y, Stroke::new(1.0, palette.border));
+        .hline(line.x_range(), line.min.y, Stroke::new(1.0, palette.line));
 
     ui.horizontal(|ui| {
         ui.add_space(space::XS);
@@ -26,7 +26,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             ui.label(
                 egui::RichText::new("Secrets: file (no OS keychain)")
                     .size(text::SECTION)
-                    .color(palette.warning),
+                    .color(palette.warn),
             )
             .on_hover_text(
                 "No OS keychain was reachable, so secrets are kept in a 0600 file \
@@ -37,7 +37,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             ui.label(
                 egui::RichText::new(notice.short)
                     .size(text::SECTION)
-                    .color(palette.warning),
+                    .color(palette.warn),
             )
             .on_hover_text(notice.detail);
         }
@@ -48,7 +48,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                 egui::Label::new(
                     egui::RichText::new("Permissions needed")
                         .size(text::SECTION)
-                        .color(palette.warning)
+                        .color(palette.warn)
                         .underline(),
                 )
                 .sense(egui::Sense::click()),
@@ -70,7 +70,7 @@ fn cell(ui: &mut egui::Ui, state: &AppState, body: &str) {
     ui.label(
         egui::RichText::new(body)
             .size(text::SECTION)
-            .color(state.palette.fg_muted),
+            .color(state.palette.text_3),
     );
 }
 
