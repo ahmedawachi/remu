@@ -1,14 +1,18 @@
-//! Per-IP token buckets for registrations and for messages.
+//! Per-address token buckets for registrations and for messages.
+//!
+//! Keyed on [`LimitKey`], the client as [`crate::client_addr`] resolved it, so
+//! behind a trusted proxy each desk has its own budget instead of all of them
+//! sharing the proxy's.
 //!
 //! Time is passed in rather than read from the clock so the buckets can be
 //! tested exactly instead of with sleeps.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use crate::client_addr::LimitKey;
 use crate::config::RelayConfig;
 
 /// Once the table is this large, a prune runs before a new IP is inserted.
@@ -106,7 +110,7 @@ struct IpState {
 pub struct RateLimiter {
     registrations: Quota,
     messages: Quota,
-    state: Mutex<HashMap<IpAddr, IpState>>,
+    state: Mutex<HashMap<LimitKey, IpState>>,
 }
 
 impl RateLimiter {
@@ -140,15 +144,15 @@ impl RateLimiter {
         }
     }
 
-    pub fn allow_registration(&self, ip: IpAddr, now: Instant) -> bool {
-        self.take(ip, now, true)
+    pub fn allow_registration(&self, key: LimitKey, now: Instant) -> bool {
+        self.take(key, now, true)
     }
 
-    pub fn allow_message(&self, ip: IpAddr, now: Instant) -> bool {
-        self.take(ip, now, false)
+    pub fn allow_message(&self, key: LimitKey, now: Instant) -> bool {
+        self.take(key, now, false)
     }
 
-    fn take(&self, ip: IpAddr, now: Instant, registration: bool) -> bool {
+    fn take(&self, key: LimitKey, now: Instant, registration: bool) -> bool {
         let quota = if registration {
             &self.registrations
         } else {
@@ -159,7 +163,7 @@ impl RateLimiter {
         }
 
         let mut state = self.state.lock();
-        if !state.contains_key(&ip) && state.len() >= PRUNE_THRESHOLD {
+        if !state.contains_key(&key) && state.len() >= PRUNE_THRESHOLD {
             let (regs, msgs) = (&self.registrations, &self.messages);
             state.retain(|_, s| {
                 let idle = now.saturating_duration_since(s.registrations.last.max(s.messages.last));
@@ -168,7 +172,7 @@ impl RateLimiter {
             });
         }
 
-        let entry = state.entry(ip).or_insert_with(|| IpState {
+        let entry = state.entry(key).or_insert_with(|| IpState {
             registrations: TokenBucket::new(&self.registrations, now),
             messages: TokenBucket::new(&self.messages, now),
         });
@@ -190,8 +194,8 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    fn ip(last_octet: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, last_octet))
+    fn ip(last_octet: u8) -> LimitKey {
+        LimitKey::V4(Ipv4Addr::new(10, 0, 0, last_octet))
     }
 
     fn limiter() -> RateLimiter {
@@ -296,7 +300,7 @@ mod tests {
         );
         let t0 = Instant::now();
         for n in 0..PRUNE_THRESHOLD {
-            let addr = IpAddr::V4(Ipv4Addr::from((n as u32) + 1));
+            let addr = LimitKey::V4(Ipv4Addr::from((n as u32) + 1));
             assert!(limiter.allow_message(addr, t0));
         }
         assert_eq!(limiter.tracked_addresses(), PRUNE_THRESHOLD);

@@ -6,13 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use remu_proto::{PeerId, MAX_SIGNALING_MESSAGE_BYTES};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 
+use crate::client_addr;
 use crate::config::RelayConfig;
 use crate::connection;
 use crate::error::RelayError;
@@ -99,7 +101,9 @@ impl Relay {
         axum::serve(
             self.listener,
             // Connection info, not `X-Forwarded-For`: the rate limiter must
-            // key on an address the client cannot choose for itself.
+            // key on an address the client cannot choose for itself. The
+            // header is honoured only from a peer the operator named as a
+            // proxy; see `client_addr`.
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(shutdown)
@@ -128,13 +132,36 @@ async fn healthz(State(state): State<Shared>) -> Json<serde_json::Value> {
 async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Shared>,
 ) -> Response {
+    let client = match client_addr::resolve(
+        peer.ip(),
+        forwarded_for(&headers),
+        &state.config.trusted_proxies,
+    ) {
+        Ok(client) => client,
+        Err(err) => {
+            warn!(proxy = %peer.ip(), "refused an upgrade: {err}");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
     // The cap is enforced here, in tungstenite, so an oversized message is
     // refused while it is still arriving rather than after it is buffered.
     ws.max_message_size(MAX_SIGNALING_MESSAGE_BYTES)
         .max_frame_size(MAX_SIGNALING_MESSAGE_BYTES)
-        .on_upgrade(move |socket| connection::run(socket, peer.ip(), state))
+        .on_upgrade(move |socket| connection::run(socket, client, state))
+}
+
+/// The last `X-Forwarded-For` header: the one the nearest proxy wrote, if it
+/// appended rather than replaced. A value that is not text reads as empty,
+/// which then fails to parse as an address, as it should.
+fn forwarded_for(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .map(|value| value.to_str().unwrap_or_default())
 }
 
 /// Resolves on SIGINT, or on SIGTERM where the platform has it.

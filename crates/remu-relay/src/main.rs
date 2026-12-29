@@ -31,6 +31,17 @@ struct Cli {
     #[arg(long, env = "REMU_RELAY_TOKEN", hide_env_values = true)]
     token: Option<String>,
 
+    /// Address of a reverse proxy whose X-Forwarded-For header is believed.
+    /// Repeat the flag, or comma-separate the variable, for more than one.
+    /// Unset means the header is ignored whoever sends it.
+    #[arg(
+        long = "trusted-proxy",
+        env = "REMU_RELAY_TRUSTED_PROXIES",
+        value_delimiter = ',',
+        value_name = "IP"
+    )]
+    trusted_proxies: Vec<IpAddr>,
+
     /// Sustained registrations allowed per source address, per minute. 0
     /// disables the limit.
     #[arg(long, env = "REMU_RELAY_REGISTER_RATE", default_value_t = 30.0)]
@@ -74,6 +85,7 @@ impl Cli {
             host: self.host,
             port: self.port,
             token: self.token,
+            trusted_proxies: self.trusted_proxies,
             registrations_per_minute: self.register_rate,
             registration_burst: self.register_burst,
             messages_per_second: self.message_rate,
@@ -95,11 +107,17 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let guarded = cli.token.is_some();
+    let behind_proxy = !cli.trusted_proxies.is_empty();
     let config = cli.into_config();
     let relay = Relay::bind(config).await?;
     let addr = relay.local_addr();
 
-    info!(%addr, token_required = guarded, "remu-relay listening");
+    info!(
+        %addr,
+        token_required = guarded,
+        trusted_proxies = behind_proxy,
+        "remu-relay listening"
+    );
     info!("  local:   ws://localhost:{}", addr.port());
     info!("  health:  http://localhost:{}/healthz", addr.port());
     if let Some(lan) = primary_lan_ipv4() {
@@ -114,4 +132,36 @@ async fn main() -> anyhow::Result<()> {
     relay.serve_with_shutdown(shutdown_signal()).await?;
     info!("relay stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_proxies_are_taken_from_repeated_flags() {
+        let cli = Cli::try_parse_from([
+            "remu-relay",
+            "--trusted-proxy",
+            "127.0.0.1",
+            "--trusted-proxy",
+            "::1",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.trusted_proxies,
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_trusted_proxy_that_is_not_an_ip_address_is_a_usage_error() {
+        let err = Cli::try_parse_from(["remu-relay", "--trusted-proxy", "proxy.local"])
+            .expect_err("a host name must be refused");
+        // Usage errors exit 2, which is what a supervisor reads as "fix the config".
+        assert_eq!(err.exit_code(), 2);
+    }
 }

@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+mod client_addr;
 mod config;
 mod connection;
 mod error;

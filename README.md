@@ -211,6 +211,7 @@ Every flag has an environment variable, so a systemd unit or container needs no 
 | `--host` | `REMU_RELAY_HOST` | `0.0.0.0` | Bind address |
 | `--port` | `REMU_RELAY_PORT` | `8765` | Port |
 | `--token` | `REMU_RELAY_TOKEN` | *unset* | Shared secret required to register |
+| `--trusted-proxy` | `REMU_RELAY_TRUSTED_PROXIES` | *unset* | Reverse proxy whose `X-Forwarded-For` is believed; repeat, or comma-separate the variable. Limits and logs then key on the real client, and a request from the proxy without the header is refused |
 | `--register-rate` | `REMU_RELAY_REGISTER_RATE` | `30` | Registrations per IP per minute; `0` disables |
 | `--register-burst` | `REMU_RELAY_REGISTER_BURST` | `10` | Per-IP burst |
 | `--message-rate` | `REMU_RELAY_MESSAGE_RATE` | `50` | Messages per IP per second; `0` disables |

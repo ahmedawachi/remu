@@ -19,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -154,6 +155,21 @@ struct Client {
 impl Client {
     async fn connect(url: &str) -> Self {
         let (ws, response) = timeout(DEADLINE, connect_async(url))
+            .await
+            .expect("the upgrade completed within the deadline")
+            .expect("the relay accepted the WebSocket upgrade");
+        assert_eq!(response.status().as_u16(), 101, "expected a 101 upgrade");
+        Self { ws }
+    }
+
+    /// Connects as if through a reverse proxy that set `X-Forwarded-For`.
+    async fn connect_forwarded(url: &str, forwarded_for: &str) -> Self {
+        let mut request = url.into_client_request().expect("a valid test URL");
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            forwarded_for.parse().expect("a valid header value"),
+        );
+        let (ws, response) = timeout(DEADLINE, connect_async(request))
             .await
             .expect("the upgrade completed within the deadline")
             .expect("the relay accepted the WebSocket upgrade");
@@ -1035,4 +1051,103 @@ async fn rate_limits_registrations_from_one_address() {
         2,
         "a rate-limited register must not have taken an id"
     );
+}
+
+/// Sends a bare `register` and returns whatever the relay answered first.
+async fn try_register(client: &mut Client) -> ServerToClient {
+    client
+        .send(&ClientToServer::Register {
+            protocol: PROTOCOL_VERSION,
+            preferred_id: None,
+            alias: None,
+            token: None,
+        })
+        .await;
+    client.recv().await
+}
+
+fn one_registration_per_address(trusted_proxies: Vec<IpAddr>) -> RelayConfig {
+    RelayConfig {
+        registrations_per_minute: 1.0,
+        registration_burst: 1,
+        trusted_proxies,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_each_forwarded_client_has_its_own_budget() {
+    let relay = TestRelay::start_with(one_registration_per_address(vec![IpAddr::V4(
+        Ipv4Addr::LOCALHOST,
+    )]))
+    .await;
+
+    let mut first = Client::connect_forwarded(&relay.url(), "198.51.100.1").await;
+    let mut second = Client::connect_forwarded(&relay.url(), "198.51.100.2").await;
+    assert!(matches!(
+        try_register(&mut first).await,
+        ServerToClient::Welcome { .. }
+    ));
+    assert!(
+        matches!(
+            try_register(&mut second).await,
+            ServerToClient::Welcome { .. }
+        ),
+        "a second desk behind the same proxy must not share the first one's budget"
+    );
+
+    // The same client again is still limited: the header names who it is.
+    let mut again = Client::connect_forwarded(&relay.url(), "10.9.9.9, 198.51.100.1").await;
+    match try_register(&mut again).await {
+        ServerToClient::Error { code, .. } => assert_eq!(code, ErrorCode::RateLimited),
+        other => panic!("expected rate-limited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_untrusted_client_cannot_escape_its_budget_with_a_forged_forwarded_for() {
+    let relay = TestRelay::start_with(one_registration_per_address(Vec::new())).await;
+
+    let mut first = Client::connect_forwarded(&relay.url(), "198.51.100.1").await;
+    let mut second = Client::connect_forwarded(&relay.url(), "198.51.100.2").await;
+    assert!(matches!(
+        try_register(&mut first).await,
+        ServerToClient::Welcome { .. }
+    ));
+    match try_register(&mut second).await {
+        ServerToClient::Error { code, .. } => assert_eq!(code, ErrorCode::RateLimited),
+        other => panic!("a forged header bought a fresh budget: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_that_does_not_name_the_client_is_refused_with_400() {
+    let relay = TestRelay::start_with(one_registration_per_address(vec![IpAddr::V4(
+        Ipv4Addr::LOCALHOST,
+    )]))
+    .await;
+
+    let missing = timeout(DEADLINE, connect_async(relay.url()))
+        .await
+        .expect("the relay answered within the deadline");
+    let garbage = {
+        let mut request = relay.url().into_client_request().expect("a valid test URL");
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            "unknown".parse().expect("a header value"),
+        );
+        timeout(DEADLINE, connect_async(request))
+            .await
+            .expect("the relay answered within the deadline")
+    };
+
+    for outcome in [missing, garbage] {
+        match outcome {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status().as_u16(), 400);
+            }
+            Err(other) => panic!("expected an HTTP 400, got {other}"),
+            Ok(_) => panic!("the upgrade must be refused, not bucketed as the proxy"),
+        }
+    }
 }

@@ -1,6 +1,5 @@
 //! One connected client: read loop, write loop, and the teardown between them.
 
-use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +19,7 @@ use tokio::sync::Notify;
 use tokio::time::{interval_at, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
 
+use crate::client_addr::ClientAddr;
 use crate::config::sanitize_alias;
 use crate::registry::{ConnId, DeliveryError, IdUnavailable, Outbound, PeerHandle};
 use crate::server::Shared;
@@ -46,7 +46,7 @@ struct Identity {
 struct Conn {
     state: Shared,
     conn: ConnId,
-    ip: IpAddr,
+    client: ClientAddr,
     outbox: mpsc::Sender<Outbound>,
     handle: PeerHandle,
     last_seen: Arc<Mutex<Instant>>,
@@ -55,7 +55,7 @@ struct Conn {
     identity: Arc<Mutex<Option<PeerId>>>,
 }
 
-pub async fn run(socket: WebSocket, ip: IpAddr, state: Shared) {
+pub async fn run(socket: WebSocket, client: ClientAddr, state: Shared) {
     let conn = ConnId::next();
     let (outbox, inbox) = mpsc::channel(state.config.send_queue_depth.max(1));
     let evict = Arc::new(Notify::new());
@@ -64,7 +64,7 @@ pub async fn run(socket: WebSocket, ip: IpAddr, state: Shared) {
     let heartbeat = state.config.heartbeat.max(MIN_HEARTBEAT);
     let pong_timeout = state.config.pong_timeout;
 
-    debug!(%ip, "client connected");
+    debug!(ip = %client.ip, "client connected");
     let (sink, stream) = socket.split();
     let mut writer = Box::pin(write_loop(
         sink,
@@ -80,7 +80,7 @@ pub async fn run(socket: WebSocket, ip: IpAddr, state: Shared) {
         let ctx = Conn {
             state: Arc::clone(&state),
             conn,
-            ip,
+            client,
             outbox: outbox.clone(),
             handle: PeerHandle {
                 outbox: outbox.clone(),
@@ -186,7 +186,7 @@ async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
         let frame = match frame {
             Ok(frame) => frame,
             Err(err) => {
-                debug!(ip = %ctx.ip, error = %err, "read failed; closing");
+                debug!(ip = %ctx.client.ip, error = %err, "read failed; closing");
                 return;
             }
         };
@@ -216,7 +216,7 @@ async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
         // only fires if that cap is ever loosened.
         if payload.as_str().len() > MAX_SIGNALING_MESSAGE_BYTES {
             warn!(
-                ip = %ctx.ip,
+                ip = %ctx.client.ip,
                 bytes = payload.as_str().len(),
                 "oversized message; disconnecting"
             );
@@ -229,7 +229,11 @@ async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
             return;
         }
 
-        if !ctx.state.limiter.allow_message(ctx.ip, Instant::now()) {
+        if !ctx
+            .state
+            .limiter
+            .allow_message(ctx.client.key, Instant::now())
+        {
             if push(
                 &ctx,
                 protocol_error(ErrorCode::RateLimited, "slow down: too many messages"),
@@ -246,7 +250,7 @@ async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
             Err(err) => {
                 // The error text names the offending field, never its value:
                 // a malformed `offer` must not put SDP in the log.
-                debug!(ip = %ctx.ip, error = %err, "malformed message");
+                debug!(ip = %ctx.client.ip, error = %err, "malformed message");
                 if push(
                     &ctx,
                     protocol_error(ErrorCode::MalformedMessage, "could not parse that message"),
@@ -393,8 +397,12 @@ fn register(
             ),
         );
     }
-    if !ctx.state.limiter.allow_registration(ctx.ip, Instant::now()) {
-        warn!(ip = %ctx.ip, "registration rate limited");
+    if !ctx
+        .state
+        .limiter
+        .allow_registration(ctx.client.key, Instant::now())
+    {
+        warn!(ip = %ctx.client.ip, "registration rate limited");
         return push(
             ctx,
             protocol_error(
@@ -414,7 +422,7 @@ fn register(
     }
     if !token_matches(ctx.state.config.token.as_deref(), token) {
         // The offered token is never logged, only the fact that it was wrong.
-        warn!(ip = %ctx.ip, "registration refused: bad or missing token");
+        warn!(ip = %ctx.client.ip, "registration refused: bad or missing token");
         return push(
             ctx,
             protocol_error(ErrorCode::Unauthorized, "a valid token is required"),
@@ -442,7 +450,7 @@ fn register(
     *me = Some(Identity { id, alias });
     info!(
         peer = %id,
-        ip = %ctx.ip,
+        ip = %ctx.client.ip,
         clients = ctx.state.registry.client_count(),
         kept_id = preferred == Some(id),
         "peer registered"
@@ -556,7 +564,7 @@ fn push(ctx: &Conn, msg: ServerToClient) -> ControlFlow<()> {
     match ctx.outbox.try_send(Outbound::Message(msg)) {
         Ok(()) => ControlFlow::Continue(()),
         Err(mpsc::error::TrySendError::Full(_)) => {
-            warn!(ip = %ctx.ip, "client is not draining its queue; closing");
+            warn!(ip = %ctx.client.ip, "client is not draining its queue; closing");
             ControlFlow::Break(())
         }
         Err(mpsc::error::TrySendError::Closed(_)) => ControlFlow::Break(()),

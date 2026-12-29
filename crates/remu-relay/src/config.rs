@@ -22,6 +22,9 @@ pub struct RelayConfig {
     pub port: u16,
     /// Shared secret required in `register`, if the operator set one.
     pub token: Option<String>,
+    /// Reverse proxies whose `X-Forwarded-For` is believed. Empty means the
+    /// TCP peer is the client and the header is ignored, whoever sends it.
+    pub trusted_proxies: Vec<IpAddr>,
     /// Sustained registrations allowed per source IP, per minute. Zero
     /// disables the limiter.
     pub registrations_per_minute: f64,
@@ -49,6 +52,7 @@ impl Default for RelayConfig {
             host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 8765,
             token: None,
+            trusted_proxies: Vec::new(),
             registrations_per_minute: 30.0,
             registration_burst: 10,
             messages_per_second: 50.0,
