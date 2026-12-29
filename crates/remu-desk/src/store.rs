@@ -222,6 +222,16 @@ impl Store {
         self.save_settings_file()
     }
 
+    /// Remembers which desks have signed in with the unattended password. Only
+    /// the file, for the same reason.
+    pub fn remember_password_desks(&mut self, desks: Vec<PeerId>) -> Result<(), StoreError> {
+        if self.settings.password_desks == desks {
+            return Ok(());
+        }
+        self.settings.password_desks = desks;
+        self.save_settings_file()
+    }
+
     fn save_settings(&mut self) -> Result<(), StoreError> {
         for (key, value) in [
             (KEY_UNATTENDED, &self.settings.unattended_password),

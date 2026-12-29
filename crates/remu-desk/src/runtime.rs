@@ -18,6 +18,7 @@
 //! Frames move by channel and are *moved*, never shared, so no frame is ever
 //! behind a mutex on the hot path.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,19 +27,20 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use remu_proto::{
-    auth, ClientToServer, ControlMessage, DisplayInfo, DisplaySwitchError, HostPermissions,
-    InputEvent, PeerId, RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats,
-    Settings, TransferError,
+    auth, ClientToServer, ControlMessage, DeskSecret, DisplayInfo, DisplaySwitchError,
+    HostPermissions, IdStatus, InputEvent, PeerId, RejectReason, ServerToClient,
+    SessionDescription, SessionId, SessionStats, Settings, TransferError,
 };
 use remu_session::ice::{self, IceConfig, IceOffer};
 use remu_session::peer::{ConnState, PeerSession, Role, SessionEvent};
 use remu_session::transfer::{FileReceiver, FileSender};
-use remu_session::{DialError, RelayClient, RelayEvent, SessionError};
+use remu_session::{DialError, RelayClient, RelayEvent, RelayOptions, SessionError};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
 use crate::displays::{self, HostDisplays, InputTarget, SwitchDecision};
+use crate::guard::{self, Challenges, PasswordGuard};
 use crate::keyframes::{ForcedKeyframes, KeyframeRequests};
 use crate::state::{LinkStatus, TransferFailure, TransferPhase, TransferRow};
 use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Transfers};
@@ -54,6 +56,10 @@ const FRAME_QUEUE: usize = 2;
 /// [`crate::keyframes::REQUEST_INTERVAL`]; this only bounds how late a request
 /// can be.
 const KEYFRAME_TICK: Duration = Duration::from_millis(250);
+
+/// How long the prompt waits for the person at this desk. Until it is answered
+/// nobody else can be, so it cannot wait forever for someone who is not there.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many of each kind of droppable update may wait for the UI at once.
 /// See [`Emitter::send`]. Indexed by [`Shed`].
@@ -106,13 +112,31 @@ pub enum Command {
 pub enum Update {
     Link(LinkStatus),
     MyId(PeerId),
+    /// How the ID in the [`Update::MyId`] just before this one stands.
+    IdStanding {
+        relay: String,
+        id: PeerId,
+        /// `None` from a relay that keeps no IDs, or for a desk with no key.
+        status: Option<IdStatus>,
+        /// The ID this relay gave this desk before, when it is a different
+        /// one.
+        previous: Option<PeerId>,
+        /// Whether to ask this relay for this ID from now on.
+        remember: bool,
+    },
+    /// Another copy of this desk took its ID over. The engine has stopped
+    /// trying until it is told to reconnect.
+    IdInUseElsewhere,
+    /// The desks that have signed in here with the password, newest first,
+    /// after one more did.
+    PasswordDesks(Vec<PeerId>),
     Incoming {
         from: PeerId,
         alias: Option<String>,
         session_id: SessionId,
         authenticated: bool,
     },
-    IncomingWithdrawn,
+    IncomingWithdrawn(Withdrawn),
     SessionStarted {
         remote: PeerId,
         alias: Option<String>,
@@ -162,6 +186,17 @@ pub enum Update {
     ControlAsked,
 }
 
+/// Why an incoming prompt went away without an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdrawn {
+    /// The caller gave up.
+    HungUp,
+    /// Nobody here answered in time.
+    NoAnswer,
+    /// Another desk signed in with the password while the prompt was open.
+    SignedInOver,
+}
+
 impl std::fmt::Debug for Update {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -174,7 +209,15 @@ impl std::fmt::Debug for Update {
             } => {
                 write!(f, "Incoming(from={from}, authenticated={authenticated})")
             }
-            Update::IncomingWithdrawn => write!(f, "IncomingWithdrawn"),
+            Update::IdStanding {
+                id,
+                status,
+                previous,
+                ..
+            } => write!(f, "IdStanding({id}, {status:?}, previous={previous:?})"),
+            Update::IdInUseElsewhere => write!(f, "IdInUseElsewhere"),
+            Update::PasswordDesks(desks) => write!(f, "PasswordDesks({})", desks.len()),
+            Update::IncomingWithdrawn(why) => write!(f, "IncomingWithdrawn({why:?})"),
             Update::SessionStarted {
                 remote, controller, ..
             } => {
@@ -236,7 +279,10 @@ impl Update {
             Update::Link(_)
             | Update::MyId(_)
             | Update::Incoming { .. }
-            | Update::IncomingWithdrawn
+            | Update::IdStanding { .. }
+            | Update::IdInUseElsewhere
+            | Update::PasswordDesks(_)
+            | Update::IncomingWithdrawn(_)
             | Update::SessionStarted { .. }
             | Update::SessionEnded(_)
             | Update::Transfer(_)
@@ -332,7 +378,14 @@ impl std::fmt::Debug for Runtime {
 
 impl Runtime {
     /// Starts the engine and immediately connects to the configured relay.
-    pub fn start(settings: Settings, repaint: impl Fn() + Send + Sync + 'static) -> Self {
+    ///
+    /// `identity` is the key this desk's ID belongs to. Without one the relay
+    /// lends an ID for as long as the desk stays connected.
+    pub fn start(
+        settings: Settings,
+        identity: Option<Arc<DeskSecret>>,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (update_tx, update_rx) = crossbeam_channel::unbounded();
 
@@ -352,6 +405,7 @@ impl Runtime {
         let frames = Arc::new(FrameSlot::default());
         tokio.spawn(drive(
             settings,
+            identity,
             cmd_rx,
             emitter.clone(),
             Arc::clone(&frames),
@@ -712,16 +766,23 @@ struct Pending {
     alias: Option<String>,
     session_id: SessionId,
     sdp: SessionDescription,
+    /// When the prompt gives up on the person at this desk.
+    expires: tokio::time::Instant,
 }
 
 async fn drive(
     mut settings: Settings,
+    identity: Option<Arc<DeskSecret>>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     ui: Emitter,
     frames: Arc<FrameSlot>,
 ) {
-    let mut relay = connect_relay(&settings, &ui);
-    let mut relay_events = relay.events();
+    // Kept here and not read from the settings later: a saved draft may predate
+    // the ID a relay has given since.
+    let mut desk_ids = settings.desk_ids.clone();
+    let mut guard = PasswordGuard::new(settings.password_desks.clone());
+    let (mut relay, mut relay_events, mut relay_name) =
+        connect_relay(&settings, identity.clone(), &desk_ids, &ui);
     // A relay reconnect asked for while a session was up, done once it ends.
     let mut relay_reconnect_pending = false;
     // The last dial failure toasted, so a relay that stays down is announced
@@ -746,8 +807,8 @@ async fn drive(
     let (mut session_tx, mut session_rx) = mpsc::channel::<SessionEvent>(64);
     let mut active: Option<Active> = None;
     let mut pending: Option<Pending> = None;
-    // Nonce this host issued for an attempt in flight, single use.
-    let mut issued_nonce: Option<(SessionId, String)> = None;
+    // Nonces this host issued for attempts in flight, single use.
+    let mut challenges = Challenges::default();
     // Password the controller supplied, held until the challenge arrives.
     let mut outgoing_password: Option<(SessionId, PeerId, String)> = None;
     // Controller side: paces the keyframe requests made before the first
@@ -759,8 +820,8 @@ async fn drive(
         if relay_reconnect_pending && active.is_none() && pending.is_none() {
             relay_reconnect_pending = false;
             relay.shutdown();
-            relay = connect_relay(&settings, &ui);
-            relay_events = relay.events();
+            (relay, relay_events, relay_name) =
+                connect_relay(&settings, identity.clone(), &desk_ids, &ui);
         }
 
         tokio::select! {
@@ -780,8 +841,7 @@ async fn drive(
                             ui.toast(false, "The relay reconnects when this session ends");
                         } else {
                             relay.shutdown();
-                            relay = connect_relay(&settings, &ui);
-                            relay_events = relay.events();
+                            (relay, relay_events, relay_name) = connect_relay(&settings, identity.clone(), &desk_ids, &ui);
                         }
                     }
                     Command::ApplySettings(next) => {
@@ -795,8 +855,7 @@ async fn drive(
                                 ui.toast(false, "The new relay settings apply when this session ends");
                             } else {
                                 relay.shutdown();
-                                relay = connect_relay(&settings, &ui);
-                                relay_events = relay.events();
+                                (relay, relay_events, relay_name) = connect_relay(&settings, identity.clone(), &desk_ids, &ui);
                             }
                         }
                         // The protocol promises the controller hears about a
@@ -913,9 +972,23 @@ async fn drive(
             Some(event) = async { match relay_events.as_mut() { Some(rx) => rx.recv().await, None => None } } => {
                 match event {
                     RelayEvent::Connected => ui.send(Update::Link(LinkStatus::Connecting)),
-                    RelayEvent::Welcome { peer_id, .. } => {
+                    RelayEvent::Welcome { peer_id, status } => {
                         relay_problem = None;
                         ui.send(Update::MyId(peer_id));
+                        if let Some(relay) = relay_name.clone() {
+                            let previous = desk_ids.get(&relay).copied();
+                            let remember = worth_remembering(identity.is_some(), status, previous);
+                            if remember {
+                                desk_ids.insert(relay.clone(), peer_id);
+                            }
+                            ui.send(Update::IdStanding {
+                                relay,
+                                id: peer_id,
+                                status,
+                                previous: previous.filter(|id| *id != peer_id),
+                                remember,
+                            });
+                        }
                         ui.send(Update::Link(LinkStatus::Ready));
                     }
                     RelayEvent::Unreachable(err) => {
@@ -928,12 +1001,17 @@ async fn drive(
                     RelayEvent::Disconnected { reason } => {
                         ui.send(Update::Link(LinkStatus::Failed(reason)));
                     }
-                    RelayEvent::Replaced => {}
+                    RelayEvent::Replaced => {
+                        ui.send(Update::IdInUseElsewhere);
+                        ui.send(Update::Link(LinkStatus::Failed(
+                            "This desk is in use by another running copy of Remu".into(),
+                        )));
+                    }
                     RelayEvent::Error { message } => ui.toast(true, message),
                     RelayEvent::Message(msg) => {
                         handle_relay_message(
                             msg, &settings, &relay, &ui, &frames, &session_tx, &capture_tx,
-                            &mut active, &mut pending, &mut issued_nonce, &mut outgoing_password,
+                            &mut active, &mut pending, &mut challenges, &mut guard, &mut outgoing_password,
                         ).await;
                     }
                 }
@@ -1014,6 +1092,14 @@ async fn drive(
                         // cannot be mistaken for the next one's.
                         (session_tx, session_rx) = mpsc::channel(64);
                     }
+                }
+            }
+
+            _ = prompt_expiry(pending.as_ref()), if pending.is_some() => {
+                if let Some(p) = pending.take() {
+                    refuse(&relay, p.from, p.session_id, RejectReason::Timeout, None);
+                    ui.send(Update::IncomingWithdrawn(Withdrawn::NoAnswer));
+                    ui.send(Update::Link(LinkStatus::Ready));
                 }
             }
 
@@ -1136,13 +1222,109 @@ fn is_new_relay_problem(last: &mut Option<DialError>, err: DialError) -> bool {
     true
 }
 
-fn connect_relay(settings: &Settings, ui: &Emitter) -> RelayClient {
+/// The connection, its events, and the relay's name in [`Settings::desk_ids`].
+fn connect_relay(
+    settings: &Settings,
+    identity: Option<Arc<DeskSecret>>,
+    desk_ids: &BTreeMap<String, PeerId>,
+    ui: &Emitter,
+) -> (
+    RelayClient,
+    Option<mpsc::UnboundedReceiver<RelayEvent>>,
+    Option<String>,
+) {
     ui.send(Update::Link(LinkStatus::Connecting));
-    RelayClient::connect(
-        settings.effective_relay_url(),
+    let url = settings.effective_relay_url();
+    let name = remu_session::audience(url);
+    let relay = RelayClient::connect_with(
+        url,
         Some(settings.alias.clone()).filter(|a| !a.trim().is_empty()),
         settings.relay_token_to_send().map(str::to_owned),
+        RelayOptions {
+            identity,
+            preferred_id: name.as_ref().and_then(|name| desk_ids.get(name)).copied(),
+            ..RelayOptions::default()
+        },
+    );
+    let events = relay.events();
+    (relay, events, name)
+}
+
+/// Whether the ID a relay just gave this desk is the one to ask it for from
+/// now on. `previous` is the one asked for so far.
+///
+/// An ID that is only borrowed must not push out one that may still be this
+/// desk's own: with its key unreadable today, the desk wants its real number
+/// back the day the key reads again.
+fn worth_remembering(has_key: bool, status: Option<IdStatus>, previous: Option<PeerId>) -> bool {
+    match status {
+        Some(IdStatus::Temporary | IdStatus::Unknown) => previous.is_none(),
+        Some(IdStatus::Kept | IdStatus::New | IdStatus::Reassigned) => true,
+        // A relay that keeps no IDs: the latest is the only one it knows.
+        None => has_key || previous.is_none(),
+    }
+}
+
+/// Resolves when the prompt has waited long enough.
+async fn prompt_expiry(pending: Option<&Pending>) {
+    match pending {
+        Some(p) => tokio::time::sleep_until(p.expires).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn refuse(
+    relay: &RelayClient,
+    to: PeerId,
+    session_id: SessionId,
+    reason: RejectReason,
+    detail: Option<String>,
+) {
+    relay.send(ClientToServer::Reject {
+        to,
+        session_id,
+        reason,
+        detail,
+    });
+}
+
+/// What a caller who has to wait is told.
+fn too_many_passwords(wait: Duration) -> String {
+    format!(
+        "Too many wrong passwords. Try again in {}.",
+        guard::in_words(wait)
     )
+}
+
+/// Why the other desk said no, in a sentence for the caller.
+///
+/// A password refusal is put in this desk's words when the host gave none; the
+/// rest keep the host's own `detail`, which is the part only it knows.
+fn refusal_text(reason: RejectReason, detail: Option<String>) -> String {
+    let own = match reason {
+        RejectReason::BadPassword => "The password was not accepted.",
+        RejectReason::RateLimited => "Too many attempts. Wait a few minutes and try again.",
+        RejectReason::Declined => "The person there declined.",
+        RejectReason::Busy => "That desk is busy.",
+        RejectReason::PeerOffline => "That desk is offline, or the ID is wrong.",
+        RejectReason::Timeout => "Nobody answered at that desk.",
+        RejectReason::CaptureFailed => "That desk could not share its screen.",
+        RejectReason::Cancelled => "The call was cancelled.",
+        RejectReason::ProtocolMismatch => "That desk runs a different version of Remu.",
+        RejectReason::Other | RejectReason::Unknown => "The other desk refused.",
+    };
+    match detail {
+        None => own.to_owned(),
+        Some(detail)
+            if matches!(
+                reason,
+                RejectReason::BadPassword | RejectReason::RateLimited
+            ) =>
+        {
+            detail
+        }
+        Some(detail) => format!("{own} {detail}"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1156,7 +1338,8 @@ async fn handle_relay_message(
     capture_tx: &mpsc::UnboundedSender<(SessionId, CaptureEvent)>,
     active: &mut Option<Active>,
     pending: &mut Option<Pending>,
-    issued_nonce: &mut Option<(SessionId, String)>,
+    challenges: &mut Challenges,
+    guard: &mut PasswordGuard,
     outgoing_password: &mut Option<(SessionId, PeerId, String)>,
 ) {
     match msg {
@@ -1164,18 +1347,20 @@ async fn handle_relay_message(
         ServerToClient::Connect {
             from, session_id, ..
         } => {
-            if active.is_some() || pending.is_some() {
-                relay.send(ClientToServer::Reject {
-                    to: from,
-                    session_id,
-                    reason: RejectReason::Busy,
-                    detail: None,
-                });
+            // An open prompt turns callers away, except where a password could
+            // let one in: a prompt nobody is there to answer must not keep the
+            // owner out.
+            if active.is_some() || (pending.is_some() && !settings.unattended_enabled()) {
+                refuse(relay, from, session_id, RejectReason::Busy, None);
                 return;
             }
-            ui.send(Update::ControlAsked);
-            let nonce = auth::generate_nonce();
-            *issued_nonce = Some((session_id, nonce.clone()));
+            // A caller who has to wait before trying the password again is told so
+            // when it offers one, not here: it may be about to ask the person
+            // instead, and guessers must not be able to close that way in.
+            if pending.is_none() {
+                ui.send(Update::ControlAsked);
+            }
+            let nonce = challenges.issue(from, session_id, Instant::now());
             relay.send(ClientToServer::Challenge {
                 to: from,
                 session_id,
@@ -1190,34 +1375,58 @@ async fn handle_relay_message(
             sdp,
             auth: proof,
         } => {
-            // The nonce is single use: taking it here means a replayed offer
-            // carrying the same proof finds nothing to check against.
-            let nonce = match issued_nonce.take() {
-                Some((id, nonce)) if id == session_id => nonce,
-                _ => {
-                    relay.send(ClientToServer::Reject {
-                        to: from,
-                        session_id,
-                        reason: RejectReason::Other,
-                        detail: Some("no challenge is outstanding".into()),
-                    });
+            let Some(nonce) = challenges.take(from, session_id, Instant::now()) else {
+                let detail = Some("no challenge is outstanding".into());
+                refuse(relay, from, session_id, RejectReason::Other, detail);
+                return;
+            };
+            // Somebody else's attempt may have become a session meanwhile.
+            if active.is_some() {
+                refuse(relay, from, session_id, RejectReason::Busy, None);
+                return;
+            }
+
+            let checked = check_password(
+                guard,
+                settings,
+                from,
+                &nonce,
+                proof.as_deref(),
+                Instant::now(),
+            );
+            let authenticated = match checked {
+                Password::Right => {
+                    ui.send(Update::PasswordDesks(guard.known().to_vec()));
+                    true
+                }
+                Password::NotOffered => false,
+                // Not turned into a prompt: that would show the person here a
+                // question for every guess, and the guesser that it was wrong.
+                Password::Refused { reason, detail } => {
+                    tracing::warn!(%from, "refused an unattended password");
+                    refuse(relay, from, session_id, reason, Some(detail));
                     return;
                 }
             };
 
-            let authenticated = settings.unattended_enabled()
-                && proof
-                    .as_deref()
-                    .is_some_and(|p| auth::verify(&settings.unattended_password, &nonce, p));
-
             let auto =
                 authenticated || matches!(settings.accept_policy, remu_proto::AcceptPolicy::Always);
+            if let Some(open) = pending.take() {
+                if !auto {
+                    *pending = Some(open);
+                    refuse(relay, from, session_id, RejectReason::Busy, None);
+                    return;
+                }
+                refuse(relay, open.from, open.session_id, RejectReason::Busy, None);
+                ui.send(Update::IncomingWithdrawn(Withdrawn::SignedInOver));
+            }
 
             let waiting = Pending {
                 from,
                 alias: from_alias.clone(),
                 session_id,
                 sdp,
+                expires: tokio::time::Instant::now() + PROMPT_TIMEOUT,
             };
             if auto {
                 match begin_host(&waiting, settings, session_tx, capture_tx, relay).await {
@@ -1354,10 +1563,7 @@ async fn handle_relay_message(
                     stop_session(&a).await;
                 }
             }
-            let text = match detail {
-                Some(d) => format!("{reason:?}: {d}"),
-                None => format!("{reason:?}"),
-            };
+            let text = refusal_text(reason, detail);
             ui.toast(true, format!("Connection refused — {text}"));
             ui.send(Update::SessionEnded(text));
             ui.send(Update::Link(LinkStatus::Ready));
@@ -1379,7 +1585,7 @@ async fn handle_relay_message(
             }
             if ends.incoming {
                 *pending = None;
-                ui.send(Update::IncomingWithdrawn);
+                ui.send(Update::IncomingWithdrawn(Withdrawn::HungUp));
             }
             if ends.active {
                 if let Some(a) = active.take() {
@@ -1396,6 +1602,63 @@ async fn handle_relay_message(
         | ServerToClient::IceServers { .. }
         | ServerToClient::Unknown
         | ServerToClient::Pong => {}
+    }
+}
+
+/// Whether the unattended password is what lets a caller in without asking.
+/// Under `Always` everyone is let in, so there is nothing to guess.
+fn password_decides(settings: &Settings) -> bool {
+    settings.unattended_enabled()
+        && !matches!(settings.accept_policy, remu_proto::AcceptPolicy::Always)
+}
+
+/// What became of the password proof in an offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Password {
+    Right,
+    /// There was none, or it decides nothing here.
+    NotOffered,
+    Refused {
+        reason: RejectReason,
+        detail: String,
+    },
+}
+
+/// Checks the proof in an offer against the unattended password, within the
+/// limits on wrong ones.
+fn check_password(
+    guard: &mut PasswordGuard,
+    settings: &Settings,
+    from: PeerId,
+    nonce: &str,
+    proof: Option<&str>,
+    now: Instant,
+) -> Password {
+    let Some(proof) = proof.filter(|_| settings.unattended_enabled()) else {
+        return Password::NotOffered;
+    };
+    let limited = password_decides(settings);
+    // Before the proof is looked at, so that what comes back during a wait says
+    // nothing about whether the guess was right.
+    if let Some(wait) = guard.wait(from, now).filter(|_| limited) {
+        return Password::Refused {
+            reason: RejectReason::RateLimited,
+            detail: too_many_passwords(wait),
+        };
+    }
+    if auth::verify(&settings.unattended_password, nonce, proof) {
+        guard.right(from);
+        return Password::Right;
+    }
+    if !limited {
+        return Password::NotOffered;
+    }
+    Password::Refused {
+        reason: RejectReason::BadPassword,
+        detail: match guard.wrong(from, now) {
+            Some(wait) => format!("The password is not right. {}", too_many_passwords(wait)),
+            None => "The password is not right.".to_owned(),
+        },
     }
 }
 
@@ -2774,8 +3037,8 @@ async fn stop_session(active: &Active) {
 /// Whether a settings change touches what this desk registers with the relay.
 ///
 /// Only these three: everything else in [`Settings`] is read live by the
-/// engine and needs no reconnect, and a reconnect is not free — it hands out a
-/// fresh desk ID and, under a session, ends it.
+/// engine and needs no reconnect, and a reconnect is not free — under a
+/// session, it ends it.
 fn relay_identity_changed(before: &Settings, after: &Settings) -> bool {
     before.relay_url != after.relay_url
         || before.relay_token != after.relay_token
@@ -3493,5 +3756,102 @@ mod tests {
         for (raw, want) in [(1921u32, 1920u32), (1080, 1080), (1, 0), (0, 0)] {
             assert_eq!(raw & !1, want);
         }
+    }
+
+    fn guarded_settings() -> Settings {
+        Settings {
+            accept_policy: remu_proto::AcceptPolicy::PasswordOrPrompt,
+            unattended_password: "correct horse".into(),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_right_password_is_refused_unread_while_its_caller_has_to_wait() {
+        let settings = guarded_settings();
+        let mut guard = PasswordGuard::new(Vec::new());
+        let now = Instant::now();
+        let from = peer_id(123_456_789);
+        let nonce = auth::generate_nonce();
+        let right = auth::challenge_response("correct horse", &nonce);
+        let wrong = auth::challenge_response("battery staple", &nonce);
+
+        for _ in 0..5 {
+            assert!(matches!(
+                check_password(&mut guard, &settings, from, &nonce, Some(&wrong), now),
+                Password::Refused {
+                    reason: RejectReason::BadPassword,
+                    ..
+                }
+            ));
+        }
+        match check_password(&mut guard, &settings, from, &nonce, Some(&right), now) {
+            Password::Refused {
+                reason: RejectReason::RateLimited,
+                detail,
+            } => assert_eq!(detail, "Too many wrong passwords. Try again in 60 seconds."),
+            other => panic!("expected a wait, got {other:?}"),
+        }
+        let later = now + Duration::from_secs(60);
+        assert_eq!(
+            check_password(&mut guard, &settings, from, &nonce, Some(&right), later),
+            Password::Right
+        );
+        assert_eq!(guard.known(), [from]);
+    }
+
+    #[test]
+    fn a_proof_decides_nothing_where_the_policy_does_not_ask_for_one() {
+        let from = peer_id(123_456_789);
+        let mut guard = PasswordGuard::new(Vec::new());
+        let mut check = |settings: &Settings, proof: Option<&str>| {
+            check_password(&mut guard, settings, from, "00", proof, Instant::now())
+        };
+        assert_eq!(check(&guarded_settings(), None), Password::NotOffered);
+        let prompt = Settings {
+            accept_policy: remu_proto::AcceptPolicy::Prompt,
+            ..guarded_settings()
+        };
+        let always = Settings {
+            accept_policy: remu_proto::AcceptPolicy::Always,
+            ..guarded_settings()
+        };
+        for _ in 0..10 {
+            assert_eq!(check(&prompt, Some("00")), Password::NotOffered);
+            assert_eq!(check(&always, Some("00")), Password::NotOffered);
+        }
+    }
+
+    #[test]
+    fn a_borrowed_id_never_pushes_out_the_one_that_may_be_this_desks_own() {
+        let own = Some(peer_id(123_456_789));
+        assert!(worth_remembering(true, Some(IdStatus::Kept), own));
+        assert!(worth_remembering(true, Some(IdStatus::Reassigned), own));
+        assert!(!worth_remembering(true, Some(IdStatus::Temporary), own));
+        assert!(
+            !worth_remembering(false, None, own),
+            "the key could not be read today"
+        );
+        assert!(worth_remembering(true, None, own), "a relay without keys");
+        assert!(worth_remembering(false, None, None));
+    }
+
+    #[test]
+    fn a_refusal_reads_as_a_sentence_and_keeps_what_the_host_said() {
+        assert_eq!(
+            refusal_text(RejectReason::PeerOffline, None),
+            "That desk is offline, or the ID is wrong."
+        );
+        assert_eq!(
+            refusal_text(
+                RejectReason::RateLimited,
+                Some(too_many_passwords(Duration::from_secs(240)))
+            ),
+            "Too many wrong passwords. Try again in 4 minutes."
+        );
+        assert_eq!(
+            refusal_text(RejectReason::CaptureFailed, Some("No display.".into())),
+            "That desk could not share its screen. No display."
+        );
     }
 }

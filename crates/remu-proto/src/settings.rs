@@ -29,7 +29,7 @@ pub enum AcceptPolicy {
     #[default]
     Prompt,
     /// Accept without a prompt when the controller proves the unattended
-    /// password; still prompt when it does not.
+    /// password; prompt when it offers none. A wrong one is refused.
     PasswordOrPrompt,
     /// Accept anything. Only sensible on a machine meant to be openly reachable.
     Always,

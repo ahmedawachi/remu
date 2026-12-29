@@ -33,6 +33,14 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
                  beside the settings.",
             );
         }
+        if let Some(notice) = state.desk_id.notice() {
+            ui.label(
+                egui::RichText::new(notice.short)
+                    .size(text::SECTION)
+                    .color(palette.warning),
+            )
+            .on_hover_text(notice.detail);
+        }
         if crate::mac_setup::reminder_visible(&state.permissions, &state.mac_setup) {
             // What is left of the setup card after "Not now": small, but one
             // click from bringing it back.
@@ -78,6 +86,19 @@ mod tests {
             egui::__run_test_ui(|ui| show(ui, &state, &mut out));
             assert!(out.is_empty(), "drawing alone asks for nothing");
         }
+    }
+
+    #[test]
+    fn a_desk_that_could_not_read_its_identity_says_so() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut state = AppState::default();
+        state.desk_id.key = crate::vault::KeyStatus::Unreadable("denied".into());
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1180.0, 28.0))
+            .build_ui(|ui| show(ui, &state, &mut Vec::new()));
+        harness.run();
+        harness.get_by_label("Temporary ID");
     }
 
     #[test]

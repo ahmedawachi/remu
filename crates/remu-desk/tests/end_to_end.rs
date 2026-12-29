@@ -61,6 +61,11 @@ fn wait_for<T>(
     }
 }
 
+/// Each engine is a desk of its own.
+fn a_key() -> Option<std::sync::Arc<remu_proto::DeskSecret>> {
+    Some(std::sync::Arc::new(remu_proto::DeskSecret::generate()))
+}
+
 fn settings_for(url: &str, alias: &str, downloads: &Path) -> Settings {
     Settings {
         relay_url: url.to_owned(),
@@ -123,9 +128,14 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
     let host_downloads = tempfile::tempdir().expect("the host's download folder");
     let controller_downloads = tempfile::tempdir().expect("the controller's download folder");
     let outbox = tempfile::tempdir().expect("files to send");
-    let host = Runtime::start(settings_for(&url, "host", host_downloads.path()), || {});
+    let host = Runtime::start(
+        settings_for(&url, "host", host_downloads.path()),
+        a_key(),
+        || {},
+    );
     let controller = Runtime::start(
         settings_for(&url, "controller", controller_downloads.path()),
+        a_key(),
         || {},
     );
 
