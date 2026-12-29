@@ -295,6 +295,18 @@ fn handle(ctx: &Conn, me: &mut Option<Identity>, msg: ClientToServer) -> Control
 
     match &msg {
         ClientToServer::Ping => return push(ctx, ServerToClient::Pong),
+        // This relay has no ICE servers to offer yet; saying so with empty
+        // lists lets the desk tell "none" from "not answered".
+        ClientToServer::IceServers => {
+            return push(
+                ctx,
+                ServerToClient::IceServers {
+                    stun: Vec::new(),
+                    turn: Vec::new(),
+                    ttl_seconds: 0,
+                },
+            )
+        }
         ClientToServer::Lookup { peer_id } => {
             let found = ctx.state.registry.lookup(*peer_id);
             return push(
@@ -506,9 +518,10 @@ fn for_peer(msg: ClientToServer, from: PeerId, alias: Option<String>) -> Option<
             detail,
         },
         ClientToServer::Bye { session_id, .. } => ServerToClient::Bye { from, session_id },
-        ClientToServer::Register { .. } | ClientToServer::Lookup { .. } | ClientToServer::Ping => {
-            return None
-        }
+        ClientToServer::Register { .. }
+        | ClientToServer::Lookup { .. }
+        | ClientToServer::IceServers
+        | ClientToServer::Ping => return None,
     })
 }
 
@@ -523,6 +536,7 @@ fn kind(msg: &ClientToServer) -> &'static str {
         ClientToServer::Ice { .. } => "ice",
         ClientToServer::Reject { .. } => "reject",
         ClientToServer::Bye { .. } => "bye",
+        ClientToServer::IceServers => "ice-servers",
         ClientToServer::Ping => "ping",
     }
 }

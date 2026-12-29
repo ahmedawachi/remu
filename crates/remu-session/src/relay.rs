@@ -303,6 +303,13 @@ impl Driver {
             }
         };
 
+        if msg == ServerToClient::Unknown {
+            // A newer relay's message type. Nothing here can act on it, and it
+            // is not an error: that is what the fallback exists for.
+            tracing::debug!("ignoring a relay message of a type this client does not know");
+            return;
+        }
+
         if let ServerToClient::Welcome {
             peer_id, protocol, ..
         } = &msg
@@ -385,7 +392,9 @@ mod tests {
     fn a_welcome_records_the_peer_id_and_is_announced_twice() {
         let (mut driver, mut events) = driver();
         driver.on_text(
-            r#"{"type":"welcome","peerId":"123456789","protocol":1,"server":"remu-relay/0.1.0"}"#,
+            &format!(
+                r#"{{"type":"welcome","peerId":"123456789","protocol":{PROTOCOL_VERSION},"server":"remu-relay/0.1.0"}}"#
+            ),
         );
 
         assert_eq!(driver.peer_id.load(Ordering::Relaxed), 123_456_789);
@@ -414,7 +423,10 @@ mod tests {
         match &seen[0] {
             RelayEvent::Error { message } => {
                 assert!(message.contains("v99"), "unhelpful message: {message}");
-                assert!(message.contains("v1"), "unhelpful message: {message}");
+                assert!(
+                    message.contains(&format!("v{PROTOCOL_VERSION}")),
+                    "unhelpful message: {message}"
+                );
             }
             other => panic!("expected an error first, got {other:?}"),
         }
@@ -470,6 +482,16 @@ mod tests {
             RelayEvent::Error { message } => assert!(message.contains("over the")),
             other => panic!("expected a size error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_message_of_an_unknown_type_is_ignored_without_an_error() {
+        let (mut driver, mut events) = driver();
+        driver.on_text(r#"{"type":"peer-gone","from":"222222222","sessionId":"x"}"#);
+        driver.on_text(r#"{"type":"pong"}"#);
+
+        let seen = drain(&mut events);
+        assert_eq!(seen, vec![RelayEvent::Message(ServerToClient::Pong)]);
     }
 
     #[test]

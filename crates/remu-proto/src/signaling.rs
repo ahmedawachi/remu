@@ -81,6 +81,9 @@ pub enum RejectReason {
     ProtocolMismatch,
     /// Something else; see the accompanying `detail`.
     Other,
+    /// A reason from a newer peer. Shown with the sender's own `detail`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Machine-readable failures reported by the relay itself.
@@ -96,6 +99,24 @@ pub enum ErrorCode {
     MessageTooLarge,
     IdUnavailable,
     PeerOffline,
+    /// A code from a newer relay. Shown with the relay's own `message`.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One TURN server and the short-lived credential the relay minted for it.
+///
+/// The credential is a coturn REST credential: `username` is
+/// `"<unix expiry>:<label>"` and `credential` is
+/// `base64(HMAC-SHA1(secret, username))`. The desk never sees the secret, and
+/// the label is not the desk's ID, because the username travels in clear in
+/// every STUN message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnServer {
+    pub urls: Vec<String>,
+    pub username: String,
+    pub credential: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +187,8 @@ pub enum ClientToServer {
         to: PeerId,
         session_id: SessionId,
     },
+    /// Asks for a fresh `ice-servers`. Answered only to a registered desk.
+    IceServers,
     Ping,
 }
 
@@ -240,6 +263,25 @@ pub enum ServerToClient {
         message: String,
     },
     Pong,
+    /// ICE servers this relay offers the desk. Sent once after `welcome` and
+    /// in answer to a request. Both lists may be empty: a relay with no TURN
+    /// configured says so by sending the message with nothing in it, so the
+    /// desk can tell "none" from "not yet".
+    #[serde(rename_all = "camelCase")]
+    IceServers {
+        #[serde(default)]
+        stun: Vec<String>,
+        #[serde(default)]
+        turn: Vec<TurnServer>,
+        /// Seconds the TURN credentials stay valid for *new* allocations; an
+        /// allocation made in time outlives them. 0 when there is no TURN.
+        #[serde(default)]
+        ttl_seconds: u32,
+    },
+    /// A message type from a newer relay. Ignored, so the next addition to
+    /// this enum does not need another protocol bump.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ClientToServer {
@@ -259,6 +301,7 @@ impl ClientToServer {
             | ClientToServer::Bye { to, .. } => Some(*to),
             ClientToServer::Register { .. }
             | ClientToServer::Lookup { .. }
+            | ClientToServer::IceServers
             | ClientToServer::Ping => None,
         }
     }
@@ -275,6 +318,7 @@ impl ClientToServer {
             | ClientToServer::Bye { session_id, .. } => Some(*session_id),
             ClientToServer::Register { .. }
             | ClientToServer::Lookup { .. }
+            | ClientToServer::IceServers
             | ClientToServer::Ping => None,
         }
     }
@@ -382,6 +426,7 @@ mod tests {
                 token: None,
             },
             ClientToServer::Lookup { peer_id: to },
+            ClientToServer::IceServers,
             ClientToServer::Ping,
         ];
         for msg in &local {
@@ -418,6 +463,7 @@ mod tests {
             RejectReason::Cancelled,
             RejectReason::ProtocolMismatch,
             RejectReason::Other,
+            RejectReason::Unknown,
         ] {
             let json = serde_json::to_string(&reason).unwrap();
             assert_eq!(serde_json::from_str::<RejectReason>(&json).unwrap(), reason);
@@ -428,5 +474,107 @@ mod tests {
     fn rejects_an_unknown_message_type() {
         let err = serde_json::from_str::<ClientToServer>(r#"{"type":"shutdown"}"#);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn a_server_message_of_an_unknown_type_decodes_as_unknown_instead_of_failing() {
+        let bare = serde_json::from_str::<ServerToClient>(r#"{"type":"shutdown"}"#).unwrap();
+        assert_eq!(bare, ServerToClient::Unknown);
+        // A newer message carries fields of its own; they must not turn the
+        // fallback back into a parse error.
+        let with_fields = serde_json::from_str::<ServerToClient>(
+            r#"{"type":"peer-gone","from":"123456789","sessionId":"x","extra":{"a":[1,2]}}"#,
+        )
+        .unwrap();
+        assert_eq!(with_fields, ServerToClient::Unknown);
+    }
+
+    #[test]
+    fn a_server_message_with_no_type_is_still_an_error() {
+        assert!(serde_json::from_str::<ServerToClient>(r#"{"peerId":"123456789"}"#).is_err());
+        assert!(serde_json::from_str::<ServerToClient>(r#"{"type":7}"#).is_err());
+    }
+
+    #[test]
+    fn a_reject_reason_or_error_code_from_a_newer_peer_decodes_as_unknown() {
+        let reject = serde_json::from_str::<ServerToClient>(
+            r#"{"type":"reject","from":"123456789","sessionId":"00000000-0000-4000-8000-000000000000","reason":"two-factor-required","detail":"enter the code"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            reject,
+            ServerToClient::Reject { reason: RejectReason::Unknown, detail: Some(d), .. } if d == "enter the code"
+        ));
+
+        let error = serde_json::from_str::<ServerToClient>(
+            r#"{"type":"error","code":"quota-exceeded","message":"later"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            error,
+            ServerToClient::Error {
+                code: ErrorCode::Unknown,
+                message: "later".into()
+            }
+        );
+    }
+
+    #[test]
+    fn ice_servers_carry_stun_turn_and_a_lifetime_in_camel_case() {
+        let msg = ServerToClient::IceServers {
+            stun: vec!["stun:remu.guardyn.dev:3478".into()],
+            turn: vec![TurnServer {
+                urls: vec!["turn:remu.guardyn.dev:3478?transport=udp".into()],
+                username: "1798675200:5f0c9a1e7b3d2a48".into(),
+                credential: "q0Zt5nXcX0o9a8mM1l8v1J2x3yE=".into(),
+            }],
+            ttl_seconds: 43_200,
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["type"], "ice-servers");
+        assert_eq!(json["stun"][0], "stun:remu.guardyn.dev:3478");
+        assert_eq!(
+            json["turn"][0]["urls"][0],
+            "turn:remu.guardyn.dev:3478?transport=udp"
+        );
+        assert_eq!(json["turn"][0]["username"], "1798675200:5f0c9a1e7b3d2a48");
+        assert_eq!(
+            json["turn"][0]["credential"],
+            "q0Zt5nXcX0o9a8mM1l8v1J2x3yE="
+        );
+        assert_eq!(json["ttlSeconds"], 43_200);
+        let back: ServerToClient = serde_json::from_value(json).unwrap();
+        assert_eq!(back, msg);
+    }
+
+    #[test]
+    fn ice_servers_with_nothing_in_them_decode_as_empty_lists_not_an_error() {
+        let msg = serde_json::from_str::<ServerToClient>(r#"{"type":"ice-servers"}"#).unwrap();
+        assert_eq!(
+            msg,
+            ServerToClient::IceServers {
+                stun: Vec::new(),
+                turn: Vec::new(),
+                ttl_seconds: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_turn_server_missing_its_credential_is_refused() {
+        let err = serde_json::from_str::<ServerToClient>(
+            r#"{"type":"ice-servers","turn":[{"urls":["turn:a:3478"],"username":"1:x"}]}"#,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn the_ice_servers_request_is_a_bare_type_tag() {
+        let json = serde_json::to_string(&ClientToServer::IceServers).unwrap();
+        assert_eq!(json, r#"{"type":"ice-servers"}"#);
+        assert_eq!(
+            serde_json::from_str::<ClientToServer>(&json).unwrap(),
+            ClientToServer::IceServers
+        );
     }
 }
