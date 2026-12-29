@@ -19,7 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Ubuntu pinned, not ubuntu-latest: 26.04's PipeWire headers changed
+        # spa_pod_builder into a type the pipewire crate scap 0.0.8 depends on
+        # (libspa 0.8) can no longer compile against. The release build is
+        # pinned to 24.04 for glibc reasons already; CI checks the same base.
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
