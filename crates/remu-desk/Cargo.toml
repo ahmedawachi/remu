@@ -29,6 +29,7 @@ directories = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
+sha2 = { workspace = true }
 arboard = { workspace = true }
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store"] }
 
@@ -49,5 +50,4 @@ tracing-subscriber = { workspace = true }
 tempfile = "3"
 async-trait = "0.1"
 parking_lot = { workspace = true }
-sha2 = { workspace = true }
 egui_kittest = { version = "0.35.0", features = ["snapshot", "wgpu"] }

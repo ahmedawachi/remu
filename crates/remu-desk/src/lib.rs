@@ -9,5 +9,6 @@ pub mod state;
 pub mod store;
 pub mod theme;
 pub mod transfers;
+pub mod vault;
 pub mod views;
 pub mod widgets;
