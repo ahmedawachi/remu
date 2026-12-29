@@ -9,7 +9,7 @@ run.
 **No account. No service in the middle. No Electron.**
 
 [![ci](https://github.com/ahmedawachi/remu/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmedawachi/remu/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-465%20passing-34c878)](#tests)
+[![tests](https://img.shields.io/badge/tests-797%20passing-34c878)](#tests)
 [![platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2f7bff)](#platform-notes)
 [![rust](https://img.shields.io/badge/rust-1.85%2B-2f7bff?logo=rust&logoColor=white)](#requirements)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-2f7bff)](#license)
@@ -75,7 +75,7 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 
 | | Component | State |
 |---|---|---|
-| ✅ | **Relay server** | IDs, SDP/ICE forwarding, rate limits that work behind a proxy, connection caps, token auth, TURN credentials, `/healthz`. 34 end-to-end tests over real WebSockets. |
+| ✅ | **Relay server** | IDs, SDP/ICE forwarding, rate limits that work behind a proxy, connection caps, token auth, TURN credentials, IDs bound to desk keys and kept on disk, `/healthz`. 45 end-to-end tests over real WebSockets. |
 | ✅ | **Protocol** | Signalling, control and bulk framing, replay-resistant unattended auth. |
 | ✅ | **Screen capture** | ScreenCaptureKit / WGC / PipeWire. |
 | ✅ | **H.264 codec** | Encode, decode, BT.601 conversion. |
@@ -152,7 +152,9 @@ Two binaries land in `target/release`:
 
 A fresh install connects through Remu's public relay, `wss://remu.guardyn.dev`, with nothing to
 set up; to use your own, enter its address under **Settings → Connection**. Your desk ID appears
-top-right, click to copy.
+top-right, click to copy. It belongs to a key kept in your system's secret store, so it stays the same
+across restarts and no other desk can take it. On your own relay, give it a `--data-dir` so that holds
+when the relay restarts too.
 Type the other machine's ID into **Remote Desk** and press Connect; a prompt appears on the far
 side unless they have set an unattended password and you supplied it.
 
@@ -306,11 +308,11 @@ head-of-line blocked every mouse move behind it).
 ## Tests
 
 ```bash
-./scripts/check.sh              # format, lints, 465 tests, release build
+./scripts/check.sh              # format, lints, 797 tests, release build
 ./scripts/check.sh --hardware   # also the 10 tests needing a real display, keyboard or clipboard
 ```
 
-465 tests, and the interesting ones are not unit tests of getters:
+797 tests, and the interesting ones are not unit tests of getters:
 
 - **One real session, end to end**, under `--hardware`: two engines, a real relay on an ephemeral
   port, real WebRTC, real capture, real H.264 — asserting a decoded frame arrives, that the stream
@@ -319,8 +321,9 @@ head-of-line blocked every mouse move behind it).
   peer.
   It is the only test that can catch the layers disagreeing.
 
-- **34 relay integration tests** drive a real server on an ephemeral port with real WebSocket
-  clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, token auth,
+- **45 relay integration tests** drive a real server on an ephemeral port with real WebSocket
+  clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, attempts to steal an ID, a relay
+  restart, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
 - **10 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching
   to the window bottom, the ID chip clipped against the frame — passed every assertion we had and
