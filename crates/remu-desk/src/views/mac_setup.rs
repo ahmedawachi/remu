@@ -20,8 +20,10 @@ pub const SCREEN_RECORDING_STEPS: &str = "Switch on Remu in the top list, Screen
      Recording, not 'System Audio Recording Only'. If Remu isn't in the top list, click + under \
      it and choose Remu in Applications.";
 
-pub const ACCESSIBILITY_STEPS: &str =
-    "Switch on Remu in the list. If it isn't there, click + and choose Remu in Applications.";
+/// Newer macOS titles the Accessibility list "Device Control and Data Access",
+/// so both names are given: the pane that opens may carry either.
+pub const ACCESSIBILITY_STEPS: &str = "Switch on Remu in the list (on newer macOS it is called \
+     Device Control and Data Access). If it isn't there, click + and choose Remu in Applications.";
 
 pub const MOVE_FIRST: &str =
     "Move Remu to Applications first. Permissions given to a copy on the disk image don't stick.";
