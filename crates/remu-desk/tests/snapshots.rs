@@ -240,6 +240,8 @@ fn mac_setup_from_the_disk_image() {
     state.permissions.screen_recording = PermissionState::Denied;
     state.permissions.accessibility = PermissionState::Denied;
     state.mac_setup.location = AppLocation::Transient("/Volumes/Remu/Remu.app".into());
+    // After "Not now" on an earlier launch, so the line saying so is shown.
+    state.settings.mac_setup_auto_open = false;
     shoot("mac_setup_disk_image", state);
 }
 

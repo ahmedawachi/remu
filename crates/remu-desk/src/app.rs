@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Align, Layout, Margin};
 
-use crate::mac_setup::{self, AppLocation, Permission};
+use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
 use crate::runtime::{now_ms, Command, Runtime, Update};
 use crate::state::{
     transfer_toast, Action, AppState, Edit, LinkStatus, Route, SessionUi, SidePanel, ToastKind,
@@ -79,6 +79,9 @@ pub struct DeskApp {
     focused: bool,
     /// When permissions were last read, for the re-check while one is missing.
     permissions_read_at: Instant,
+    /// When the first frame was drawn, which the launch chain waits on so the
+    /// card is on screen before System Settings comes up in front of it.
+    first_frame_at: Option<Instant>,
 }
 
 impl DeskApp {
@@ -126,6 +129,7 @@ impl DeskApp {
             engine,
             focused: true,
             permissions_read_at: Instant::now(),
+            first_frame_at: None,
         };
         // Read once up front. Neither probe prompts, and without this the
         // setup card could not know whether to show on the first frame.
@@ -282,6 +286,7 @@ impl DeskApp {
                     },
                     text,
                 ),
+                Update::ControlAsked => self.answer_knock(),
                 Update::ScreenRecordingRefused => {
                     // Words alone are what left people stuck: bring back the
                     // card with the button, even if "Not now" hid it.
@@ -436,7 +441,19 @@ impl DeskApp {
                 ),
             },
             Action::MoveToApplications => self.move_to_applications(ctx),
-            Action::HideMacSetup => self.state.mac_setup.hidden = true,
+            Action::HideMacSetup => {
+                mac_setup::not_now(&mut self.state.mac_setup, &mut self.state.settings);
+                // Only this one field is written: the rest of the draft may
+                // hold Settings edits nobody has saved yet.
+                match self.store.update_settings(|s| s.mac_setup_auto_open = false) {
+                    Ok(()) => self.toast(
+                        ToastKind::Info,
+                        "Remu won't open System Settings by itself any more. \
+                         You can still allow these in Settings.",
+                    ),
+                    Err(err) => self.toast(ToastKind::Error, format!("Could not save: {err}")),
+                }
+            }
             Action::ShowMacSetup => {
                 self.state.mac_setup.hidden = false;
                 if self.state.route != Route::Session || self.state.session.is_none() {
@@ -599,6 +616,7 @@ impl DeskApp {
                 )
             }
             Permission::Accessibility => {
+                self.state.mac_setup.accessibility_requested = true;
                 permissions::request_accessibility();
                 (
                     !mac_setup::needs_granting(permissions::accessibility()),
@@ -610,6 +628,30 @@ impl DeskApp {
         if !asked_enough {
             permissions::open_privacy_settings(pane);
         }
+    }
+
+    /// Someone has started asking to control this desk. If a permission is
+    /// missing, open its pane and bring the card back, whatever "Not now" or
+    /// the launch chain did, at most once a minute.
+    fn answer_knock(&mut self) {
+        self.refresh_permissions();
+        let now = Instant::now();
+        let Some(permission) = mac_setup::knock_opens(
+            &self.state.permissions,
+            self.state.mac_setup.knock_opened_at,
+            now,
+        ) else {
+            return;
+        };
+        self.state.mac_setup.knock_opened_at = Some(now);
+        self.state.mac_setup.hidden = false;
+        if !matches!(
+            self.state.route,
+            Route::NewConnection | Route::Settings | Route::Session
+        ) {
+            self.state.route = Route::NewConnection;
+        }
+        self.allow(permission);
     }
 
     /// Starts a helper that opens `bundle` once this process has exited, then
@@ -690,6 +732,19 @@ impl eframe::App for DeskApp {
             // Nothing else repaints an idle home screen, and the re-check
             // only runs when a frame does.
             ctx.request_repaint_after(PERMISSION_RECHECK);
+        }
+        // The saved setting, not the Settings draft: an unsaved tick in the
+        // checkbox should not start opening windows.
+        let shown_for = self.first_frame_at.get_or_insert(now).elapsed();
+        match mac_setup::launch_chain(
+            &self.state.permissions,
+            &self.state.mac_setup,
+            self.store.settings().mac_setup_auto_open,
+            shown_for,
+        ) {
+            ChainStep::Open(permission) => self.allow(permission),
+            ChainStep::Wait(left) => ctx.request_repaint_after(left),
+            ChainStep::Idle => {}
         }
 
         let mut out: Vec<Action> = Vec::new();

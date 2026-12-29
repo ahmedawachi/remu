@@ -26,6 +26,12 @@ pub const ACCESSIBILITY_STEPS: &str =
 pub const MOVE_FIRST: &str =
     "Move Remu to Applications first. Permissions given to a copy on the disk image don't stick.";
 
+/// Under "Not now" once it has turned automatic opening off.
+pub const NO_AUTO_OPEN: &str = "Remu won't open System Settings by itself any more. You can \
+     still allow these here or in Settings.";
+
+pub const AUTO_OPEN_SETTING: &str = "Open System Settings by itself when a permission is missing";
+
 pub const MOVE_BY_HAND: &str = "Remu could not copy itself. In Finder, drag Remu into the \
      Applications folder, then open it from there.";
 
@@ -55,6 +61,9 @@ pub fn card(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             palette,
             "Only needed if someone will control this Mac. To control others, choose Not now.",
         );
+        if !state.settings.mac_setup_auto_open {
+            widgets::hint(ui, palette, NO_AUTO_OPEN);
+        }
 
         if mac_setup::offers_move(&state.mac_setup) {
             ui.add_space(space::SM);
@@ -130,34 +139,43 @@ pub fn row(ui: &mut egui::Ui, state: &AppState, permission: Permission, out: &mu
         return;
     }
 
+    let reopen = match permission {
+        Permission::ScreenRecording => mac_setup::reopen(&state.permissions, &state.mac_setup),
+        Permission::Accessibility => Reopen::NotNeeded,
+    };
     ui.add_space(space::XS);
-    if widgets::primary_button(ui, palette, button, true).clicked() {
+    // Once screen recording has been asked for, reopening is the step left,
+    // so that becomes the blue button and asking again steps back.
+    let allow = if reopen == Reopen::Button {
+        widgets::secondary_button(ui, palette, button, true)
+    } else {
+        widgets::primary_button(ui, palette, button, true)
+    };
+    if allow.clicked() {
         out.push(Action::Allow(permission));
     }
     widgets::hint(ui, palette, steps);
 
-    if permission == Permission::ScreenRecording {
-        match mac_setup::reopen(&state.permissions, &state.mac_setup) {
-            Reopen::NotNeeded => {}
-            Reopen::Button => {
-                ui.add_space(space::XS);
-                widgets::hint(
-                    ui,
-                    palette,
-                    "Switched it on? macOS applies it when Remu reopens.",
-                );
-                if widgets::secondary_button(ui, palette, "Reopen Remu", true).clicked() {
-                    out.push(Action::ReopenRemu);
-                }
+    match reopen {
+        Reopen::NotNeeded => {}
+        Reopen::Button => {
+            ui.add_space(space::XS);
+            widgets::hint(
+                ui,
+                palette,
+                "Switched it on? macOS applies it when Remu reopens.",
+            );
+            if widgets::primary_button(ui, palette, "Reopen Remu", true).clicked() {
+                out.push(Action::ReopenRemu);
             }
-            Reopen::ByHand => {
-                ui.add_space(space::XS);
-                widgets::hint(
-                    ui,
-                    palette,
-                    "Switched it on? Quit Remu and open it again: macOS applies it on the next launch.",
-                );
-            }
+        }
+        Reopen::ByHand => {
+            ui.add_space(space::XS);
+            widgets::hint(
+                ui,
+                palette,
+                "Switched it on? Quit Remu and open it again: macOS applies it on the next launch.",
+            );
         }
     }
     ui.add_space(space::SM);
@@ -311,6 +329,25 @@ mod tests {
         harness.run();
         assert!(harness.query_by_label(TITLE).is_none());
         assert!(harness.state().1.is_empty());
+    }
+
+    #[test]
+    fn the_card_says_so_once_not_now_has_turned_automatic_opening_off() {
+        for auto_open in [true, false] {
+            let mut state = mac(
+                PermissionState::Denied,
+                PermissionState::Denied,
+                installed(),
+            );
+            state.settings.mac_setup_auto_open = auto_open;
+            let mut harness = harness(state);
+            harness.run();
+            assert_eq!(
+                harness.query_by_label(NO_AUTO_OPEN).is_some(),
+                !auto_open,
+                "the line is there exactly when automatic opening is off"
+            );
+        }
     }
 
     #[test]

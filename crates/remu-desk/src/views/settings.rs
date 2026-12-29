@@ -29,7 +29,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             identity(&mut cols[0], state, &mut draft);
             connection(&mut cols[0], state, &mut draft, out);
             security(&mut cols[1], state, &mut draft, out);
-            permissions(&mut cols[1], state, out);
+            permissions(&mut cols[1], state, &mut draft, out);
         });
 
         ui.add_space(space::MD);
@@ -270,7 +270,12 @@ fn security(
     ui.add_space(space::MD);
 }
 
-fn permissions(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
+fn permissions(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    draft: &mut remu_proto::Settings,
+    out: &mut Vec<Action>,
+) {
     let palette = &state.palette;
     widgets::card(palette).show(ui, |ui| {
         widgets::section_title(ui, palette, "System permissions");
@@ -278,6 +283,12 @@ fn permissions(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         // "Allow" and the steps are identical wherever someone looks.
         for permission in Permission::ALL {
             views::mac_setup::row(ui, state, permission, out);
+        }
+        if crate::mac_setup::has_mac_permissions(&state.permissions) {
+            ui.checkbox(
+                &mut draft.mac_setup_auto_open,
+                views::mac_setup::AUTO_OPEN_SETTING,
+            );
         }
         widgets::hint(
             ui,
@@ -350,6 +361,27 @@ mod tests {
     }
 
     #[test]
+    fn the_automatic_opening_checkbox_edits_the_setting() {
+        use egui_kittest::kittest::Queryable;
+        use remu_input::permissions::PermissionState;
+        let mut state = AppState::default();
+        state.permissions.screen_recording = PermissionState::Denied;
+        state.permissions.accessibility = PermissionState::Granted;
+        let mut harness = settings_harness(state);
+        harness.state_mut().1.clear();
+        harness
+            .get_by_label(views::mac_setup::AUTO_OPEN_SETTING)
+            .click();
+        harness.run();
+        let edited = harness
+            .state()
+            .1
+            .iter()
+            .any(|a| matches!(a, Action::Edit(Edit::Settings(s)) if !s.mac_setup_auto_open));
+        assert!(edited, "{:?}", harness.state().1);
+    }
+
+    #[test]
     fn a_machine_that_needs_no_permission_gets_no_button_for_one() {
         use egui_kittest::kittest::Queryable;
         use remu_input::permissions::PermissionState;
@@ -359,6 +391,12 @@ mod tests {
         let harness = settings_harness(state);
         assert!(harness.query_by_label("Allow screen recording").is_none());
         assert!(harness.query_by_label("Allow accessibility").is_none());
+        assert!(
+            harness
+                .query_by_label(views::mac_setup::AUTO_OPEN_SETTING)
+                .is_none(),
+            "Windows and Linux keep the card as it was"
+        );
     }
 
     #[test]

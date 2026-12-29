@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use remu_input::permissions::PermissionState;
 
@@ -111,9 +112,16 @@ pub struct MacSetup {
     /// Mac that is never controlled should not be nagged, but one that is
     /// should not lose the card forever to a stray click.
     pub hidden: bool,
-    /// "Allow screen recording" was pressed. macOS applies it only to the
-    /// next launch, so from then on the card offers to reopen Remu.
+    /// "Allow screen recording" was done, by a click or by itself. macOS
+    /// applies it only to the next launch, so from then on the card offers to
+    /// reopen Remu.
     pub screen_recording_requested: bool,
+    /// "Allow accessibility" was done, by a click or by itself. Tracked so
+    /// the automatic chain asks once per launch and never loops.
+    pub accessibility_requested: bool,
+    /// When a connection attempt last opened a pane by itself, for
+    /// [`KNOCK_COOLDOWN`].
+    pub knock_opened_at: Option<Instant>,
     /// Copying into Applications failed, so the card shows how to do it by
     /// hand instead of a button that would fail again.
     pub move_failed: bool,
@@ -140,6 +148,97 @@ pub fn reminder_visible(permissions: &PermissionsUi, setup: &MacSetup) -> bool {
 /// Whether the card leads with "Move Remu to Applications first".
 pub fn offers_move(setup: &MacSetup) -> bool {
     matches!(setup.location, AppLocation::Transient(_))
+}
+
+/// Whether Settings offers the "open by itself" checkbox: only where the
+/// platform has these permissions at all, which leaves Windows and Linux
+/// exactly as they were.
+pub fn has_mac_permissions(permissions: &PermissionsUi) -> bool {
+    Permission::ALL.into_iter().any(|p| {
+        matches!(
+            permissions.state(p),
+            PermissionState::Granted | PermissionState::Denied
+        )
+    })
+}
+
+/// How long after the window first shows before the launch chain opens
+/// anything, so the card is already on screen behind System Settings.
+pub const LAUNCH_DELAY: Duration = Duration::from_secs(1);
+
+/// The least time between two panes opened because someone asked to control
+/// this Mac, so a caller retrying does not keep throwing the window up.
+pub const KNOCK_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// What the launch chain does on this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainStep {
+    /// Nothing to open by itself: switched off, already asked this launch,
+    /// waiting for accessibility to be switched on, or nothing missing.
+    Idle,
+    /// Something to open, but not for this much longer.
+    Wait(Duration),
+    /// Ask for this permission and open its pane now.
+    Open(Permission),
+}
+
+/// The automatic chain at launch: accessibility first, then, once it has
+/// been switched on, screen recording.
+///
+/// Accessibility goes first because it takes effect at once, so the live
+/// re-check sees it turn on and moves the user straight to the next pane;
+/// screen recording ends with a relaunch, which would cut the chain short.
+/// Each permission is asked for once per launch, whoever asked, so a user who
+/// closes System Settings is not chased by it.
+pub fn launch_chain(
+    permissions: &PermissionsUi,
+    setup: &MacSetup,
+    auto_open: bool,
+    shown_for: Duration,
+) -> ChainStep {
+    if !auto_open {
+        return ChainStep::Idle;
+    }
+    let next = if needs_granting(permissions.accessibility) {
+        (!setup.accessibility_requested).then_some(Permission::Accessibility)
+    } else if needs_granting(permissions.screen_recording) {
+        (!setup.screen_recording_requested).then_some(Permission::ScreenRecording)
+    } else {
+        None
+    };
+    match next {
+        None => ChainStep::Idle,
+        Some(permission) if shown_for >= LAUNCH_DELAY => ChainStep::Open(permission),
+        Some(_) => ChainStep::Wait(LAUNCH_DELAY - shown_for),
+    }
+}
+
+/// The pane to open because someone just asked to control this Mac, if any.
+///
+/// Unlike the launch chain this ignores "Not now" and runs again after the
+/// chain has: someone is trying to control this Mac right now, so the user
+/// clearly wants it to be controllable. Screen recording first, because
+/// without it the session cannot start at all. Limited to once per
+/// [`KNOCK_COOLDOWN`].
+pub fn knock_opens(
+    permissions: &PermissionsUi,
+    last_opened: Option<Instant>,
+    now: Instant,
+) -> Option<Permission> {
+    let missing = Permission::ALL
+        .into_iter()
+        .find(|p| needs_granting(permissions.state(*p)))?;
+    match last_opened {
+        Some(at) if now.saturating_duration_since(at) < KNOCK_COOLDOWN => None,
+        _ => Some(missing),
+    }
+}
+
+/// "Not now": hide the card for this launch and stop opening System Settings
+/// by itself at launch for good. The caller persists `settings`.
+pub fn not_now(setup: &mut MacSetup, settings: &mut remu_proto::Settings) {
+    setup.hidden = true;
+    settings.mac_setup_auto_open = false;
 }
 
 /// What the card offers once screen recording has been asked for.
@@ -402,6 +501,161 @@ mod tests {
             location: AppLocation::Transient("/Volumes/Remu/Remu.app".into()),
             ..MacSetup::default()
         }));
+    }
+
+    fn shown(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn the_launch_chain_opens_accessibility_first_once_the_window_has_shown() {
+        let p = permissions(PermissionState::Denied, PermissionState::Denied);
+        let setup = installed();
+        assert_eq!(
+            launch_chain(&p, &setup, true, Duration::ZERO),
+            ChainStep::Wait(LAUNCH_DELAY),
+            "not before the card is on screen behind it"
+        );
+        assert_eq!(
+            launch_chain(&p, &setup, true, shown(2)),
+            ChainStep::Open(Permission::Accessibility)
+        );
+    }
+
+    #[test]
+    fn the_launch_chain_waits_for_accessibility_before_screen_recording() {
+        let setup = MacSetup {
+            accessibility_requested: true,
+            ..installed()
+        };
+        let p = permissions(PermissionState::Denied, PermissionState::Denied);
+        assert_eq!(launch_chain(&p, &setup, true, shown(30)), ChainStep::Idle);
+        let p = permissions(PermissionState::Denied, PermissionState::Granted);
+        assert_eq!(
+            launch_chain(&p, &setup, true, shown(30)),
+            ChainStep::Open(Permission::ScreenRecording),
+            "switching accessibility on moves straight to the next pane"
+        );
+    }
+
+    #[test]
+    fn the_launch_chain_starts_at_screen_recording_when_accessibility_is_already_on() {
+        let p = permissions(PermissionState::Denied, PermissionState::Granted);
+        assert_eq!(
+            launch_chain(&p, &installed(), true, shown(1)),
+            ChainStep::Open(Permission::ScreenRecording)
+        );
+    }
+
+    #[test]
+    fn the_launch_chain_asks_for_each_permission_once_per_launch() {
+        let setup = MacSetup {
+            accessibility_requested: true,
+            screen_recording_requested: true,
+            ..installed()
+        };
+        for p in [
+            permissions(PermissionState::Denied, PermissionState::Denied),
+            permissions(PermissionState::Denied, PermissionState::Granted),
+        ] {
+            assert_eq!(launch_chain(&p, &setup, true, shown(60)), ChainStep::Idle);
+        }
+    }
+
+    #[test]
+    fn the_launch_chain_never_runs_when_switched_off_or_nothing_is_missing() {
+        let missing = permissions(PermissionState::Denied, PermissionState::Denied);
+        assert_eq!(
+            launch_chain(&missing, &installed(), false, shown(5)),
+            ChainStep::Idle
+        );
+        for p in [
+            permissions(PermissionState::Granted, PermissionState::Granted),
+            permissions(PermissionState::NotRequired, PermissionState::NotRequired),
+            permissions(PermissionState::Unknown, PermissionState::NotRequired),
+        ] {
+            assert_eq!(
+                launch_chain(&p, &MacSetup::default(), true, shown(5)),
+                ChainStep::Idle
+            );
+        }
+    }
+
+    #[test]
+    fn a_knock_opens_screen_recording_first_when_both_are_missing() {
+        let now = Instant::now();
+        let both = permissions(PermissionState::Denied, PermissionState::Denied);
+        assert_eq!(
+            knock_opens(&both, None, now),
+            Some(Permission::ScreenRecording)
+        );
+        let only_input = permissions(PermissionState::Granted, PermissionState::Denied);
+        assert_eq!(
+            knock_opens(&only_input, None, now),
+            Some(Permission::Accessibility)
+        );
+    }
+
+    #[test]
+    fn a_knock_opens_at_most_once_a_minute() {
+        let p = permissions(PermissionState::Denied, PermissionState::Granted);
+        let opened = Instant::now();
+        assert_eq!(knock_opens(&p, Some(opened), opened + shown(59)), None);
+        assert_eq!(
+            knock_opens(&p, Some(opened), opened + KNOCK_COOLDOWN),
+            Some(Permission::ScreenRecording)
+        );
+    }
+
+    #[test]
+    fn a_knock_opens_nothing_where_nothing_is_missing() {
+        let now = Instant::now();
+        for p in [
+            permissions(PermissionState::Granted, PermissionState::Granted),
+            permissions(PermissionState::NotRequired, PermissionState::NotRequired),
+        ] {
+            assert_eq!(knock_opens(&p, None, now), None);
+        }
+    }
+
+    #[test]
+    fn not_now_stops_the_launch_chain_for_good_but_not_a_knock() {
+        let mut setup = installed();
+        let mut settings = remu_proto::Settings::default();
+        assert!(
+            settings.mac_setup_auto_open,
+            "on until someone says not now"
+        );
+        not_now(&mut setup, &mut settings);
+        assert!(setup.hidden);
+        assert!(!settings.mac_setup_auto_open, "persisted with the settings");
+
+        let p = permissions(PermissionState::Denied, PermissionState::Denied);
+        assert_eq!(
+            launch_chain(&p, &setup, settings.mac_setup_auto_open, shown(5)),
+            ChainStep::Idle
+        );
+        assert_eq!(
+            knock_opens(&p, None, Instant::now()),
+            Some(Permission::ScreenRecording),
+            "someone trying to control this Mac still opens the pane"
+        );
+    }
+
+    #[test]
+    fn the_settings_checkbox_is_offered_only_where_the_permissions_exist() {
+        assert!(has_mac_permissions(&permissions(
+            PermissionState::Denied,
+            PermissionState::Granted
+        )));
+        assert!(!has_mac_permissions(&permissions(
+            PermissionState::NotRequired,
+            PermissionState::NotRequired
+        )));
+        assert!(!has_mac_permissions(&permissions(
+            PermissionState::Unknown,
+            PermissionState::NotRequired
+        )));
     }
 
     #[test]

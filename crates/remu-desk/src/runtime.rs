@@ -156,6 +156,10 @@ pub enum Update {
     /// because macOS has not allowed screen recording. Its own update, not a
     /// toast, because the answer is a button to press rather than words.
     ScreenRecordingRefused,
+    /// Someone has started asking to control this desk: the first word of an
+    /// attempt, ahead of any prompt or automatic accept, so a Mac missing a
+    /// permission can open System Settings while the caller waits.
+    ControlAsked,
 }
 
 impl std::fmt::Debug for Update {
@@ -199,6 +203,7 @@ impl std::fmt::Debug for Update {
             Update::Stats(stats) => write!(f, "Stats({:.0} fps)", stats.fps),
             Update::Toast { error, text } => write!(f, "Toast(error={error}, {text:?})"),
             Update::ScreenRecordingRefused => write!(f, "ScreenRecordingRefused"),
+            Update::ControlAsked => write!(f, "ControlAsked"),
         }
     }
 }
@@ -224,7 +229,8 @@ impl Update {
             | Update::Toast { .. }
             | Update::Displays { .. }
             | Update::Permissions(_)
-            | Update::ScreenRecordingRefused => Some(Shed::Other),
+            | Update::ScreenRecordingRefused
+            | Update::ControlAsked => Some(Shed::Other),
             // The only answer a pending switch will get, so it must arrive.
             Update::DisplaySwitchFailed { .. } => None,
             Update::Link(_)
@@ -1166,6 +1172,7 @@ async fn handle_relay_message(
                 });
                 return;
             }
+            ui.send(Update::ControlAsked);
             let nonce = auth::generate_nonce();
             *issued_nonce = Some((session_id, nonce.clone()));
             relay.send(ClientToServer::Challenge {

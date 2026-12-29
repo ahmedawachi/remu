@@ -122,6 +122,10 @@ pub struct Settings {
     pub start_minimized: bool,
     /// Where received files land. Empty means the OS download directory.
     pub download_dir: String,
+    /// Whether a Mac missing a permission opens System Settings by itself at
+    /// launch. On by default, so a file from before the field reads as on;
+    /// "Not now" on the setup card turns it off for good.
+    pub mac_setup_auto_open: bool,
 }
 
 impl Default for Settings {
@@ -142,6 +146,7 @@ impl Default for Settings {
             theme: Theme::default(),
             start_minimized: false,
             download_dir: String::new(),
+            mac_setup_auto_open: true,
         }
     }
 }
@@ -267,6 +272,25 @@ mod tests {
         assert!(s.allow_input);
         assert!(s.allow_display_switch);
         assert_eq!(s.accept_policy, AcceptPolicy::Prompt);
+        assert!(
+            s.mac_setup_auto_open,
+            "a file from before the field still opens System Settings by itself"
+        );
+    }
+
+    #[test]
+    fn turning_off_the_automatic_settings_pane_survives_a_save_and_reload() {
+        let s = Settings {
+            mac_setup_auto_open: false,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""macSetupAutoOpen":false"#), "{json}");
+        assert!(
+            !serde_json::from_str::<Settings>(&json)
+                .unwrap()
+                .mac_setup_auto_open
+        );
     }
 
     #[test]
