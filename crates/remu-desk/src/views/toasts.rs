@@ -13,7 +13,7 @@ use egui_phosphor::regular as icons;
 use crate::controls::{inline_icon, link, IconButton};
 use crate::state::{Action, AppState, SidePanel, Toast, ToastKind};
 use crate::theme::{radius, Face, Palette};
-use crate::views::session;
+use crate::views::{session, settings};
 
 /// As many as can be read at once. Older ones are still counting down.
 const SHOWN: usize = 3;
@@ -37,9 +37,12 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         .filter(|s| state.in_session() && s.panel != SidePanel::None)
         .map_or(0.0, |_| session::PANEL_WIDTH);
 
+    // Never over Save and Discard, whose clicks they would take.
+    let up = settings::save_bar_room(ui.ctx(), state).max(24.0);
+
     egui::Area::new(egui::Id::new("remu-toasts"))
         .order(Order::Tooltip)
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0 - panel, -24.0))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-24.0 - panel, -up))
         .show(ui.ctx(), |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
@@ -105,6 +108,8 @@ fn one(ui: &mut egui::Ui, p: &Palette, toast: &Toast, out: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Route;
+    use crate::views;
     use crate::views::test_support::{click_in, peer, populated};
     use egui_kittest::kittest::Queryable;
     use std::time::Duration;
@@ -152,6 +157,30 @@ mod tests {
             .filter(|a| !matches!(a, Action::HoldToast(_)))
             .collect();
         assert_eq!(out, vec![undo, Action::DismissToast(7)]);
+    }
+
+    #[test]
+    fn save_and_discard_can_be_pressed_with_a_toast_up() {
+        let long = "Could not save: the disk this computer keeps its settings on is full";
+        for (width, words) in [(700.0, "ID copied"), (1180.0, long)] {
+            for (label, action) in [
+                ("Save", Action::SaveSettings),
+                ("Discard", Action::DiscardSettings),
+            ] {
+                let mut state = AppState {
+                    route: Route::Settings,
+                    toasts: vec![toast(1, ToastKind::Error, words)],
+                    ..AppState::default()
+                };
+                state.settings.alias = "Front office".into();
+                let out = click_in(vec2(width, 760.0), state, views::window, |h| {
+                    h.run_steps(30);
+                    assert!(h.query_by_label(words).is_some());
+                    h.get_by_label(label).click();
+                });
+                assert!(out.contains(&action), "{width} {label}: {out:?}");
+            }
+        }
     }
 
     #[test]

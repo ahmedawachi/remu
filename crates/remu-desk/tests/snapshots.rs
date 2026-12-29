@@ -408,6 +408,20 @@ fn settings_general() {
 }
 
 #[test]
+fn settings_with_a_toast_over_unsaved_changes() {
+    let mut state = settings_section(Section::General);
+    state.settings.alias = "Front office".into();
+    state.toasts = vec![Toast {
+        id: 1,
+        kind: ToastKind::Ok,
+        text: "ID copied".into(),
+        expires_at: Instant::now() + Duration::from_secs(600),
+        action: None,
+    }];
+    shoot_narrow("settings_toast", state);
+}
+
+#[test]
 fn settings_who_can_connect() {
     shoot_all("settings_access", || {
         let mut state = settings_section(Section::Access);

@@ -20,7 +20,7 @@ use crate::controls::{
     Field,
 };
 use crate::mac_setup::{self, Permission};
-use crate::state::{Action, AppState, Edit, IdStanding, LinkStatus, Section};
+use crate::state::{Action, AppState, Edit, IdStanding, LinkStatus, Route, Section};
 use crate::theme::{ease, motion, radius, space, Face, Palette};
 use crate::views;
 
@@ -30,6 +30,8 @@ const COLUMN: f32 = 212.0;
 const WIDEST: f32 = 652.0;
 const TOP: f32 = 44.0;
 const SAVE_BAR: f32 = 60.0;
+/// How far it stands off the bottom of the window.
+const SAVE_BAR_UP: f32 = 20.0;
 /// Room under the last group, so the save bar never covers a control for good.
 const BELOW: f32 = SAVE_BAR + 36.0;
 
@@ -153,21 +155,32 @@ fn sections(ui: &mut Ui, state: &AppState, showing: Section, fill: bool, out: &m
     }
 }
 
+/// How much of the save bar is up, from none of it to all.
+fn save_bar_up(ctx: &egui::Context, state: &AppState) -> f32 {
+    let id = Id::new("remu-save-bar");
+    ease(ctx, id, state.unsaved(), motion::DIALOG)
+}
+
+/// The height at the bottom of the window that the save bar takes, for what
+/// else is drawn down there.
+pub(super) fn save_bar_room(ctx: &egui::Context, state: &AppState) -> f32 {
+    if state.route != Route::Settings {
+        return 0.0;
+    }
+    // A gap of eight between the two.
+    (SAVE_BAR_UP + SAVE_BAR + 8.0) * save_bar_up(ctx, state)
+}
+
 fn save_bar(ui: &mut Ui, state: &AppState, body: Rect, out: &mut Vec<Action>) {
     let p = &state.palette;
-    let t = ease(
-        ui.ctx(),
-        Id::new("remu-save-bar"),
-        state.unsaved(),
-        motion::DIALOG,
-    );
+    let t = save_bar_up(ui.ctx(), state);
     if t <= 0.0 {
         return;
     }
     let rect = Rect::from_min_size(
         pos2(
             body.left(),
-            body.bottom() - (20.0 + SAVE_BAR) * t + (1.0 - t) * 4.0,
+            body.bottom() - (SAVE_BAR_UP + SAVE_BAR) * t + (1.0 - t) * 4.0,
         ),
         vec2(body.width(), SAVE_BAR),
     );
