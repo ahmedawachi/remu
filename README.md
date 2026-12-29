@@ -75,7 +75,7 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 
 | | Component | State |
 |---|---|---|
-| ✅ | **Relay server** | IDs, SDP/ICE forwarding, rate limits that work behind a proxy, connection caps, token auth, TURN credentials, `/healthz`. 32 end-to-end tests over real WebSockets. |
+| ✅ | **Relay server** | IDs, SDP/ICE forwarding, rate limits that work behind a proxy, connection caps, token auth, TURN credentials, `/healthz`. 34 end-to-end tests over real WebSockets. |
 | ✅ | **Protocol** | Signalling, control and bulk framing, replay-resistant unattended auth. |
 | ✅ | **Screen capture** | ScreenCaptureKit / WGC / PipeWire. |
 | ✅ | **H.264 codec** | Encode, decode, BT.601 conversion. |
@@ -309,7 +309,7 @@ head-of-line blocked every mouse move behind it).
   peer.
   It is the only test that can catch the layers disagreeing.
 
-- **32 relay integration tests** drive a real server on an ephemeral port with real WebSocket
+- **34 relay integration tests** drive a real server on an ephemeral port with real WebSocket
   clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
 - **10 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching
