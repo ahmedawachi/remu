@@ -25,6 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::identity::{DeskKey, RegisterNonce, Sig};
 use crate::peer::{PeerId, SessionId};
 
 /// Relay messages larger than this are dropped and the sender disconnected.
@@ -32,6 +33,11 @@ use crate::peer::{PeerId, SessionId};
 /// enough to never trip on a legitimate message and small enough that a
 /// hostile client cannot exhaust the relay's memory.
 pub const MAX_SIGNALING_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// WebSocket close code for a desk whose key has just registered on another
+/// connection. A desk that reads it must not reconnect by itself: two copies of
+/// one identity would otherwise evict each other forever.
+pub const CLOSE_REPLACED: u16 = 4001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -107,6 +113,26 @@ pub enum ErrorCode {
     Unknown,
 }
 
+/// How a desk that registered with a key stands with the ID in its `welcome`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdStatus {
+    /// The ID already belonged to this desk's key.
+    Kept,
+    /// The ID now belongs to this desk's key: the one it asked for, or a fresh
+    /// one when it asked for none.
+    New,
+    /// The ID now belongs to this desk's key, but it is not the one asked for,
+    /// which was someone else's or in use.
+    Reassigned,
+    /// The relay could not tie an ID to this key just now. The number works
+    /// until the desk disconnects, and nothing holds it after that.
+    Temporary,
+    /// A status from a newer relay.
+    #[serde(other)]
+    Unknown,
+}
+
 /// One TURN server and the short-lived credential the relay minted for it.
 ///
 /// The credential is a coturn REST credential: `username` is
@@ -127,7 +153,12 @@ pub struct TurnServer {
 pub enum ClientToServer {
     /// First message on every connection. `preferred_id` asks to keep the ID
     /// from a previous connection so saved contacts stay reachable across a
-    /// network blip; the relay grants it only if it is currently unused.
+    /// network blip; the relay grants it only if it is currently unused and
+    /// belongs to no other desk's key.
+    ///
+    /// With a `key`, the relay answers `register-challenge` and waits for a
+    /// `register-proof` before the `welcome`. Without one (every desk before
+    /// 0.3) the `welcome` comes at once, and the ID is only borrowed.
     #[serde(rename_all = "camelCase")]
     Register {
         protocol: u16,
@@ -138,6 +169,19 @@ pub enum ClientToServer {
         /// Shared secret, when the relay is configured to require one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// The desk's public key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<DeskKey>,
+        /// The relay this desk dialled, as
+        /// [`relay_audience`](crate::identity::relay_audience) spells it. Part
+        /// of what the proof signs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audience: Option<String>,
+    },
+    /// Answers `register-challenge`; see
+    /// [`register_message`](crate::identity::register_message).
+    RegisterProof {
+        signature: Sig,
     },
     #[serde(rename_all = "camelCase")]
     Lookup {
@@ -204,6 +248,15 @@ pub enum ServerToClient {
         protocol: u16,
         /// Server name and version, for the client's status bar.
         server: String,
+        /// Only for a desk that proved a key. Absent from a relay that does
+        /// not know about keys, which keeps no ID for anyone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id_status: Option<IdStatus>,
+    },
+    /// Sent to a desk that registered with a key; good for one answer on this
+    /// connection.
+    RegisterChallenge {
+        nonce: RegisterNonce,
     },
     #[serde(rename_all = "camelCase")]
     LookupResult {
@@ -307,6 +360,7 @@ impl ClientToServer {
             | ClientToServer::Reject { to, .. }
             | ClientToServer::Bye { to, .. } => Some(*to),
             ClientToServer::Register { .. }
+            | ClientToServer::RegisterProof { .. }
             | ClientToServer::Lookup { .. }
             | ClientToServer::IceServers
             | ClientToServer::Ping => None,
@@ -324,6 +378,7 @@ impl ClientToServer {
             | ClientToServer::Reject { session_id, .. }
             | ClientToServer::Bye { session_id, .. } => Some(*session_id),
             ClientToServer::Register { .. }
+            | ClientToServer::RegisterProof { .. }
             | ClientToServer::Lookup { .. }
             | ClientToServer::IceServers
             | ClientToServer::Ping => None,
@@ -345,6 +400,8 @@ mod tests {
             protocol: 1,
             preferred_id: None,
             alias: Some("Reception PC".into()),
+            key: None,
+            audience: None,
             token: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
@@ -430,7 +487,12 @@ mod tests {
                 protocol: 1,
                 preferred_id: None,
                 alias: None,
+                key: None,
+                audience: None,
                 token: None,
+            },
+            ClientToServer::RegisterProof {
+                signature: Sig::from_bytes([0; 64]),
             },
             ClientToServer::Lookup { peer_id: to },
             ClientToServer::IceServers,
@@ -600,5 +662,75 @@ mod tests {
             serde_json::from_str::<ClientToServer>(&json).unwrap(),
             ClientToServer::IceServers
         );
+    }
+
+    #[test]
+    fn a_keyless_register_from_0_2_still_reads_and_writes_the_same_json() {
+        let json =
+            r#"{"type":"register","protocol":2,"preferredId":"123456789","alias":"Reception"}"#;
+        let msg = serde_json::from_str::<ClientToServer>(json).unwrap();
+        assert!(matches!(
+            &msg,
+            ClientToServer::Register {
+                key: None,
+                audience: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+    }
+
+    #[test]
+    fn a_welcome_without_an_id_status_is_an_older_relay_and_a_new_status_is_unknown() {
+        let old = serde_json::from_str::<ServerToClient>(
+            r#"{"type":"welcome","peerId":"123456789","protocol":2,"server":"remu-relay/0.2.0"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            ServerToClient::Welcome {
+                id_status: None,
+                ..
+            }
+        ));
+        let newer = serde_json::from_str::<ServerToClient>(
+            r#"{"type":"welcome","peerId":"123456789","protocol":2,"server":"x","idStatus":"leased"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            newer,
+            ServerToClient::Welcome {
+                id_status: Some(IdStatus::Unknown),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_register_exchange_is_the_documented_json() {
+        let nonce = RegisterNonce::from_bytes([0x5c; 32]);
+        assert_eq!(
+            serde_json::to_string(&ServerToClient::RegisterChallenge { nonce }).unwrap(),
+            format!(
+                r#"{{"type":"register-challenge","nonce":"{}"}}"#,
+                "5c".repeat(32)
+            )
+        );
+        let signature = Sig::from_bytes([0xe1; 64]);
+        assert_eq!(
+            serde_json::to_string(&ClientToServer::RegisterProof { signature }).unwrap(),
+            format!(
+                r#"{{"type":"register-proof","signature":"{}"}}"#,
+                "e1".repeat(64)
+            )
+        );
+        let welcome = serde_json::to_value(ServerToClient::Welcome {
+            peer_id: peer(123_456_789),
+            protocol: 2,
+            server: "s".into(),
+            id_status: Some(IdStatus::Kept),
+        })
+        .unwrap();
+        assert_eq!(welcome["idStatus"], "kept");
     }
 }

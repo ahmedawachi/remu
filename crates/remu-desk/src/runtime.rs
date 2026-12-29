@@ -1390,6 +1390,7 @@ async fn handle_relay_message(
         }
         ServerToClient::Error { message, .. } => ui.toast(true, message),
         ServerToClient::Welcome { .. }
+        | ServerToClient::RegisterChallenge { .. }
         | ServerToClient::LookupResult { .. }
         | ServerToClient::IceServers { .. }
         | ServerToClient::Unknown

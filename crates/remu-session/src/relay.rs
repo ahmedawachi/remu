@@ -289,6 +289,8 @@ impl Driver {
             protocol: PROTOCOL_VERSION,
             preferred_id: PeerId::new(self.peer_id.load(Ordering::Relaxed)).ok(),
             alias: self.alias.clone(),
+            key: None,
+            audience: None,
             token: self.token.clone(),
         };
         if let Err(reason) = send_json(&mut sink, &register).await {

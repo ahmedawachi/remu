@@ -100,6 +100,8 @@ impl TestRelay {
                 protocol: PROTOCOL_VERSION,
                 preferred_id: preferred,
                 alias: alias.map(str::to_owned),
+                key: None,
+                audience: None,
                 token: None,
             })
             .await;
@@ -323,6 +325,8 @@ async fn two_clients_are_welcomed_with_distinct_nine_digit_ids() {
         protocol: PROTOCOL_VERSION,
         preferred_id: None,
         alias: None,
+        key: None,
+        audience: None,
         token: None,
     };
     first.send(&open).await;
@@ -584,6 +588,8 @@ async fn refuses_every_message_sent_before_register() {
             protocol: PROTOCOL_VERSION,
             preferred_id: None,
             alias: None,
+            key: None,
+            audience: None,
             token: None,
         })
         .await;
@@ -600,6 +606,8 @@ async fn refuses_a_register_that_speaks_another_protocol_version() {
             protocol: PROTOCOL_VERSION.wrapping_add(1),
             preferred_id: None,
             alias: None,
+            key: None,
+            audience: None,
             token: None,
         })
         .await;
@@ -631,6 +639,8 @@ async fn refuses_a_second_register_on_the_same_connection() {
             protocol: PROTOCOL_VERSION,
             preferred_id: Some(peer(222_222_222)),
             alias: None,
+            key: None,
+            audience: None,
             token: None,
         })
         .await;
@@ -668,6 +678,8 @@ async fn accepts_the_configured_token_and_refuses_a_wrong_or_missing_one() {
             protocol: PROTOCOL_VERSION,
             preferred_id: None,
             alias: None,
+            key: None,
+            audience: None,
             token: Some("s3cret-token".into()),
         })
         .await;
@@ -680,6 +692,8 @@ async fn accepts_the_configured_token_and_refuses_a_wrong_or_missing_one() {
                 protocol: PROTOCOL_VERSION,
                 preferred_id: None,
                 alias: None,
+                key: None,
+                audience: None,
                 token: offered.clone(),
             })
             .await;
@@ -1055,6 +1069,8 @@ async fn rate_limits_a_flood_of_messages_from_one_client() {
             protocol: PROTOCOL_VERSION,
             preferred_id: Some(peer(111_111_111)),
             alias: None,
+            key: None,
+            audience: None,
             token: None,
         })
         .await;
@@ -1100,6 +1116,8 @@ async fn rate_limits_registrations_from_one_address() {
                 protocol: PROTOCOL_VERSION,
                 preferred_id: None,
                 alias: None,
+                key: None,
+                audience: None,
                 token: None,
             })
             .await;
@@ -1132,6 +1150,8 @@ async fn try_register(client: &mut Client) -> ServerToClient {
             protocol: PROTOCOL_VERSION,
             preferred_id: None,
             alias: None,
+            key: None,
+            audience: None,
             token: None,
         })
         .await;
@@ -1272,6 +1292,8 @@ async fn a_registered_desk_is_offered_stun_and_a_turn_credential_coturn_accepts(
             protocol: PROTOCOL_VERSION,
             preferred_id: Some(peer(123_456_789)),
             alias: None,
+            key: None,
+            audience: None,
             token: None,
         })
         .await;
@@ -1348,6 +1370,8 @@ async fn a_relay_with_no_ice_servers_says_so_with_empty_lists() {
             protocol: PROTOCOL_VERSION,
             preferred_id: None,
             alias: None,
+            key: None,
+            audience: None,
             token: None,
         })
         .await;
@@ -1495,6 +1519,8 @@ async fn an_outdated_desk_does_not_spend_the_registrations_of_current_desks_on_i
                 protocol: PROTOCOL_VERSION.wrapping_sub(1),
                 preferred_id: None,
                 alias: None,
+                key: None,
+                audience: None,
                 token: None,
             })
             .await;

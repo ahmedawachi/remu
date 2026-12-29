@@ -359,6 +359,7 @@ fn handle(
         preferred_id,
         alias,
         token,
+        ..
     } = &msg
     {
         return register(
@@ -573,6 +574,7 @@ fn register(
             peer_id: id,
             protocol: PROTOCOL_VERSION,
             server: remu_proto::server_banner(),
+            id_status: None,
         },
     )?;
     // Unasked, so a desk has servers before its first session; empty lists
@@ -642,6 +644,7 @@ fn for_peer(msg: ClientToServer, from: PeerId, alias: Option<String>) -> Option<
         },
         ClientToServer::Bye { session_id, .. } => ServerToClient::Bye { from, session_id },
         ClientToServer::Register { .. }
+        | ClientToServer::RegisterProof { .. }
         | ClientToServer::Lookup { .. }
         | ClientToServer::IceServers
         | ClientToServer::Ping => return None,
@@ -651,6 +654,7 @@ fn for_peer(msg: ClientToServer, from: PeerId, alias: Option<String>) -> Option<
 fn kind(msg: &ClientToServer) -> &'static str {
     match msg {
         ClientToServer::Register { .. } => "register",
+        ClientToServer::RegisterProof { .. } => "register-proof",
         ClientToServer::Lookup { .. } => "lookup",
         ClientToServer::Connect { .. } => "connect",
         ClientToServer::Challenge { .. } => "challenge",
@@ -824,6 +828,8 @@ mod tests {
                 protocol: PROTOCOL_VERSION,
                 preferred_id: None,
                 alias: None,
+                key: None,
+                audience: None,
                 token: None,
             },
         ] {
