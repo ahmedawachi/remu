@@ -1,8 +1,9 @@
 //! WebSocket client for the Remu relay.
 //!
-//! Owns one background task that keeps a socket to the relay up: it registers,
-//! forwards [`ClientToServer`] messages out, publishes [`RelayEvent`]s in, and
-//! reconnects with [`crate::backoff`] pacing until [`RelayClient::shutdown`].
+//! Owns one background task that keeps a socket to the relay up: it dials
+//! through [`crate::dial`], registers, forwards [`ClientToServer`] messages
+//! out, publishes [`RelayEvent`]s in, and reconnects with [`crate::backoff`]
+//! pacing until [`RelayClient::shutdown`].
 //!
 //! # Threading
 //!
@@ -23,6 +24,8 @@ use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::backoff::Backoff;
+use crate::dial::{dial, DialError, DialOptions, RelaySocket};
+use crate::ice::IceOffer;
 
 /// How often the client sends an application-level `ping`.
 ///
@@ -30,6 +33,39 @@ use crate::backoff::Backoff;
 /// one traverses the relay's own message path, so a relay that has stopped
 /// processing messages while its socket stays open is still detected.
 const HEARTBEAT: Duration = Duration::from_secs(25);
+
+/// How long a relay may take to answer `register` with `welcome`.
+///
+/// A socket that opens and then says nothing is a relay that is not working,
+/// whatever TCP thinks; without a limit the desk would wait on it forever.
+pub const WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The soonest a fresh `ice-servers` is asked for after the last one.
+///
+/// The request is due at half the credential's lifetime; this floor keeps a
+/// relay announcing a one-second lifetime from turning the desk into a
+/// request loop.
+const MIN_ICE_REFRESH: Duration = Duration::from_secs(30);
+
+type SharedOffer = Arc<parking_lot::Mutex<Option<IceOffer>>>;
+
+/// How the relay connection dials and how long it waits.
+#[derive(Debug, Clone)]
+pub struct RelayOptions {
+    /// Timeouts and trust for each dial.
+    pub dial: DialOptions,
+    /// How long to wait for `welcome` after `register`.
+    pub welcome_timeout: Duration,
+}
+
+impl Default for RelayOptions {
+    fn default() -> Self {
+        Self {
+            dial: DialOptions::default(),
+            welcome_timeout: WELCOME_TIMEOUT,
+        }
+    }
+}
 
 /// What the relay connection reports to the application.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,14 +83,17 @@ pub enum RelayEvent {
     },
     /// A message from the relay, forwarded verbatim.
     Message(ServerToClient),
+    /// A dial failed. Its `Display` is the sentence to show; another attempt is
+    /// already scheduled unless [`RelayClient::shutdown`] was called.
+    Unreachable(DialError),
     /// The socket went down. A reconnect is already scheduled unless
     /// [`RelayClient::shutdown`] was called.
     Disconnected {
         /// Human-readable cause, for the status bar.
         reason: String,
     },
-    /// Something went wrong that the user should see: a failed connect attempt,
-    /// an unreadable message, or a protocol-version mismatch.
+    /// Something went wrong that the user should see: an unreadable message or
+    /// a protocol-version mismatch.
     Error {
         /// Human-readable description.
         message: String,
@@ -70,6 +109,9 @@ pub struct RelayClient {
     /// rather than behind the mutex so `peer_id()` is safe to call from a UI
     /// paint loop.
     peer_id: Arc<AtomicU32>,
+    /// The latest `ice-servers` from this relay. Kept across a reconnect: the
+    /// credential stays good for its lifetime whether or not the socket does.
+    ice_offer: SharedOffer,
     shutdown: Arc<AtomicBool>,
     /// Wakes the driver out of a reconnect sleep so `shutdown()` is immediate
     /// rather than waiting out a 30-second backoff.
@@ -80,14 +122,23 @@ impl RelayClient {
     /// Connects to `url`, registering with `alias` and `token`, and starts the
     /// reconnect loop. Returns immediately; watch [`events`](Self::events).
     ///
-    /// `url` is a `ws://` or `wss://` address. TLS support depends on a feature
-    /// of `tokio-tungstenite` being enabled in the binary crate — see the
-    /// crate-level docs.
+    /// `url` is a `ws://` or `wss://` address.
     pub fn connect(url: &str, alias: Option<String>, token: Option<String>) -> Self {
+        Self::connect_with(url, alias, token, RelayOptions::default())
+    }
+
+    /// [`connect`](Self::connect) with explicit timeouts and trust.
+    pub fn connect_with(
+        url: &str,
+        alias: Option<String>,
+        token: Option<String>,
+        options: RelayOptions,
+    ) -> Self {
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
         let peer_id = Arc::new(AtomicU32::new(0));
+        let ice_offer = SharedOffer::default();
         let shutdown = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Notify::new());
 
@@ -95,9 +146,12 @@ impl RelayClient {
             url: url.to_string(),
             alias,
             token,
+            options,
             outbound: outbound_rx,
             events: event_tx,
             peer_id: Arc::clone(&peer_id),
+            ice_offer: Arc::clone(&ice_offer),
+            refresh_ice_at: None,
             shutdown: Arc::clone(&shutdown),
             wake: Arc::clone(&wake),
         };
@@ -107,6 +161,7 @@ impl RelayClient {
             outbound: outbound_tx,
             events: parking_lot::Mutex::new(Some(event_rx)),
             peer_id,
+            ice_offer,
             shutdown,
             wake,
         }
@@ -137,6 +192,11 @@ impl RelayClient {
         PeerId::new(self.peer_id.load(Ordering::Relaxed)).ok()
     }
 
+    /// The ICE servers this relay last offered, if it has offered any.
+    pub fn ice_offer(&self) -> Option<IceOffer> {
+        self.ice_offer.lock().clone()
+    }
+
     /// Stops the driver and prevents any further reconnect. Idempotent.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
@@ -157,9 +217,13 @@ struct Driver {
     url: String,
     alias: Option<String>,
     token: Option<String>,
+    options: RelayOptions,
     outbound: mpsc::UnboundedReceiver<ClientToServer>,
     events: mpsc::UnboundedSender<RelayEvent>,
     peer_id: Arc<AtomicU32>,
+    ice_offer: SharedOffer,
+    /// When to ask the relay for fresh ICE servers, on this socket.
+    refresh_ice_at: Option<tokio::time::Instant>,
     shutdown: Arc<AtomicBool>,
     wake: Arc<Notify>,
 }
@@ -169,17 +233,21 @@ impl Driver {
         let mut backoff = Backoff::default();
 
         while !self.stopping() {
-            match tokio_tungstenite::connect_async(self.url.as_str()).await {
-                Ok((socket, _response)) => {
-                    backoff.reset();
+            let attempt = tokio::select! {
+                attempt = dial(&self.url, &self.options.dial) => Some(attempt),
+                _ = self.wake.notified() => None,
+            };
+            match attempt {
+                // Woken by `shutdown` mid-dial; the loop condition ends it.
+                None => continue,
+                Some(Ok(socket)) => {
                     self.emit(RelayEvent::Connected);
-                    let reason = self.pump(socket).await;
+                    let reason = self.pump(socket, &mut backoff).await;
                     self.emit(RelayEvent::Disconnected { reason });
                 }
-                Err(err) => {
-                    self.emit(RelayEvent::Error {
-                        message: format!("could not reach the relay at {}: {err}", self.url),
-                    });
+                Some(Err(err)) => {
+                    tracing::debug!(url = %self.url, %err, "relay dial failed");
+                    self.emit(RelayEvent::Unreachable(err));
                 }
             }
 
@@ -208,12 +276,11 @@ impl Driver {
     }
 
     /// Runs one connected socket to completion. Returns why it ended.
-    async fn pump<S>(&mut self, socket: S) -> String
-    where
-        S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
-            + futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
-            + Unpin,
-    {
+    ///
+    /// The backoff is reset when `welcome` arrives, not when the socket opens:
+    /// a relay that accepts and immediately drops every connection would
+    /// otherwise be redialled at the base delay forever.
+    async fn pump(&mut self, socket: RelaySocket, backoff: &mut Backoff) -> String {
         let (mut sink, mut stream) = socket.split();
 
         // `preferred_id` is what keeps a saved contact reachable across a blip:
@@ -232,15 +299,28 @@ impl Driver {
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         heartbeat.tick().await; // the first tick is immediate; skip it
 
+        let welcome_deadline = tokio::time::sleep(self.options.welcome_timeout);
+        tokio::pin!(welcome_deadline);
+        let mut welcomed = false;
+        // A registration brings a fresh offer unasked; any refresh scheduled on
+        // the previous socket is moot.
+        self.refresh_ice_at = None;
+
         loop {
             if self.stopping() {
                 let _ = sink.close().await;
                 return "closed by the local user".to_string();
             }
+            let refresh_ice_at = self.refresh_ice_at;
 
             tokio::select! {
                 incoming = stream.next() => match incoming {
-                    Some(Ok(Message::Text(text))) => self.on_text(text.as_str()),
+                    Some(Ok(Message::Text(text))) => {
+                        if self.on_text(text.as_str()) && !welcomed {
+                            welcomed = true;
+                            backoff.reset();
+                        }
+                    }
                     Some(Ok(Message::Binary(_))) => {
                         // Signalling is JSON text only. A binary frame means the
                         // peer is not a Remu relay, so say so instead of
@@ -272,6 +352,19 @@ impl Driver {
                         return reason;
                     }
                 }
+                _ = sleep_until(refresh_ice_at), if refresh_ice_at.is_some() => {
+                    self.refresh_ice_at = None;
+                    if let Err(reason) = send_json(&mut sink, &ClientToServer::IceServers).await {
+                        return reason;
+                    }
+                }
+                _ = &mut welcome_deadline, if !welcomed => {
+                    let _ = sink.close().await;
+                    return format!(
+                        "the relay did not answer the registration within {} seconds",
+                        self.options.welcome_timeout.as_secs().max(1)
+                    );
+                }
                 _ = self.wake.notified() => {
                     let _ = sink.close().await;
                     return "closed by the local user".to_string();
@@ -280,7 +373,8 @@ impl Driver {
         }
     }
 
-    fn on_text(&mut self, text: &str) {
+    /// Handles one text frame. Returns whether it was a `welcome`.
+    fn on_text(&mut self, text: &str) -> bool {
         // Checked before parsing: a hostile relay must not be able to make the
         // client allocate an unbounded serde tree.
         if text.len() > MAX_SIGNALING_MESSAGE_BYTES {
@@ -290,7 +384,7 @@ impl Driver {
                     text.len()
                 ),
             });
-            return;
+            return false;
         }
 
         let msg: ServerToClient = match serde_json::from_str(text) {
@@ -299,7 +393,7 @@ impl Driver {
                 self.emit(RelayEvent::Error {
                     message: format!("could not read a relay message: {err}"),
                 });
-                return;
+                return false;
             }
         };
 
@@ -307,9 +401,18 @@ impl Driver {
             // A newer relay's message type. Nothing here can act on it, and it
             // is not an error: that is what the fallback exists for.
             tracing::debug!("ignoring a relay message of a type this client does not know");
-            return;
+            return false;
         }
 
+        let welcome = matches!(msg, ServerToClient::Welcome { .. });
+        if let ServerToClient::IceServers {
+            stun,
+            turn,
+            ttl_seconds,
+        } = &msg
+        {
+            self.keep_ice_offer(stun, turn, *ttl_seconds);
+        }
         if let ServerToClient::Welcome {
             peer_id, protocol, ..
         } = &msg
@@ -327,6 +430,19 @@ impl Driver {
         }
 
         self.emit(RelayEvent::Message(msg));
+        welcome
+    }
+
+    fn keep_ice_offer(&mut self, stun: &[String], turn: &[remu_proto::TurnServer], ttl: u32) {
+        let ttl = Duration::from_secs(u64::from(ttl));
+        *self.ice_offer.lock() = Some(IceOffer {
+            stun: stun.to_vec(),
+            turn: turn.to_vec(),
+            ttl,
+            received: std::time::Instant::now(),
+        });
+        self.refresh_ice_at = (!turn.is_empty() && !ttl.is_zero())
+            .then(|| tokio::time::Instant::now() + (ttl / 2).max(MIN_ICE_REFRESH));
     }
 
     fn emit(&self, event: RelayEvent) {
@@ -338,6 +454,14 @@ impl Driver {
 
     fn stopping(&self) -> bool {
         self.shutdown.load(Ordering::SeqCst)
+    }
+}
+
+/// Sleeps until `at`, or forever when there is nothing scheduled.
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -371,9 +495,12 @@ mod tests {
             url: "ws://relay.invalid".into(),
             alias: None,
             token: None,
+            options: RelayOptions::default(),
             outbound: outbound_rx,
             events: event_tx,
             peer_id: Arc::new(AtomicU32::new(0)),
+            ice_offer: SharedOffer::default(),
+            refresh_ice_at: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
         };
@@ -495,6 +622,49 @@ mod tests {
     }
 
     #[test]
+    fn an_ice_servers_offer_is_kept_and_a_refresh_is_scheduled_at_half_life() {
+        let (mut driver, mut events) = driver();
+        let before = tokio::time::Instant::now();
+        driver.on_text(
+            r#"{"type":"ice-servers","stun":["stun:remu.guardyn.dev:3478"],
+                "turn":[{"urls":["turn:remu.guardyn.dev:3478?transport=udp"],
+                         "username":"1798675200:5f0c","credential":"q0Zt="}],
+                "ttlSeconds":43200}"#,
+        );
+
+        let offer = driver.ice_offer.lock().clone().expect("the offer is kept");
+        assert_eq!(offer.stun, vec!["stun:remu.guardyn.dev:3478"]);
+        assert_eq!(offer.turn[0].username, "1798675200:5f0c");
+        assert_eq!(offer.ttl, Duration::from_secs(43_200));
+        let refresh = driver.refresh_ice_at.expect("a refresh is scheduled");
+        assert!(refresh >= before + Duration::from_secs(21_600));
+        assert!(refresh <= tokio::time::Instant::now() + Duration::from_secs(21_600));
+        // Still forwarded, for anyone else who wants to see it.
+        assert!(matches!(
+            drain(&mut events)[..],
+            [RelayEvent::Message(ServerToClient::IceServers { .. })]
+        ));
+    }
+
+    #[test]
+    fn a_tiny_lifetime_cannot_turn_the_refresh_into_a_request_loop() {
+        let (mut driver, _events) = driver();
+        driver.on_text(
+            r#"{"type":"ice-servers","turn":[{"urls":["turn:a.example"],"username":"u","credential":"c"}],"ttlSeconds":1}"#,
+        );
+        let refresh = driver.refresh_ice_at.expect("scheduled");
+        assert!(refresh >= tokio::time::Instant::now() + MIN_ICE_REFRESH - Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_offer_without_turn_schedules_no_refresh() {
+        let (mut driver, _events) = driver();
+        driver.on_text(r#"{"type":"ice-servers","stun":[],"turn":[],"ttlSeconds":0}"#);
+        assert!(driver.ice_offer.lock().is_some(), "none is an answer too");
+        assert_eq!(driver.refresh_ice_at, None);
+    }
+
+    #[test]
     fn a_relay_error_reaches_the_application_verbatim() {
         let (mut driver, mut events) = driver();
         driver.on_text(r#"{"type":"error","code":"id-unavailable","message":"taken"}"#);
@@ -525,16 +695,96 @@ mod tests {
             .await
             .expect("an error event within five seconds")
             .expect("the channel stays open");
-        assert!(matches!(first, RelayEvent::Error { .. }), "got {first:?}");
+        assert_eq!(
+            first,
+            RelayEvent::Unreachable(DialError::Refused {
+                host: "127.0.0.1".into(),
+                port: 1
+            })
+        );
 
         // The driver must still be alive and trying again, not give up silently.
         let second = tokio::time::timeout(Duration::from_secs(5), events.recv())
             .await
             .expect("a second attempt within five seconds")
             .expect("the channel stays open");
-        assert!(matches!(second, RelayEvent::Error { .. }), "got {second:?}");
+        assert!(
+            matches!(second, RelayEvent::Unreachable(_)),
+            "got {second:?}"
+        );
 
         client.shutdown();
+    }
+
+    async fn next_event(events: &mut mpsc::UnboundedReceiver<RelayEvent>) -> RelayEvent {
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("an event within five seconds")
+            .expect("the channel stays open")
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_never_welcomes_is_dropped_and_redialled() {
+        // Accepts the WebSocket, reads nothing, says nothing: the half-working
+        // relay a TCP-level check would call healthy.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
+                    held.push(ws);
+                }
+            }
+        });
+
+        let options = RelayOptions {
+            welcome_timeout: Duration::from_millis(200),
+            ..RelayOptions::default()
+        };
+        let client = RelayClient::connect_with(&format!("ws://{addr}"), None, None, options);
+        let mut events = client.events().expect("first take");
+
+        assert_eq!(next_event(&mut events).await, RelayEvent::Connected);
+        match next_event(&mut events).await {
+            RelayEvent::Disconnected { reason } => {
+                assert!(
+                    reason.contains("registration"),
+                    "unhelpful reason: {reason}"
+                )
+            }
+            other => panic!("expected the silent relay to be dropped, got {other:?}"),
+        }
+        assert_eq!(next_event(&mut events).await, RelayEvent::Connected);
+
+        client.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_slow_dial_ends_the_driver_at_once() {
+        // Accepts TCP and never completes the upgrade, so the dial would sit
+        // out its whole handshake timeout if shutdown could not interrupt it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                held.push(tcp);
+            }
+        });
+
+        let client = RelayClient::connect(&format!("ws://{addr}"), None, None);
+        let mut events = client.events().expect("first take");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client.shutdown();
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while events.recv().await.is_some() {}
+        })
+        .await;
+        assert!(closed.is_ok(), "shutdown waited for the dial to time out");
+        server.abort();
     }
 
     #[tokio::test]

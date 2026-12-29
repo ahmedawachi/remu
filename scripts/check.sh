@@ -15,6 +15,15 @@ HARDWARE=${1:-}
 
 step() { printf '\n\033[1;34m==> %s\033[0m\n' "$1"; }
 
+step "No TLS stack that needs cmake, nasm or OpenSSL"
+# rustls with ring is the only TLS this project links. aws-lc needs cmake and
+# nasm, which neither CI nor the release machines install; OpenSSL would make
+# the relay's static musl build depend on a C library it does not ship.
+if grep -nE '^name = "(aws-lc-rs|aws-lc-sys|openssl-sys|native-tls)"$' Cargo.lock; then
+  echo "Cargo.lock pulls in a forbidden TLS crate (above); find who with: cargo tree -i <name>" >&2
+  exit 1
+fi
+
 step "Formatting"
 cargo fmt --all --check
 

@@ -14,7 +14,11 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, _out: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.add_space(space::XS);
         cell(ui, state, &format!("Remu · v{}", state.version));
-        cell(ui, state, &format!("Relay: {}", state.settings.relay_url));
+        cell(
+            ui,
+            state,
+            &format!("Relay: {}", state.settings.effective_relay_url()),
+        );
         cell(ui, state, &format!("Status: {}", state.link.label()));
         if !state.secret_backend_is_keychain {
             // Said out loud rather than downgrading silently: the password is

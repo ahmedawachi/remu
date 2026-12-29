@@ -31,7 +31,9 @@ pub use control::{
 };
 pub use input::{InputEvent, KeyCode, KeyModifiers, MouseButton};
 pub use peer::{IdError, PeerId, SessionId, PEER_ID_MAX, PEER_ID_MIN};
-pub use settings::{AcceptPolicy, ConnectionRecord, Quality, Settings, Theme, TurnConfig};
+pub use settings::{
+    migrate, AcceptPolicy, ConnectionRecord, Migration, Quality, Settings, Theme, TurnConfig,
+};
 pub use signaling::{
     ClientToServer, ErrorCode, IceCandidate, RejectReason, SdpKind, ServerToClient,
     SessionDescription, TurnServer, MAX_SIGNALING_MESSAGE_BYTES,

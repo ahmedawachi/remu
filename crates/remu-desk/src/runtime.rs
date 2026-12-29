@@ -30,9 +30,10 @@ use remu_proto::{
     InputEvent, PeerId, RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats,
     Settings, TransferError,
 };
-use remu_session::peer::{ConnState, IceConfig, PeerSession, Role, SessionEvent};
+use remu_session::ice::{self, IceConfig, IceOffer};
+use remu_session::peer::{ConnState, PeerSession, Role, SessionEvent};
 use remu_session::transfer::{FileReceiver, FileSender};
-use remu_session::{RelayClient, RelayEvent, SessionError};
+use remu_session::{DialError, RelayClient, RelayEvent, SessionError};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -663,6 +664,9 @@ async fn drive(
     let mut relay_events = relay.events();
     // A relay reconnect asked for while a session was up, done once it ends.
     let mut relay_reconnect_pending = false;
+    // The last dial failure toasted, so a relay that stays down is announced
+    // once rather than on every retry. Cleared when the relay welcomes us.
+    let mut relay_problem: Option<DialError> = None;
     // The app's one clipboard owner; see `ClipboardWorker` for why it outlives
     // every session.
     let clipboard = ClipboardWorker::spawn();
@@ -846,8 +850,16 @@ async fn drive(
                 match event {
                     RelayEvent::Connected => ui.send(Update::Link(LinkStatus::Connecting)),
                     RelayEvent::Welcome { peer_id } => {
+                        relay_problem = None;
                         ui.send(Update::MyId(peer_id));
                         ui.send(Update::Link(LinkStatus::Ready));
+                    }
+                    RelayEvent::Unreachable(err) => {
+                        let sentence = err.to_string();
+                        ui.send(Update::Link(LinkStatus::Failed(sentence.clone())));
+                        if is_new_relay_problem(&mut relay_problem, err) {
+                            ui.toast(true, sentence);
+                        }
                     }
                     RelayEvent::Disconnected { reason } => {
                         ui.send(Update::Link(LinkStatus::Failed(reason)));
@@ -1032,12 +1044,23 @@ async fn send_copied_text(
     }
 }
 
+/// Whether a failed relay dial deserves a toast: only when it is not the
+/// problem already announced. The status line shows every attempt; a toast per
+/// retry would bury everything else under one unchanging message.
+fn is_new_relay_problem(last: &mut Option<DialError>, err: DialError) -> bool {
+    if last.as_ref() == Some(&err) {
+        return false;
+    }
+    *last = Some(err);
+    true
+}
+
 fn connect_relay(settings: &Settings, ui: &Emitter) -> RelayClient {
     ui.send(Update::Link(LinkStatus::Connecting));
     RelayClient::connect(
-        &settings.relay_url,
+        settings.effective_relay_url(),
         Some(settings.alias.clone()).filter(|a| !a.trim().is_empty()),
-        Some(settings.relay_token.clone()).filter(|t| !t.is_empty()),
+        settings.relay_token_to_send().map(str::to_owned),
     )
 }
 
@@ -1167,7 +1190,8 @@ async fn handle_relay_message(
             }
             let proof = needs_password.then(|| auth::challenge_response(&password, &nonce));
 
-            match start_controller(session_id, from, settings, session_tx).await {
+            let ice = ice_config(settings, relay.ice_offer().as_ref());
+            match start_controller(session_id, from, ice, session_tx).await {
                 Ok((peer_session, offer)) => {
                     relay.send(ClientToServer::Offer {
                         to: from,
@@ -1328,18 +1352,12 @@ impl Ends {
 async fn start_controller(
     session_id: SessionId,
     remote: PeerId,
-    settings: &Settings,
+    ice: IceConfig,
     events: &mpsc::Sender<SessionEvent>,
 ) -> Result<(Arc<PeerSession>, SessionDescription), String> {
-    let peer = PeerSession::new(
-        session_id,
-        Role::Controller,
-        remote,
-        ice_config(settings),
-        events.clone(),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let peer = PeerSession::new(session_id, Role::Controller, remote, ice, events.clone())
+        .await
+        .map_err(|e| e.to_string())?;
     let peer = Arc::new(peer);
     let offer = peer.create_offer().await.map_err(|e| e.to_string())?;
     Ok((peer, offer))
@@ -1377,7 +1395,7 @@ async fn begin_host(
             waiting.session_id,
             Role::Host,
             waiting.from,
-            ice_config(settings),
+            ice_config(settings, relay.ice_offer().as_ref()),
             events.clone(),
         )
         .await
@@ -1414,11 +1432,19 @@ async fn begin_host(
     Ok(active)
 }
 
-fn ice_config(settings: &Settings) -> IceConfig {
-    IceConfig {
-        turn: settings.turn.is_configured().then(|| settings.turn.clone()),
-        ..IceConfig::default()
+/// The STUN and TURN servers for a session starting now: what the relay
+/// offered, the user's own TURN entry, and the public STUN server when the
+/// relay offered no STUN. See `remu_session::ice::plan`.
+fn ice_config(settings: &Settings, offered: Option<&IceOffer>) -> IceConfig {
+    let (config, dropped) = ice::plan(&ice::IceInputs {
+        offered,
+        own_turn: &settings.turn,
+        now: Instant::now(),
+    });
+    for (url, why) in dropped {
+        tracing::warn!(%url, %why, "ICE server left out of this session");
     }
+    config
 }
 
 /// Decode → RGBA → UI, on its own thread.
@@ -2624,16 +2650,45 @@ mod tests {
     }
 
     #[test]
-    fn ice_config_carries_turn_only_when_one_is_configured() {
+    fn a_session_uses_the_relays_turn_and_always_has_stun() {
         let mut settings = Settings::default();
-        assert!(ice_config(&settings).turn.is_none());
+        let alone = ice_config(&settings, None);
+        assert_eq!(alone.servers.len(), 1, "STUN only, with nothing offered");
         assert!(
-            !ice_config(&settings).stun.is_empty(),
+            !alone.servers[0].urls.is_empty(),
             "STUN must always be present or nothing traverses NAT"
         );
 
-        settings.turn.url = "turn:turn.example.com:3478".into();
-        assert!(ice_config(&settings).turn.is_some());
+        let offer = IceOffer {
+            stun: vec!["stun:relay.example.com:3478".into()],
+            turn: vec![remu_proto::TurnServer {
+                urls: vec!["turn:relay.example.com:3478?transport=udp".into()],
+                username: "1798675200:ab".into(),
+                credential: "cred".into(),
+            }],
+            ttl: Duration::from_secs(43_200),
+            received: Instant::now(),
+        };
+        settings.turn = remu_proto::TurnConfig {
+            url: "turn:turn.example.org:3478".into(),
+            username: "me".into(),
+            credential: "pw".into(),
+        };
+        let config = ice_config(&settings, Some(&offer));
+        let urls: Vec<&str> = config
+            .servers
+            .iter()
+            .flat_map(|s| s.urls.iter().map(String::as_str))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "stun:relay.example.com:3478",
+                "turn:relay.example.com:3478?transport=udp",
+                "turn:turn.example.org:3478"
+            ]
+        );
+        assert_eq!(config.servers[1].credential, "cred");
     }
 
     fn emitter(budgets: [usize; 4]) -> (Emitter, Receiver<Update>) {
@@ -2774,6 +2829,26 @@ mod tests {
         }
         row.phase = TransferPhase::Active;
         assert_eq!(Update::Transfer(row).shed(), Some(Shed::Progress));
+    }
+
+    #[test]
+    fn a_relay_that_stays_down_is_announced_once_and_a_new_problem_again() {
+        let refused = DialError::Refused {
+            host: "relay.example.com".into(),
+            port: 443,
+        };
+        let mut last = None;
+        assert!(is_new_relay_problem(&mut last, refused.clone()));
+        assert!(!is_new_relay_problem(&mut last, refused.clone()));
+        assert!(!is_new_relay_problem(&mut last, refused.clone()));
+        let expired = DialError::ExpiredCertificate {
+            host: "relay.example.com".into(),
+        };
+        assert!(is_new_relay_problem(&mut last, expired));
+        assert!(
+            is_new_relay_problem(&mut last, refused),
+            "going back to an earlier problem is news again"
+        );
     }
 
     #[test]

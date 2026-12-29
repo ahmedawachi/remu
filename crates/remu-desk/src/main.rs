@@ -13,6 +13,8 @@ fn main() -> eframe::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    // Before anything can open a TLS connection; see the function's docs.
+    remu_session::tls::install_process_provider();
 
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 760.0])

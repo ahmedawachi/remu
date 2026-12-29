@@ -21,6 +21,7 @@ use crate::state::{
 use crate::store::Store;
 use crate::theme::{self, space, Palette};
 use crate::views;
+use remu_proto::Migration;
 
 /// Vertical room reserved at the top of the sidebar for the macOS traffic
 /// lights, which float over the content because the window uses a full-size
@@ -113,6 +114,19 @@ impl DeskApp {
         // Read once up front. Neither probe prompts, and without this the
         // Settings pills say "unknown" until someone clicks a request button.
         app.refresh_permissions();
+        for migration in app.store.migrations().to_vec() {
+            match migration {
+                // Longer than an ordinary toast: it is read once, on a launch
+                // where the user was not expecting anything to have changed.
+                Migration::RelayDefaultMovedToPublic => app.toast_lasting(
+                    std::time::Duration::from_secs(15),
+                    ToastKind::Info,
+                    "Remu now connects through the public server remu.guardyn.dev. \
+                     Your relay address was the old built-in ws://localhost:8765; \
+                     change it under Settings if you run your own relay.",
+                ),
+            }
+        }
         app
     }
 
@@ -284,13 +298,22 @@ impl DeskApp {
     }
 
     fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
+        self.toast_lasting(std::time::Duration::from_millis(3500), kind, text);
+    }
+
+    fn toast_lasting(
+        &mut self,
+        lasting: std::time::Duration,
+        kind: ToastKind,
+        text: impl Into<String>,
+    ) {
         let id = self.next_toast;
         self.next_toast += 1;
         self.state.toasts.push(crate::state::Toast {
             id,
             kind,
             text: text.into(),
-            expires_at: Instant::now() + std::time::Duration::from_millis(3500),
+            expires_at: Instant::now() + lasting,
         });
     }
 
