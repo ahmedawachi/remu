@@ -48,6 +48,9 @@ pub struct RelayConfig {
     /// Open connections one client (an IPv4 address or an IPv6 /64) may hold.
     /// Zero means no cap.
     pub max_connections_per_ip: usize,
+    /// Open connections one IPv6 /48 may hold across all its /64s. Zero means
+    /// no cap.
+    pub max_connections_per_ipv6_48: usize,
     /// How long a new connection may go without registering before it is
     /// closed. Zero means no limit.
     pub register_timeout: Duration,
@@ -82,6 +85,7 @@ impl Default for RelayConfig {
             connect_burst: 20,
             max_connections: 20_000,
             max_connections_per_ip: 64,
+            max_connections_per_ipv6_48: 256,
             register_timeout: Duration::from_secs(10),
             refusal_linger: Duration::from_secs(30),
             heartbeat: Duration::from_secs(20),

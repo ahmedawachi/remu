@@ -112,6 +112,15 @@ struct Cli {
     #[arg(long, env = "REMU_RELAY_MAX_CONNECTIONS_PER_IP", default_value_t = 64)]
     max_connections_per_ip: usize,
 
+    /// Open connections one IPv6 /48 may hold across all its /64s; past it,
+    /// upgrades get 429. 0 means no cap.
+    #[arg(
+        long,
+        env = "REMU_RELAY_MAX_CONNECTIONS_PER_IPV6_48",
+        default_value_t = 256
+    )]
+    max_connections_per_ipv6_48: usize,
+
     /// Seconds a new connection may go without registering before it is
     /// closed. 0 means no limit.
     #[arg(long, env = "REMU_RELAY_REGISTER_TIMEOUT_SECS", default_value_t = 10)]
@@ -162,6 +171,7 @@ impl Cli {
             connect_burst: self.connect_burst,
             max_connections: self.max_connections,
             max_connections_per_ip: self.max_connections_per_ip,
+            max_connections_per_ipv6_48: self.max_connections_per_ipv6_48,
             register_timeout: Duration::from_secs(self.register_timeout_secs),
             refusal_linger: Duration::from_secs(self.refusal_linger_secs),
             heartbeat: Duration::from_secs(self.heartbeat_secs),

@@ -136,6 +136,7 @@ the defaults:
 | Situation | The relay does |
 |---|---|
 | more than 64 open connections from one client | HTTP 429 on the upgrade |
+| more than 256 open connections from one IPv6 /48, across its /64s | HTTP 429 on the upgrade |
 | more than 20000 open connections in total | HTTP 503 on the upgrade |
 | no `register` within 10 s of connecting | close 1008 `register timeout` |
 | `register` refused as `unsupported-protocol` or `unauthorized` | the `error`, then close 1008 after 30 s |

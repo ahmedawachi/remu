@@ -40,6 +40,20 @@ impl LimitKey {
             }
         }
     }
+
+    /// The IPv6 /48 this key belongs to, which shares a looser cap of its
+    /// own.
+    ///
+    /// A /48 is one site's, and tunnel brokers hand them out free; with only
+    /// the /64 counted, one holds 65536 keys' worth of connections and can
+    /// fill the relay alone. IPv4 has no wider unit worth counting: a /24 is
+    /// routinely many unrelated customers.
+    pub fn v6_site(self) -> Option<u64> {
+        match self {
+            LimitKey::V4(_) => None,
+            LimitKey::V6Prefix64(prefix) => Some(prefix >> 16),
+        }
+    }
 }
 
 impl ClientAddr {
@@ -199,6 +213,18 @@ mod tests {
         assert_eq!(LimitKey::of(a), LimitKey::of(b));
         assert_ne!(LimitKey::of(a), LimitKey::of(other));
         assert_eq!(LimitKey::of(a), LimitKey::V6Prefix64(0x2001_0db8_0001_0002));
+    }
+
+    #[test]
+    fn every_64_in_one_ipv6_48_shares_a_site_and_ipv4_has_none() {
+        let a = LimitKey::of("2001:db8:1:2::1".parse().unwrap());
+        let b = LimitKey::of("2001:db8:1:ffff::1".parse().unwrap());
+        let other = LimitKey::of("2001:db8:2:2::1".parse().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(a.v6_site(), b.v6_site());
+        assert_ne!(a.v6_site(), other.v6_site());
+        assert_eq!(a.v6_site(), Some(0x2001_0db8_0001));
+        assert_eq!(LimitKey::of(v4(198, 51, 100, 1)).v6_site(), None);
     }
 
     #[test]

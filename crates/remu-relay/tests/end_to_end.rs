@@ -1366,8 +1366,8 @@ async fn a_relay_with_no_ice_servers_says_so_with_empty_lists() {
 }
 
 /// The HTTP status an upgrade was refused with.
-async fn refused_upgrade_status(url: String) -> u16 {
-    match timeout(DEADLINE, connect_async(url))
+async fn refused_upgrade_status(request: impl IntoClientRequest + Unpin) -> u16 {
+    match timeout(DEADLINE, connect_async(request))
         .await
         .expect("the relay answered within the deadline")
     {
@@ -1388,6 +1388,26 @@ async fn refuses_an_upgrade_past_one_clients_connection_cap_with_429() {
     let (_b, _) = relay.registered(None, None).await;
 
     assert_eq!(refused_upgrade_status(relay.url()).await, 429);
+}
+
+#[tokio::test]
+async fn refuses_an_ipv6_48_spread_over_its_64s_past_its_share_with_429() {
+    let relay = TestRelay::start_with(RelayConfig {
+        trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        max_connections_per_ipv6_48: 2,
+        ..Default::default()
+    })
+    .await;
+    let _a = Client::connect_forwarded(&relay.url(), "2001:db8:1:1::1").await;
+    let _b = Client::connect_forwarded(&relay.url(), "2001:db8:1:2::1").await;
+
+    let mut third = relay.url().into_client_request().expect("a valid test URL");
+    third.headers_mut().insert(
+        "x-forwarded-for",
+        "2001:db8:1:3::1".parse().expect("a valid header value"),
+    );
+    assert_eq!(refused_upgrade_status(third).await, 429);
+    let _elsewhere = Client::connect_forwarded(&relay.url(), "2001:db8:2:1::1").await;
 }
 
 #[tokio::test]

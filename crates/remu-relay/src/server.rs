@@ -18,7 +18,7 @@ use crate::client_addr;
 use crate::config::RelayConfig;
 use crate::connection;
 use crate::error::RelayError;
-use crate::limits::{Connections, Refused};
+use crate::limits::{Caps, Connections, Refused};
 use crate::rate::RateLimiter;
 use crate::registry::Registry;
 
@@ -72,7 +72,11 @@ impl Relay {
             .map_err(|source| RelayError::Bind { addr, source })?;
         let local_addr = listener.local_addr().map_err(RelayError::LocalAddr)?;
         let limiter = RateLimiter::from_config(&config);
-        let connections = Connections::new(config.max_connections, config.max_connections_per_ip);
+        let connections = Connections::new(Caps {
+            total: config.max_connections,
+            per_key: config.max_connections_per_ip,
+            per_site: config.max_connections_per_ipv6_48,
+        });
         Ok(Self {
             listener,
             local_addr,
@@ -180,6 +184,10 @@ async fn ws_handler(
         Ok(slot) => slot,
         Err(Refused::PerAddress) => {
             debug!(ip = %client.ip, "refused an upgrade: too many connections from this client");
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        Err(Refused::PerSite) => {
+            debug!(ip = %client.ip, "refused an upgrade: too many connections from this /48");
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
         Err(Refused::Total) => {
