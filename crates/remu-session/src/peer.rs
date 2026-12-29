@@ -505,6 +505,9 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         match event.candidate.to_json() {
             Ok(init) => {
+                // "typ host", "srflx" or "relay": the one line that says whether
+                // STUN and TURN answered when a connection will not come up.
+                tracing::debug!(candidate = %init.candidate, "gathered a local ICE candidate");
                 self.shared
                     .emit(SessionEvent::LocalIce(from_webrtc_ice(&init)))
                     .await

@@ -16,6 +16,10 @@
 //! ```text
 //! cargo test -p remu-desk --test end_to_end -- --ignored --nocapture
 //! ```
+//!
+//! Set `REMU_E2E_RELAY` to a relay URL (for example `wss://remu.guardyn.dev`)
+//! to run the same session through that relay and its ICE servers instead of
+//! the local one: the check that a release works against the real server.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -102,7 +106,10 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
         .await
         .expect("bind the relay")
     });
-    let url = format!("ws://127.0.0.1:{}", relay.local_addr().port());
+    let url = std::env::var("REMU_E2E_RELAY")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| format!("ws://127.0.0.1:{}", relay.local_addr().port()));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     relay_rt.spawn(async move {
         let _ = relay
