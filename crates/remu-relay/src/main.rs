@@ -217,7 +217,9 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("  local:   ws://localhost:{}", addr.port());
     info!("  health:  http://localhost:{}/healthz", addr.port());
-    if let Some(lan) = primary_lan_ipv4() {
+    // Bound to one address (loopback behind a proxy, say), the LAN address is
+    // not where peers can reach this relay, so it is not offered.
+    if let Some(lan) = primary_lan_ipv4().filter(|_| addr.ip().is_unspecified()) {
         // The one line users actually need: what to type on the other machine.
         info!(
             "  LAN:     ws://{}:{}   <- share this with peers on this network",
