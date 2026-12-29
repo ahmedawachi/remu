@@ -26,6 +26,7 @@ use crate::store::Store;
 use crate::theme::{self, space, Palette};
 use crate::views;
 use remu_proto::{InputEvent, Migration};
+use zeroize::Zeroize;
 
 /// Vertical room reserved at the top of the sidebar for the macOS traffic
 /// lights, which float over the content because the window uses a full-size
@@ -202,19 +203,21 @@ impl DeskApp {
                     if !controller {
                         session.permissions = self.state.settings.host_permissions();
                     }
-                    self.state.session = Some(session);
-                    self.state.route = Route::Session;
+                    self.state.begin_session(session);
                     // Only a connection that actually happened is worth
                     // remembering, which is why this is here and not at Connect.
                     let _ = self.store.touch_contact(remote, now_ms());
                     self.state.history = self.store.history().to_vec();
                 }
-                Update::SessionEnded(reason) => {
-                    self.state.session = None;
-                    if self.state.route == Route::Session {
-                        self.state.route = Route::NewConnection;
+                Update::SessionEnded(end) => {
+                    if !self.state.end_session(&end) {
+                        self.toast(ToastKind::Info, format!("Session ended: {}", end.why));
                     }
-                    self.toast(ToastKind::Info, format!("Session ended — {reason}"));
+                }
+                Update::Reconnect(state) => {
+                    if let Some(ended) = self.state.ended.as_mut() {
+                        ended.reconnect = state;
+                    }
                 }
                 // The pixels are in the frame slot, taken once per frame below,
                 // so this only has to exist to wake the UI.
@@ -280,6 +283,12 @@ impl DeskApp {
                 Update::ChannelsOpen => {
                     if let Some(session) = self.state.session.as_mut() {
                         session.channels_open = true;
+                        if session.role_is_controller {
+                            self.state.ended = None;
+                            // It has done its work. The engine keeps its own
+                            // copy, for as long as a lost session may need it.
+                            self.state.connect_password.zeroize();
+                        }
                     }
                 }
                 Update::DownloadDirPicked(path) => match path.to_str() {
@@ -405,7 +414,15 @@ impl DeskApp {
                     Err(why) => self.toast(ToastKind::Error, why),
                 }
             }
+            Action::Reconnect => self.engine.send(Command::Reconnect),
+            Action::StopReconnecting => self.engine.send(Command::StopReconnecting),
             Action::Navigate(route) => {
+                if route != Route::Session
+                    && self.state.session.is_none()
+                    && self.state.ended.take().is_some()
+                {
+                    self.engine.send(Command::ForgetSession);
+                }
                 if route == Route::Settings {
                     self.refresh_autostart();
                 }
@@ -810,6 +827,10 @@ impl DeskApp {
 }
 
 impl eframe::App for DeskApp {
+    fn on_exit(&mut self) {
+        self.engine.shutdown();
+    }
+
     /// Runs while the window is minimized too, when `ui` does not, so a call
     /// that comes in then is still seen.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

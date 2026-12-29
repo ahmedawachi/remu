@@ -4215,6 +4215,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

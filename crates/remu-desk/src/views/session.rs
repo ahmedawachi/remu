@@ -14,7 +14,7 @@ use remu_proto::{DisplayInfo, InputEvent};
 use crate::stage_view::{self, ViewMode};
 use crate::state::{Action, AppState, Edit, SessionUi, SidePanel, TransferPhase, TransferRow};
 use crate::theme::{radius, space, Palette, StatusTone};
-use crate::views::session_menus;
+use crate::views::{ended, session_menus};
 use crate::widgets;
 
 const TOOLBAR_HEIGHT: f32 = 34.0;
@@ -25,6 +25,10 @@ const CONTROLS_WIDTH: f32 = 420.0;
 pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     let palette = &state.palette;
     let Some(session) = state.session.as_ref() else {
+        if let Some(ended) = state.ended.as_ref() {
+            ended::show(ui, palette, ended, out);
+            return;
+        }
         widgets::card(palette).show(ui, |ui| {
             widgets::hint(ui, palette, "No session is running.");
         });

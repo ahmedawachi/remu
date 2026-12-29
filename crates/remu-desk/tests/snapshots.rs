@@ -407,6 +407,23 @@ fn controlling_another_computer_in_fullscreen() {
     shoot("session_fullscreen", state);
 }
 
+#[test]
+fn a_session_that_was_lost() {
+    let mut state = lived_in(Route::Session);
+    state.ended = Some(remu_desk::state::EndedUi {
+        remote: remu_proto::PeerId::new(987_654_321).expect("valid id"),
+        alias: Some("Reception PC".to_owned()),
+        why: "The other desk went offline.".to_owned(),
+        reconnect: remu_desk::reconnect::Reconnect::Offered {
+            note: Some("The other desk is in another session.".to_owned()),
+            password_gone: false,
+        },
+        view_only: false,
+        view_mode: remu_desk::stage_view::ViewMode::Fit,
+    });
+    shoot("session_lost", state);
+}
+
 /// The narrowest supported window. Catches the negative-width panics and the
 /// squeezed two-column layouts that only appear when the user drags the frame in.
 #[test]

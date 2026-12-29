@@ -77,7 +77,7 @@ controller                  relay                    host
 | `answer` | Host's SDP answer. |
 | `ice` | An ICE candidate, either direction. |
 | `reject` | This attempt is refused; carries a `RejectReason`. |
-| `bye` | This session is over. |
+| `bye` | This session is over. The relay also sends one itself, in the name of a desk that disconnected; see [Ending a session](#ending-a-session). |
 | `ice-servers` | Ask for a fresh `ice-servers` answer. A bare `{"type":"ice-servers"}`; answered only after `register`. |
 | `ping` | Liveness probe. |
 
@@ -198,6 +198,7 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | `desk-info` | either | What this desk runs; see [What a desk says about itself](#what-a-desk-says-about-itself). |
 | `lock-screen` | controller → host | Lock the host's screen. |
 | `lock-screen-failed` | host → controller | The lock asked for did not happen. |
+| `goodbye` | either | This side is ending the session on purpose; see [Ending a session](#ending-a-session). |
 | `permissions` | host → controller | What the host currently allows. |
 | `stats` | host → controller | fps, bitrate, RTT, dropped frames. |
 | `file-meta` | either | Announces an incoming file. |
@@ -256,6 +257,30 @@ Ctrl+Cmd+Q on macOS, and answers only if it could not, with `lock-screen-failed`
 A host that never sends `desk-info` predates all of this and drops `lock-screen` unanswered, so a
 controller must not offer it there. Adding the kinds needed no version bump; see
 [Versioning](#8-versioning).
+
+### Ending a session
+
+A relay `bye` does not say why. The relay sends the same one when a desk hangs up and when its
+connection to the relay drops, and a controller that calls a lost desk back has to tell them apart.
+So a desk ending a session on purpose, by its user's choice or because Remu is quitting, sends
+`goodbye`, a bare kind, as its last control message and keeps the connection open about 300 ms for it
+to leave. If the other side has sent `desk-info`, it also gets a relay `reject` with the reason
+`cancelled` in place of a `bye`, in case the peer connection was already gone. A side that has not
+sent `desk-info` gets the plain `bye` it has always had.
+
+| What arrives | From a desk that sent `desk-info` | From one that did not |
+|---|---|---|
+| `goodbye`, or `reject` / `cancelled` for a session that is up | ended on purpose | |
+| relay `bye` | the desk vanished | ended on purpose |
+| the peer connection closes with neither | lost | lost |
+
+After a session is lost the controller may call again. That is an ordinary attempt with a new session
+ID, a new nonce and a new proof of the password: nothing on the wire marks it as a second one. Remu
+does it by itself only when the host said `unattended`, with growing pauses (2, 4, 8, 16, 30, 60 and
+60 seconds) that restart only after a session has lasted 30 seconds. `declined`, `bad-password`,
+`cancelled` and `protocol-mismatch` stop it, and so does an offer left unanswered, which means someone
+is being asked. A side that notices the loss first sends the other a relay `bye`, so that a host still
+holding the dead session is free for the next attempt; until then it answers `busy`.
 
 ### Clipboard
 

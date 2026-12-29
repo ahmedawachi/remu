@@ -41,6 +41,7 @@ sha2 = "0.10"
 hmac = "0.12"
 subtle = "2"
 rand = "0.8"
+zeroize = "1"
 
 # --- media ---
 scap = "0.0.8"

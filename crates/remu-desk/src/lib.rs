@@ -6,6 +6,7 @@ pub mod fonts;
 pub mod keyframes;
 pub mod lock_screen;
 pub mod mac_setup;
+pub mod reconnect;
 pub mod runtime;
 pub mod special_keys;
 pub mod stage_view;

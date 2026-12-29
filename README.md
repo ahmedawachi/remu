@@ -86,6 +86,11 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 | ✅ | **File transfer** | Both directions: a prompt on the receiving side, progress, cancel, drag and drop, verified by SHA-256 before the file is given its name. |
 | ✅ | **Clipboard sync** | Text, both directions, on the copies and pastes that ask for it. Each desk enforces its own setting. |
 | ✅ | **Multi-monitor** | The controller picks which of the host's displays it sees, when the host allows it; a display the host cannot place input on is view only. |
+| ✅ | **Shortcuts for the other system** | A Keys menu sends what the controller's own system would act on: Alt+Tab, the Windows key, Cmd+Space, Print Screen, locking the screen. It lists the host's shortcuts, and every key is released again. |
+| ✅ | **View only** | One click stops the keyboard, mouse and clipboard going out and releases what is held. |
+| ✅ | **View sizes** | Fitted, original size with panning, or fullscreen with the toolbar on the top edge. |
+| ✅ | **Reconnecting** | A lost session says why and offers a way back; an unattended desk is called again by itself for a few minutes. A session someone ended is left alone. |
+| ✅ | **Starting with the computer** | A per-user setting: LaunchAgent, `Run` key or XDG autostart. |
 | 🚧 | **Session recording** | Protocol support exists; the UI does not drive it yet. |
 
 What this alpha label means in practice: the happy path works and is tested, but it has been run on
@@ -313,10 +318,13 @@ head-of-line blocked every mouse move behind it).
   peer.
   It is the only test that can catch the layers disagreeing.
 
+- **Losing a session and getting it back**, through a real relay and real WebRTC, without a screen: a
+  scripted host vanishes, says goodbye, or predates the difference, and the controller calls back
+  with a fresh proof of the password only when it should.
 - **34 relay integration tests** drive a real server on an ephemeral port with real WebSocket
   clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
-- **10 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching
+- **16 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching
   to the window bottom, the ID chip clipped against the frame — passed every assertion we had and
   were only visible in a picture. `UPDATE_SNAPSHOTS=1` to re-baseline.
 - **Codec tests assert exact BT.601 values** against an independent float reference, so the
@@ -344,6 +352,12 @@ Linux — so the app looks native and no proprietary font ships in the binary.
   existing `VideoEncoder` trait — that is why the trait exists.
 - **You supply TURN.** Only STUN is configured. Strict corporate NATs need a TURN server such as
   [coturn](https://github.com/coturn/coturn); set it in Settings.
+- **Ctrl+Alt+Del cannot be sent to a Windows desk.** Windows takes it only from a keyboard or a
+  privileged service. The Keys menu offers Task Manager (Ctrl+Shift+Esc) and says why.
+- **Starting with the computer means at sign-in.** A computer that has restarted cannot be reached
+  until someone signs in to it.
+- **Reconnecting** keeps the password in memory for up to ten minutes after a session is lost, and
+  overwrites it as soon as the session is ended, closed or given up. It is never written down for this.
 - **Session recording** has protocol support but is not driven by the UI yet.
 - **File transfer** has no size limit and no free-space check: the prompt shows the size, and a disk
   that fills fails the transfer with the OS's own message. Folders are not sent, only files. Received

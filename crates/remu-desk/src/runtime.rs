@@ -36,11 +36,13 @@ use remu_session::transfer::{FileReceiver, FileSender};
 use remu_session::{DialError, RelayClient, RelayEvent, SessionError};
 use tokio::sync::mpsc;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
 use crate::displays::{self, HostDisplays, InputTarget, SwitchDecision};
 use crate::keyframes::{ForcedKeyframes, KeyframeRequests};
 use crate::lock_screen;
+use crate::reconnect::{Reconnect, Redial, Step};
 use crate::special_keys;
 use crate::state::{LinkStatus, TransferFailure, TransferPhase, TransferRow};
 use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Transfers};
@@ -86,6 +88,12 @@ pub enum Command {
     AcceptIncoming,
     DeclineIncoming,
     EndSession,
+    /// Controller side: get back into the session that was lost, now.
+    Reconnect,
+    /// Controller side: make no more automatic attempts to get back.
+    StopReconnecting,
+    /// Controller side: the user moved on; keep nothing about the lost session.
+    ForgetSession,
     SendChat(String),
     /// Controller side: text to put on the host's clipboard ahead of the paste
     /// keystroke that follows it.
@@ -124,7 +132,9 @@ pub enum Update {
         alias: Option<String>,
         controller: bool,
     },
-    SessionEnded(String),
+    SessionEnded(SessionEnd),
+    /// Controller side: where getting back into a lost session stands.
+    Reconnect(Reconnect),
     /// A decoded frame is waiting in [`Runtime::take_frame`]. The pixels are
     /// not in the update: see [`FrameSlot`].
     FrameReady {
@@ -170,6 +180,17 @@ pub enum Update {
     ControlAsked,
 }
 
+/// How a session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub remote: PeerId,
+    pub controller: bool,
+    /// In words, for the user.
+    pub why: String,
+    /// Set when nobody ended it and this desk was controlling: the way back.
+    pub reconnect: Option<Reconnect>,
+}
+
 impl std::fmt::Debug for Update {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -191,7 +212,10 @@ impl std::fmt::Debug for Update {
                     "SessionStarted(remote={remote}, controller={controller})"
                 )
             }
-            Update::SessionEnded(reason) => write!(f, "SessionEnded({reason})"),
+            Update::SessionEnded(end) => {
+                write!(f, "SessionEnded({}, {:?})", end.why, end.reconnect)
+            }
+            Update::Reconnect(state) => write!(f, "Reconnect({state:?})"),
             Update::FrameReady { width, height } => write!(f, "FrameReady({width}x{height})"),
             Update::HostOs(os) => write!(f, "HostOs({os:?})"),
             Update::Permissions(p) => write!(f, "Permissions({p:?})"),
@@ -249,6 +273,7 @@ impl Update {
             | Update::IncomingWithdrawn
             | Update::SessionStarted { .. }
             | Update::SessionEnded(_)
+            | Update::Reconnect(_)
             | Update::Transfer(_)
             | Update::ChannelsOpen
             | Update::DownloadDirPicked(_) => None,
@@ -322,6 +347,13 @@ impl FrameSlot {
     }
 }
 
+/// How long the peer connection stays open after a goodbye, so it is sent
+/// rather than thrown away with the connection.
+const FAREWELL: Duration = Duration::from_millis(300);
+
+/// How long quitting waits for the engine to say goodbye.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
+
 /// Handle to the engine. Dropping it shuts everything down.
 pub struct Runtime {
     commands: mpsc::UnboundedSender<Command>,
@@ -331,6 +363,8 @@ pub struct Runtime {
     frames: Arc<FrameSlot>,
     /// A file dialog is open, so another is not stacked on top of it.
     dialog_open: Arc<AtomicBool>,
+    /// Disconnects once the engine has stopped.
+    stopped: Receiver<()>,
     tokio: tokio::runtime::Runtime,
 }
 
@@ -360,12 +394,13 @@ impl Runtime {
             repaint: Arc::new(repaint),
         };
         let frames = Arc::new(FrameSlot::default());
-        tokio.spawn(drive(
-            settings,
-            cmd_rx,
-            emitter.clone(),
-            Arc::clone(&frames),
-        ));
+        let (stopped_tx, stopped) = crossbeam_channel::bounded::<()>(0);
+        let engine = drive(settings, cmd_rx, emitter.clone(), Arc::clone(&frames));
+        tokio.spawn(async move {
+            // Dropped when the engine is done, which is what `shutdown` hears.
+            let _stopped = stopped_tx;
+            engine.await;
+        });
 
         Self {
             commands: cmd_tx,
@@ -374,8 +409,17 @@ impl Runtime {
             emitter,
             frames,
             dialog_open: Arc::new(AtomicBool::new(false)),
+            stopped,
             tokio,
         }
+    }
+
+    /// Ends whatever session is up and stops the engine, waiting briefly for
+    /// the other desk to be told. Without that it would take this desk for
+    /// lost, and an unattended one would be called again.
+    pub fn shutdown(&self) {
+        let _ = self.commands.send(Command::Shutdown);
+        let _ = self.stopped.recv_timeout(SHUTDOWN_WAIT);
     }
 
     pub fn send(&self, command: Command) {
@@ -457,7 +501,7 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Shutdown);
+        self.shutdown();
     }
 }
 
@@ -771,26 +815,47 @@ async fn drive(
     // Nonce this host issued for an attempt in flight, single use.
     let mut issued_nonce: Option<(SessionId, String)> = None;
     // Password the controller supplied, held until the challenge arrives.
-    let mut outgoing_password: Option<(SessionId, PeerId, String)> = None;
+    let mut outgoing_password: Option<(SessionId, PeerId, Zeroizing<String>)> = None;
+    // Controller side: the way back into a session that is lost.
+    let mut redial = Redial::default();
+    // Whether the relay has welcomed this desk on the connection it has now.
+    let mut relay_ready = false;
+    // The session the loop last went round with.
+    let mut running: Option<SessionId> = None;
     // Controller side: paces the keyframe requests made before the first
     // picture decodes. Polled only while one is wanted.
     let mut keyframe_tick = tokio::time::interval(KEYFRAME_TICK);
     keyframe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let session = active.as_ref().map(|a| a.session_id);
+        if running.is_some() && session != running {
+            // A fresh channel, so a late event from the old session cannot be
+            // mistaken for the next one's.
+            (session_tx, session_rx) = mpsc::channel(64);
+        }
+        running = session;
+        if active.as_ref().is_some_and(|a| !a.controller) {
+            // This desk is being controlled now; it is not going anywhere.
+            redial.forget();
+        }
+
         if relay_reconnect_pending && active.is_none() && pending.is_none() {
             relay_reconnect_pending = false;
+            relay_ready = false;
             relay.shutdown();
             relay = connect_relay(&settings, &ui);
             relay_events = relay.events();
         }
 
+        let redial_at = redial.wake();
         tokio::select! {
             Some(command) = commands.recv() => {
                 match command {
                     Command::Shutdown => {
+                        redial.forget();
                         if let Some(a) = active.take() {
-                            stop_session(&a).await;
+                            let _ = say_goodbye(a, &relay).await;
                         }
                         relay.shutdown();
                         return;
@@ -801,6 +866,7 @@ async fn drive(
                             relay_reconnect_pending = true;
                             ui.toast(false, "The relay reconnects when this session ends");
                         } else {
+                            relay_ready = false;
                             relay.shutdown();
                             relay = connect_relay(&settings, &ui);
                             relay_events = relay.events();
@@ -816,6 +882,7 @@ async fn drive(
                                 relay_reconnect_pending = true;
                                 ui.toast(false, "The new relay settings apply when this session ends");
                             } else {
+                                relay_ready = false;
                                 relay.shutdown();
                                 relay = connect_relay(&settings, &ui);
                                 relay_events = relay.events();
@@ -838,10 +905,32 @@ async fn drive(
                             ui.toast(true, "Already in a session");
                             continue;
                         }
-                        let session_id = SessionId::random();
-                        outgoing_password = Some((session_id, peer, password));
-                        relay.send(ClientToServer::Connect { to: peer, session_id });
-                        ui.send(Update::Link(LinkStatus::Calling));
+                        let password = Zeroizing::new(password);
+                        redial.first_call(peer, &password);
+                        outgoing_password = Some(call(&relay, &ui, peer, password));
+                    }
+                    Command::Reconnect => {
+                        if active.is_none() && pending.is_none() {
+                            if let Step::Call(peer, password) = redial.now(Instant::now()) {
+                                ui.send(Update::Reconnect(Reconnect::Calling));
+                                outgoing_password = Some(call(&relay, &ui, peer, password));
+                            }
+                        }
+                    }
+                    Command::StopReconnecting => {
+                        if let Some(shown) = redial.stop() {
+                            hang_up(&relay, &ui, &mut outgoing_password);
+                            ui.send(Update::Reconnect(shown));
+                        }
+                    }
+                    Command::ForgetSession => {
+                        if redial.calling() {
+                            hang_up(&relay, &ui, &mut outgoing_password);
+                        }
+                        // A session that came up meanwhile is not a lost one.
+                        if active.is_none() {
+                            redial.forget();
+                        }
                     }
                     Command::AcceptIncoming => {
                         if let Some(p) = pending.take() {
@@ -880,10 +969,11 @@ async fn drive(
                     }
                     Command::EndSession => {
                         if let Some(a) = active.take() {
-                            relay.send(ClientToServer::Bye { to: a.remote, session_id: a.session_id });
-                            stop_session(&a).await;
-                            ui.send(Update::SessionEnded("ended".into()));
-                            ui.send(Update::Link(LinkStatus::Ready));
+                            let (remote, controller) = (a.remote, a.controller);
+                            // Not awaited: the user should not wait on it.
+                            drop(say_goodbye(a, &relay));
+                            redial.forget();
+                            report_end(&ui, remote, controller, "you ended it".into(), None);
                         }
                     }
                     Command::RemoteInput(event) => {
@@ -949,10 +1039,12 @@ async fn drive(
                     RelayEvent::Connected => ui.send(Update::Link(LinkStatus::Connecting)),
                     RelayEvent::Welcome { peer_id } => {
                         relay_problem = None;
+                        relay_ready = true;
                         ui.send(Update::MyId(peer_id));
                         ui.send(Update::Link(LinkStatus::Ready));
                     }
                     RelayEvent::Unreachable(err) => {
+                        relay_ready = false;
                         let sentence = err.to_string();
                         ui.send(Update::Link(LinkStatus::Failed(sentence.clone())));
                         if is_new_relay_problem(&mut relay_problem, err) {
@@ -960,6 +1052,7 @@ async fn drive(
                         }
                     }
                     RelayEvent::Disconnected { reason } => {
+                        relay_ready = false;
                         ui.send(Update::Link(LinkStatus::Failed(reason)));
                     }
                     RelayEvent::Error { message } => ui.toast(true, message),
@@ -967,6 +1060,7 @@ async fn drive(
                         handle_relay_message(
                             msg, &settings, &relay, &ui, &frames, &session_tx, &capture_tx,
                             &mut active, &mut pending, &mut issued_nonce, &mut outgoing_password,
+                            &mut redial,
                         ).await;
                     }
                 }
@@ -996,6 +1090,9 @@ async fn drive(
                     SessionEvent::ChannelsOpen => {
                         if let Some(a) = active.as_mut() {
                             a.channels_open = true;
+                            if a.controller {
+                                redial.up(Instant::now());
+                            }
                             ui.send(Update::ChannelsOpen);
                             on_channels_open(a, &settings, &ui).await;
                         }
@@ -1007,11 +1104,25 @@ async fn drive(
                             }
                         }
                     }
+                    SessionEvent::Control(ControlMessage::Goodbye) => {
+                        if let Some(a) = active.take() {
+                            stop_session(&a).await;
+                            redial.forget();
+                            report_end(&ui, a.remote, a.controller, ENDED_THERE.into(), None);
+                        }
+                    }
                     SessionEvent::Control(msg) => match active.as_mut() {
                         Some(a) if is_file_message(&msg) => {
                             on_file_control(msg, &settings, a, &ui, &transfer_tx).await;
                         }
                         other => {
+                            if let (Some(a), ControlMessage::DeskInfo { unattended, .. }) =
+                                (other.as_deref(), &msg)
+                            {
+                                if a.controller {
+                                    redial.host_said(*unattended);
+                                }
+                            }
                             handle_control(msg, &settings, other, &ui, &clipboard, &copied_tx).await;
                         }
                     },
@@ -1039,13 +1150,20 @@ async fn drive(
                     }
                     SessionEvent::Closed { reason } => {
                         if let Some(a) = active.take() {
+                            // So a desk that is still there, and has not
+                            // noticed, is free for the next attempt.
+                            relay.send(ClientToServer::Bye {
+                                to: a.remote,
+                                session_id: a.session_id,
+                            });
                             stop_session(&a).await;
+                            let why = format!("The connection was lost ({reason}).");
+                            let back = a
+                                .controller
+                                .then(|| redial.lost(Instant::now(), &why))
+                                .flatten();
+                            report_end(&ui, a.remote, a.controller, why, back);
                         }
-                        ui.send(Update::SessionEnded(reason));
-                        ui.send(Update::Link(LinkStatus::Ready));
-                        // A fresh channel, so a late event from the old session
-                        // cannot be mistaken for the next one's.
-                        (session_tx, session_rx) = mpsc::channel(64);
                     }
                 }
             }
@@ -1055,6 +1173,35 @@ async fn drive(
                     let decoded_any = a.decoded_any.load(Ordering::Relaxed);
                     if a.keyframes.tick(Instant::now(), decoded_any) {
                         request_keyframe(a).await;
+                    }
+                }
+            }
+
+            () = tokio::time::sleep_until(redial_at.unwrap_or_else(Instant::now).into()),
+                if redial_at.is_some() =>
+            {
+                let idle = active.is_none() && pending.is_none() && outgoing_password.is_none();
+                match redial.tick(Instant::now(), relay_ready && idle) {
+                    Step::Nothing => {}
+                    Step::Show(shown) => ui.send(Update::Reconnect(shown)),
+                    Step::Call(peer, password) => {
+                        ui.send(Update::Reconnect(Reconnect::Calling));
+                        outgoing_password = Some(call(&relay, &ui, peer, password));
+                    }
+                    Step::HangUp(shown) => {
+                        hang_up(&relay, &ui, &mut outgoing_password);
+                        match active.take() {
+                            Some(a) => {
+                                relay.send(ClientToServer::Bye {
+                                    to: a.remote,
+                                    session_id: a.session_id,
+                                });
+                                stop_session(&a).await;
+                                let why = "The other desk did not answer.".to_owned();
+                                report_end(&ui, a.remote, a.controller, why, Some(shown));
+                            }
+                            None => ui.send(Update::Reconnect(shown)),
+                        }
                     }
                 }
             }
@@ -1081,6 +1228,111 @@ async fn drive(
 
             else => return,
         }
+    }
+}
+
+/// What the user reads when the other desk ends a session.
+const ENDED_THERE: &str = "the other desk ended it";
+
+/// Controller side: places a call. The caller keeps what it returns until the
+/// host's challenge arrives.
+fn call(
+    relay: &RelayClient,
+    ui: &Emitter,
+    peer: PeerId,
+    password: Zeroizing<String>,
+) -> (SessionId, PeerId, Zeroizing<String>) {
+    let session_id = SessionId::random();
+    relay.send(ClientToServer::Connect {
+        to: peer,
+        session_id,
+    });
+    ui.send(Update::Link(LinkStatus::Calling));
+    (session_id, peer, password)
+}
+
+/// Controller side: gives up a call the host has not challenged yet.
+fn hang_up(
+    relay: &RelayClient,
+    ui: &Emitter,
+    outgoing: &mut Option<(SessionId, PeerId, Zeroizing<String>)>,
+) {
+    if let Some((session_id, to, _)) = outgoing.take() {
+        relay.send(ClientToServer::Bye { to, session_id });
+        ui.send(Update::Link(LinkStatus::Ready));
+    }
+}
+
+fn report_end(
+    ui: &Emitter,
+    remote: PeerId,
+    controller: bool,
+    why: String,
+    reconnect: Option<Reconnect>,
+) {
+    ui.send(Update::SessionEnded(SessionEnd {
+        remote,
+        controller,
+        why,
+        reconnect,
+    }));
+    ui.send(Update::Link(LinkStatus::Ready));
+}
+
+/// Ends a session on purpose, and says so.
+///
+/// A relay `bye` does not say it: the relay sends the same one for a desk that
+/// vanished. A desk that sent `desk-info` knows this, and is told with a
+/// goodbye on the control channel and, should that be lost with the
+/// connection, a `reject` through the relay. An older one takes any `bye` for
+/// a hang-up, and gets that.
+///
+/// Sharing stops before this returns; the task it returns is only the
+/// connection staying open long enough for the goodbye to leave.
+fn say_goodbye(mut active: Active, relay: &RelayClient) -> tokio::task::JoinHandle<()> {
+    let (to, session_id) = (active.remote, active.session_id);
+    relay.send(if active.remote_info.is_some() {
+        ClientToServer::Reject {
+            to,
+            session_id,
+            reason: RejectReason::Cancelled,
+            detail: None,
+        }
+    } else {
+        ClientToServer::Bye { to, session_id }
+    });
+    stop_sharing(&active);
+    // Its input thread ends with it, lifting whatever is held here.
+    drop(active.host.take());
+    tokio::spawn(async move {
+        if active.channels_open {
+            release_held(&active).await;
+            if let Err(err) = active.peer.send_control(&ControlMessage::Goodbye).await {
+                tracing::debug!(%err, "could not say goodbye");
+            }
+            tokio::time::sleep(FAREWELL).await;
+        }
+        active.peer.close().await;
+    })
+}
+
+/// Why an attempt was refused, in words.
+fn refusal(reason: RejectReason, detail: Option<&str>) -> String {
+    let text = match reason {
+        RejectReason::Declined => "The other desk declined.",
+        RejectReason::Busy => "The other desk is in another session.",
+        RejectReason::PeerOffline => "The other desk is offline.",
+        RejectReason::BadPassword => "The other desk did not accept the password.",
+        RejectReason::CaptureFailed => "The other desk could not share its screen.",
+        RejectReason::Timeout => "Nobody answered at the other desk.",
+        RejectReason::Cancelled => "The other desk called it off.",
+        RejectReason::ProtocolMismatch => "The other desk runs an incompatible Remu.",
+        RejectReason::RateLimited => "Too many attempts lately; the server asks to wait.",
+        RejectReason::Other | RejectReason::Unknown => "The other desk refused.",
+    };
+    match detail {
+        Some(detail) => format!("{text} ({detail})"),
+        None => text.to_owned(),
     }
 }
 
@@ -1235,7 +1487,8 @@ async fn handle_relay_message(
     active: &mut Option<Active>,
     pending: &mut Option<Pending>,
     issued_nonce: &mut Option<(SessionId, String)>,
-    outgoing_password: &mut Option<(SessionId, PeerId, String)>,
+    outgoing_password: &mut Option<(SessionId, PeerId, Zeroizing<String>)>,
+    redial: &mut Redial,
 ) {
     match msg {
         // --- host side ---
@@ -1344,6 +1597,14 @@ async fn handle_relay_message(
                 return;
             }
             if needs_password && password.is_empty() {
+                let why = "It asks for its unattended access password.";
+                if let Some(shown) = redial.refused(Instant::now(), RejectReason::BadPassword, why)
+                {
+                    ui.send(Update::Reconnect(shown));
+                    ui.send(Update::Link(LinkStatus::Ready));
+                    return;
+                }
+                redial.forget();
                 ui.toast(true, "That desk requires an unattended access password");
                 ui.send(Update::Link(LinkStatus::Ready));
                 return;
@@ -1359,6 +1620,7 @@ async fn handle_relay_message(
                         sdp: offer,
                         auth: proof,
                     });
+                    redial.offered();
                     ui.send(Update::Link(LinkStatus::Negotiating));
                     // The controller needs this too, not just the host: it is
                     // what opens the session screen. Without it frames arrived
@@ -1380,7 +1642,11 @@ async fn handle_relay_message(
                     *active = Some(session);
                 }
                 Err(err) => {
-                    ui.toast(true, format!("Could not start the session: {err}"));
+                    let why = format!("Could not start the session: {err}");
+                    match redial.lost(Instant::now(), &why) {
+                        Some(shown) => ui.send(Update::Reconnect(shown)),
+                        None => ui.toast(true, why),
+                    }
                     ui.send(Update::Link(LinkStatus::Ready));
                 }
             }
@@ -1389,6 +1655,7 @@ async fn handle_relay_message(
             sdp, session_id, ..
         } => {
             if let Some(a) = active.as_ref().filter(|a| a.session_id == session_id) {
+                redial.answered();
                 if let Err(err) = a.peer.accept_answer(sdp).await {
                     ui.toast(true, format!("Bad answer from the peer: {err}"));
                 }
@@ -1427,18 +1694,36 @@ async fn handle_relay_message(
             if ends.call {
                 *outgoing_password = None;
             }
-            if ends.active {
-                if let Some(a) = active.take() {
-                    stop_session(&a).await;
+            let ended = if ends.active { active.take() } else { None };
+            if let Some(a) = ended.as_ref() {
+                stop_session(a).await;
+            }
+            let was_up = ended.as_ref().is_some_and(|a| a.channels_open);
+            if was_up && reason == RejectReason::Cancelled {
+                // The other desk's goodbye; see `say_goodbye`.
+                redial.forget();
+                let controller = ended.as_ref().is_some_and(|a| a.controller);
+                report_end(ui, from, controller, ENDED_THERE.into(), None);
+                return;
+            }
+            let text = refusal(reason, detail.as_deref());
+            match redial.refused(Instant::now(), reason, &text) {
+                Some(shown) if ended.is_some() => report_end(ui, from, true, text, Some(shown)),
+                Some(shown) => {
+                    ui.send(Update::Reconnect(shown));
+                    ui.send(Update::Link(LinkStatus::Ready));
+                }
+                None => {
+                    redial.forget();
+                    match ended {
+                        Some(a) => report_end(ui, from, a.controller, text, None),
+                        None => {
+                            ui.toast(true, format!("Could not connect. {text}"));
+                            ui.send(Update::Link(LinkStatus::Ready));
+                        }
+                    }
                 }
             }
-            let text = match detail {
-                Some(d) => format!("{reason:?}: {d}"),
-                None => format!("{reason:?}"),
-            };
-            ui.toast(true, format!("Connection refused — {text}"));
-            ui.send(Update::SessionEnded(text));
-            ui.send(Update::Link(LinkStatus::Ready));
         }
         ServerToClient::Bye { from, session_id } => {
             let ends = Ends::by(
@@ -1462,7 +1747,22 @@ async fn handle_relay_message(
             if ends.active {
                 if let Some(a) = active.take() {
                     stop_session(&a).await;
-                    ui.send(Update::SessionEnded("the peer hung up".into()));
+                    // The relay sends the same `bye` for a desk that hung up
+                    // and one that vanished. A desk that says goodbye itself
+                    // has not, so it vanished; an older one is taken at its
+                    // word, as it always was.
+                    let (why, back) = if a.remote_info.is_some() || redial.calling() {
+                        let why = "The other desk went offline.";
+                        let back = a
+                            .controller
+                            .then(|| redial.lost(Instant::now(), why))
+                            .flatten();
+                        (why, back)
+                    } else {
+                        redial.forget();
+                        ("the other desk hung up", None)
+                    };
+                    report_end(ui, from, a.controller, why.to_owned(), back);
                 }
             }
             ui.send(Update::Link(LinkStatus::Ready));
@@ -2856,12 +3156,23 @@ async fn finish_transfer(active: &mut Active, done: TransferDone, ui: &Emitter) 
 async fn stop_session(active: &Active) {
     // The input thread ends, releasing what it holds, when `Active` is
     // dropped with the session.
+    stop_sharing(active);
+    release_held(active).await;
+    active.peer.close().await;
+}
+
+/// Stops the capture thread and the transfers.
+fn stop_sharing(active: &Active) {
     if let Some(host) = active.host.as_ref() {
         host.capture.stop.store(true, Ordering::Relaxed);
     }
     // Outgoing streams stop on their tokens; incoming writers stop when their
     // inboxes are dropped with the session, and remove their partial files.
     active.transfers.shutdown();
+}
+
+/// Controller side: lifts whatever this desk holds down on the host.
+async fn release_held(active: &Active) {
     // A controller that walks away mid-keystroke would otherwise leave the
     // modifier held on the host.
     if active.controller {
@@ -2872,7 +3183,6 @@ async fn stop_session(active: &Active) {
             })
             .await;
     }
-    active.peer.close().await;
 }
 
 /// Whether a settings change touches what this desk registers with the relay.
@@ -3059,7 +3369,12 @@ mod tests {
             }));
         }
         emitter.send(Update::Transfer(saved_row()));
-        emitter.send(Update::SessionEnded("the peer hung up".into()));
+        emitter.send(Update::SessionEnded(SessionEnd {
+            remote: peer_id(222_222_222),
+            controller: true,
+            why: "the other desk ended it".into(),
+            reconnect: None,
+        }));
 
         let got = drain(&emitter, &rx);
         assert_eq!(

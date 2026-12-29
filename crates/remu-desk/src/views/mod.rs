@@ -7,6 +7,7 @@
 
 pub mod about;
 pub mod address_book;
+pub mod ended;
 pub mod incoming_dialog;
 pub mod mac_setup;
 pub mod new_connection;
