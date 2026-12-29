@@ -11,7 +11,7 @@
 //! flaky when it fails.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -26,7 +27,7 @@ use remu_proto::{
     ClientToServer, ErrorCode, IceCandidate, PeerId, RejectReason, SdpKind, ServerToClient,
     SessionDescription, SessionId, MAX_SIGNALING_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
-use remu_relay::{Relay, RelayConfig, RelayHandle};
+use remu_relay::{IceConfig, Relay, RelayConfig, RelayHandle, DEFAULT_TURN_TTL_SECS};
 
 /// Long enough that a loaded CI box does not trip it, short enough that a
 /// genuinely missing message fails the run rather than hanging it.
@@ -108,9 +109,14 @@ impl TestRelay {
     /// Plain HTTP/1.1 over the same port, for the endpoints that are not
     /// WebSocket. Returns the status line and the body.
     async fn http_get(&self, path: &str) -> (String, String) {
+        self.http_get_with(path, "").await
+    }
+
+    /// As [`Self::http_get`], with extra header lines, each ending in CRLF.
+    async fn http_get_with(&self, path: &str, headers: &str) -> (String, String) {
         let mut socket = TcpStream::connect(self.addr).await.expect("connect");
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "GET {path} HTTP/1.1\r\nHost: {}\r\n{headers}Connection: close\r\n\r\n",
             self.addr
         );
         socket
@@ -154,6 +160,21 @@ struct Client {
 impl Client {
     async fn connect(url: &str) -> Self {
         let (ws, response) = timeout(DEADLINE, connect_async(url))
+            .await
+            .expect("the upgrade completed within the deadline")
+            .expect("the relay accepted the WebSocket upgrade");
+        assert_eq!(response.status().as_u16(), 101, "expected a 101 upgrade");
+        Self { ws }
+    }
+
+    /// Connects as if through a reverse proxy that set `X-Forwarded-For`.
+    async fn connect_forwarded(url: &str, forwarded_for: &str) -> Self {
+        let mut request = url.into_client_request().expect("a valid test URL");
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            forwarded_for.parse().expect("a valid header value"),
+        );
+        let (ws, response) = timeout(DEADLINE, connect_async(request))
             .await
             .expect("the upgrade completed within the deadline")
             .expect("the relay accepted the WebSocket upgrade");
@@ -206,11 +227,11 @@ impl Client {
         }
     }
 
-    /// Sends `register` and asserts the relay welcomed it, returning the
-    /// allocated ID.
+    /// Sends `register` and asserts the relay welcomed it and then offered
+    /// ICE servers, returning the allocated ID.
     async fn register(&mut self, msg: ClientToServer) -> PeerId {
         self.send(&msg).await;
-        match self.recv().await {
+        let id = match self.recv().await {
             ServerToClient::Welcome {
                 peer_id, protocol, ..
             } => {
@@ -218,7 +239,12 @@ impl Client {
                 peer_id
             }
             other => panic!("expected a welcome, got {other:?}"),
+        };
+        match self.recv().await {
+            ServerToClient::IceServers { .. } => {}
+            other => panic!("expected ice-servers straight after the welcome, got {other:?}"),
         }
+        id
     }
 
     /// Reads until the relay hangs up, collecting anything it said first.
@@ -240,6 +266,24 @@ impl Client {
             Closed { before }
         };
         timeout(DEADLINE, collect)
+            .await
+            .expect("the relay hung up within the deadline")
+    }
+
+    /// Reads until the relay hangs up and returns the close code it gave,
+    /// skipping anything said before it.
+    async fn close_code(&mut self) -> Option<u16> {
+        let read = async {
+            while let Some(frame) = self.ws.next().await {
+                match frame {
+                    Ok(Message::Close(frame)) => return frame.map(|f| u16::from(f.code)),
+                    Ok(_) => continue,
+                    Err(_) => return None,
+                }
+            }
+            None
+        };
+        timeout(DEADLINE, read)
             .await
             .expect("the relay hung up within the deadline")
     }
@@ -287,6 +331,8 @@ async fn two_clients_are_welcomed_with_distinct_nine_digit_ids() {
     let mut ids = Vec::new();
     for client in [&mut first, &mut second] {
         let welcome = client.recv_json().await;
+        let offer = client.recv_json().await;
+        assert_eq!(offer["type"], "ice-servers", "{offer}");
         assert_eq!(welcome["type"], "welcome");
         assert_eq!(welcome["protocol"], PROTOCOL_VERSION);
         assert!(
@@ -775,7 +821,7 @@ async fn hands_a_disconnected_clients_id_to_the_next_client_that_asks_for_it() {
 }
 
 #[tokio::test]
-async fn healthz_reports_ok_with_uptime_and_the_live_client_count() {
+async fn healthz_says_ok_and_nothing_about_how_many_desks_are_online() {
     let relay = TestRelay::start().await;
     let (_client, _) = relay.registered(None, None).await;
 
@@ -786,12 +832,54 @@ async fn healthz_reports_ok_with_uptime_and_the_live_client_count() {
         "status line: {status:?}"
     );
     let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
-    assert_eq!(json["status"], "ok");
-    assert_eq!(json["clients"], 1);
+    assert_eq!(json, serde_json::json!({ "status": "ok" }));
+}
+
+#[tokio::test]
+async fn stats_answer_a_direct_request_from_this_machine_with_the_counters() {
+    let relay = TestRelay::start().await;
+    let (mut caller, _) = relay.registered(None, None).await;
+    let (mut host, host_id) = relay.registered(None, None).await;
+    caller
+        .send(&ClientToServer::Connect {
+            to: host_id,
+            session_id: SessionId::random(),
+        })
+        .await;
+    assert!(matches!(host.recv().await, ServerToClient::Connect { .. }));
+
+    let (status, body) = relay.http_get("/stats").await;
+
     assert!(
-        json["uptimeSeconds"].is_u64(),
-        "uptimeSeconds must be a number: {json}"
+        status.starts_with("HTTP/1.1 200"),
+        "status line: {status:?}"
     );
+    let json: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+    assert_eq!(json["status"], "ok");
+    assert_eq!(json["registered"], 2);
+    assert_eq!(json["sessions"], 1);
+    assert_eq!(json["turn"]["configured"], false);
+    assert!(json["uptimeSeconds"].is_u64(), "{json}");
+    assert!(json["limiterKeys"].is_u64(), "{json}");
+}
+
+#[tokio::test]
+async fn stats_are_not_found_for_a_request_that_came_through_the_proxy() {
+    let relay = TestRelay::start_with(RelayConfig {
+        trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        ..Default::default()
+    })
+    .await;
+
+    let (status, body) = relay
+        .http_get_with("/stats", "X-Forwarded-For: 198.51.100.1\r\n")
+        .await;
+
+    assert!(
+        status.starts_with("HTTP/1.1 404"),
+        "status line: {status:?}"
+    );
+    assert!(!body.contains("registered"), "{body}");
 }
 
 #[tokio::test]
@@ -1035,4 +1123,437 @@ async fn rate_limits_registrations_from_one_address() {
         2,
         "a rate-limited register must not have taken an id"
     );
+}
+
+/// Sends a bare `register` and returns whatever the relay answered first.
+async fn try_register(client: &mut Client) -> ServerToClient {
+    client
+        .send(&ClientToServer::Register {
+            protocol: PROTOCOL_VERSION,
+            preferred_id: None,
+            alias: None,
+            token: None,
+        })
+        .await;
+    client.recv().await
+}
+
+fn one_registration_per_address(trusted_proxies: Vec<IpAddr>) -> RelayConfig {
+    RelayConfig {
+        registrations_per_minute: 1.0,
+        registration_burst: 1,
+        trusted_proxies,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_each_forwarded_client_has_its_own_budget() {
+    let relay = TestRelay::start_with(one_registration_per_address(vec![IpAddr::V4(
+        Ipv4Addr::LOCALHOST,
+    )]))
+    .await;
+
+    let mut first = Client::connect_forwarded(&relay.url(), "198.51.100.1").await;
+    let mut second = Client::connect_forwarded(&relay.url(), "198.51.100.2").await;
+    assert!(matches!(
+        try_register(&mut first).await,
+        ServerToClient::Welcome { .. }
+    ));
+    assert!(
+        matches!(
+            try_register(&mut second).await,
+            ServerToClient::Welcome { .. }
+        ),
+        "a second desk behind the same proxy must not share the first one's budget"
+    );
+
+    // The same client again is still limited: the header names who it is.
+    let mut again = Client::connect_forwarded(&relay.url(), "10.9.9.9, 198.51.100.1").await;
+    match try_register(&mut again).await {
+        ServerToClient::Error { code, .. } => assert_eq!(code, ErrorCode::RateLimited),
+        other => panic!("expected rate-limited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_untrusted_client_cannot_escape_its_budget_with_a_forged_forwarded_for() {
+    let relay = TestRelay::start_with(one_registration_per_address(Vec::new())).await;
+
+    let mut first = Client::connect_forwarded(&relay.url(), "198.51.100.1").await;
+    let mut second = Client::connect_forwarded(&relay.url(), "198.51.100.2").await;
+    assert!(matches!(
+        try_register(&mut first).await,
+        ServerToClient::Welcome { .. }
+    ));
+    match try_register(&mut second).await {
+        ServerToClient::Error { code, .. } => assert_eq!(code, ErrorCode::RateLimited),
+        other => panic!("a forged header bought a fresh budget: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_that_does_not_name_the_client_is_refused_with_400() {
+    let relay = TestRelay::start_with(one_registration_per_address(vec![IpAddr::V4(
+        Ipv4Addr::LOCALHOST,
+    )]))
+    .await;
+
+    let missing = timeout(DEADLINE, connect_async(relay.url()))
+        .await
+        .expect("the relay answered within the deadline");
+    let garbage = {
+        let mut request = relay.url().into_client_request().expect("a valid test URL");
+        request.headers_mut().insert(
+            "x-forwarded-for",
+            "unknown".parse().expect("a header value"),
+        );
+        timeout(DEADLINE, connect_async(request))
+            .await
+            .expect("the relay answered within the deadline")
+    };
+
+    for outcome in [missing, garbage] {
+        match outcome {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status().as_u16(), 400);
+            }
+            Err(other) => panic!("expected an HTTP 400, got {other}"),
+            Ok(_) => panic!("the upgrade must be refused, not bucketed as the proxy"),
+        }
+    }
+}
+
+/// A TURN secret in a file of its own, removed with the guard.
+struct SecretFile {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl SecretFile {
+    fn new(name: &str, secret: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("remu-relay-e2e-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("turn.secret");
+        std::fs::write(&path, format!("{secret}\n")).expect("write the secret");
+        Self { dir, path }
+    }
+}
+
+impl Drop for SecretFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const TURN_SECRET: &str = "pS3kQ0r7m2Vb1xYc9dLzT4wN8hJf6aGe5uKiOlRqWsE";
+
+fn with_turn(secret: &SecretFile) -> RelayConfig {
+    RelayConfig {
+        ice: IceConfig::build(
+            vec!["stun:remu.guardyn.dev:3478".into()],
+            vec!["turn:remu.guardyn.dev:3478".into()],
+            Some(&secret.path),
+            DEFAULT_TURN_TTL_SECS,
+        )
+        .expect("a valid TURN configuration"),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_registered_desk_is_offered_stun_and_a_turn_credential_coturn_accepts() {
+    let secret = SecretFile::new("offer", TURN_SECRET);
+    let relay = TestRelay::start_with(with_turn(&secret)).await;
+    let mut client = relay.client().await;
+    client
+        .send(&ClientToServer::Register {
+            protocol: PROTOCOL_VERSION,
+            preferred_id: Some(peer(123_456_789)),
+            alias: None,
+            token: None,
+        })
+        .await;
+    assert!(matches!(
+        client.recv().await,
+        ServerToClient::Welcome { .. }
+    ));
+
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_secs();
+    let offer = client.recv_json().await;
+    assert_eq!(offer["type"], "ice-servers");
+    assert_eq!(offer["stun"][0], "stun:remu.guardyn.dev:3478");
+    assert_eq!(offer["ttlSeconds"], DEFAULT_TURN_TTL_SECS);
+    let turn = &offer["turn"][0];
+    assert_eq!(turn["urls"][0], "turn:remu.guardyn.dev:3478");
+
+    let username = turn["username"].as_str().expect("a username");
+    let (expiry, label) = username.split_once(':').expect("<expiry>:<label>");
+    let expiry: u64 = expiry.parse().expect("a unix time");
+    let ttl = u64::from(DEFAULT_TURN_TTL_SECS);
+    assert!(
+        (before + ttl - 5..=before + ttl + 5).contains(&expiry),
+        "expiry {expiry} is not {ttl} s from {before}"
+    );
+    assert!(
+        !label.contains("123456789"),
+        "the desk ID must not be in the username"
+    );
+
+    // What coturn does with `use-auth-secret`: recompute and compare.
+    let expected = remu_relay::TurnSecret::from_file(&secret.path)
+        .expect("the same secret")
+        .mint(label, expiry - ttl, DEFAULT_TURN_TTL_SECS);
+    assert_eq!(turn["credential"], expected.1);
+}
+
+#[tokio::test]
+async fn a_registered_desk_can_ask_for_fresh_ice_servers_and_a_stranger_cannot() {
+    let secret = SecretFile::new("request", TURN_SECRET);
+    let relay = TestRelay::start_with(with_turn(&secret)).await;
+
+    let mut stranger = relay.client().await;
+    stranger.send(&ClientToServer::IceServers).await;
+    match stranger.recv().await {
+        ServerToClient::Error { code, .. } => assert_eq!(code, ErrorCode::NotRegistered),
+        other => panic!("credentials must go only to a registered desk, got {other:?}"),
+    }
+
+    let (mut desk, _) = relay.registered(None, None).await;
+    desk.send(&ClientToServer::IceServers).await;
+    match desk.recv().await {
+        ServerToClient::IceServers {
+            stun,
+            turn,
+            ttl_seconds,
+        } => {
+            assert_eq!(stun.len(), 1);
+            assert_eq!(turn.len(), 1);
+            assert_eq!(ttl_seconds, DEFAULT_TURN_TTL_SECS);
+        }
+        other => panic!("expected ice-servers, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_relay_with_no_ice_servers_says_so_with_empty_lists() {
+    let relay = TestRelay::start().await;
+    let mut client = relay.client().await;
+    client
+        .send(&ClientToServer::Register {
+            protocol: PROTOCOL_VERSION,
+            preferred_id: None,
+            alias: None,
+            token: None,
+        })
+        .await;
+    assert!(matches!(
+        client.recv().await,
+        ServerToClient::Welcome { .. }
+    ));
+    assert_eq!(
+        client.recv().await,
+        ServerToClient::IceServers {
+            stun: Vec::new(),
+            turn: Vec::new(),
+            ttl_seconds: 0
+        }
+    );
+}
+
+/// The HTTP status an upgrade was refused with.
+async fn refused_upgrade_status(request: impl IntoClientRequest + Unpin) -> u16 {
+    match timeout(DEADLINE, connect_async(request))
+        .await
+        .expect("the relay answered within the deadline")
+    {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status().as_u16(),
+        Err(other) => panic!("expected an HTTP refusal, got {other}"),
+        Ok(_) => panic!("the upgrade should have been refused"),
+    }
+}
+
+#[tokio::test]
+async fn refuses_an_upgrade_past_one_clients_connection_cap_with_429() {
+    let relay = TestRelay::start_with(RelayConfig {
+        max_connections_per_ip: 2,
+        ..Default::default()
+    })
+    .await;
+    let (_a, _) = relay.registered(None, None).await;
+    let (_b, _) = relay.registered(None, None).await;
+
+    assert_eq!(refused_upgrade_status(relay.url()).await, 429);
+}
+
+#[tokio::test]
+async fn refuses_an_ipv6_48_spread_over_its_64s_past_its_share_with_429() {
+    let relay = TestRelay::start_with(RelayConfig {
+        trusted_proxies: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        max_connections_per_ipv6_48: 2,
+        ..Default::default()
+    })
+    .await;
+    let _a = Client::connect_forwarded(&relay.url(), "2001:db8:1:1::1").await;
+    let _b = Client::connect_forwarded(&relay.url(), "2001:db8:1:2::1").await;
+
+    let mut third = relay.url().into_client_request().expect("a valid test URL");
+    third.headers_mut().insert(
+        "x-forwarded-for",
+        "2001:db8:1:3::1".parse().expect("a valid header value"),
+    );
+    assert_eq!(refused_upgrade_status(third).await, 429);
+    let _elsewhere = Client::connect_forwarded(&relay.url(), "2001:db8:2:1::1").await;
+}
+
+#[tokio::test]
+async fn refuses_every_upgrade_once_the_relay_is_full_with_503() {
+    let relay = TestRelay::start_with(RelayConfig {
+        max_connections: 1,
+        ..Default::default()
+    })
+    .await;
+    let (_only, _) = relay.registered(None, None).await;
+
+    assert_eq!(refused_upgrade_status(relay.url()).await, 503);
+}
+
+#[tokio::test]
+async fn closes_a_connection_that_never_registers() {
+    let relay = TestRelay::start_with(RelayConfig {
+        register_timeout: Duration::from_millis(200),
+        ..Default::default()
+    })
+    .await;
+    let mut idle = relay.client().await;
+    let (mut desk, _) = relay.registered(None, None).await;
+
+    assert_eq!(idle.close_code().await, Some(1008));
+    // A registered desk is past the deadline's reach.
+    desk.send(&ClientToServer::Ping).await;
+    assert_eq!(desk.recv().await, ServerToClient::Pong);
+}
+
+#[tokio::test]
+async fn holds_a_refused_register_open_then_hangs_up_with_a_code_that_says_whether_to_retry() {
+    // Longer than QUIET, so the silence below is read while the socket is
+    // still held.
+    let linger = Duration::from_millis(800);
+    let relay = TestRelay::start_with(RelayConfig {
+        token: Some("s3cret-token".into()),
+        registrations_per_minute: 1.0,
+        registration_burst: 1,
+        refusal_linger: linger,
+        ..Default::default()
+    })
+    .await;
+
+    let started = Instant::now();
+    let mut wrong_token = relay.client().await;
+    assert!(matches!(
+        try_register(&mut wrong_token).await,
+        ServerToClient::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    // Held, not served: nothing it sends now is answered.
+    wrong_token.send(&ClientToServer::Ping).await;
+    wrong_token.expect_silence().await;
+    assert_eq!(wrong_token.close_code().await, Some(1008));
+    assert!(
+        started.elapsed() >= linger,
+        "closed after {:?}, before the linger was over",
+        started.elapsed()
+    );
+
+    let started = Instant::now();
+    let mut too_soon = relay.client().await;
+    assert!(matches!(
+        try_register(&mut too_soon).await,
+        ServerToClient::Error {
+            code: ErrorCode::RateLimited,
+            ..
+        }
+    ));
+    assert_eq!(too_soon.close_code().await, Some(1013));
+    assert!(started.elapsed() >= linger);
+}
+
+#[tokio::test]
+async fn an_outdated_desk_does_not_spend_the_registrations_of_current_desks_on_its_network() {
+    let relay = TestRelay::start_with(one_registration_per_address(Vec::new())).await;
+
+    let mut outdated = relay.client().await;
+    for _ in 0..3 {
+        outdated
+            .send(&ClientToServer::Register {
+                protocol: PROTOCOL_VERSION.wrapping_sub(1),
+                preferred_id: None,
+                alias: None,
+                token: None,
+            })
+            .await;
+    }
+    match outdated.recv().await {
+        ServerToClient::Error { code, .. } => assert_eq!(code, ErrorCode::UnsupportedProtocol),
+        other => panic!("expected unsupported-protocol, got {other:?}"),
+    }
+    // One answer per socket: the repeats are ignored while it is held.
+    outdated.expect_silence().await;
+
+    let mut current = relay.client().await;
+    assert!(matches!(
+        try_register(&mut current).await,
+        ServerToClient::Welcome { .. }
+    ));
+}
+
+#[tokio::test]
+async fn answers_a_flood_of_connects_with_rate_limited_rejects_in_the_targets_name() {
+    let relay = TestRelay::start_with(RelayConfig {
+        connects_per_minute: 0.001,
+        connect_burst: 2,
+        ..Default::default()
+    })
+    .await;
+    let (mut caller, _) = relay.registered(None, None).await;
+    let (mut host, host_id) = relay.registered(None, None).await;
+
+    for _ in 0..2 {
+        caller
+            .send(&ClientToServer::Connect {
+                to: host_id,
+                session_id: SessionId::random(),
+            })
+            .await;
+        assert!(matches!(host.recv().await, ServerToClient::Connect { .. }));
+    }
+
+    let refused = SessionId::random();
+    caller
+        .send(&ClientToServer::Connect {
+            to: host_id,
+            session_id: refused,
+        })
+        .await;
+    match caller.recv().await {
+        ServerToClient::Reject {
+            from,
+            session_id,
+            reason,
+            detail,
+        } => {
+            assert_eq!(from, host_id);
+            assert_eq!(session_id, refused);
+            assert_eq!(reason, RejectReason::RateLimited);
+            assert!(detail.unwrap_or_default().contains("Wait a minute"));
+        }
+        other => panic!("expected a rate-limited reject, got {other:?}"),
+    }
+    host.expect_silence().await;
 }

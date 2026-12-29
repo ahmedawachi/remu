@@ -1216,10 +1216,32 @@ async fn handle_relay_message(
                 let _ = a.peer.add_ice(candidate).await;
             }
         }
-        ServerToClient::Reject { reason, detail, .. } => {
-            *outgoing_password = None;
-            if let Some(a) = active.take() {
-                stop_session(&a).await;
+        ServerToClient::Reject {
+            from,
+            session_id,
+            reason,
+            detail,
+        } => {
+            let ends = Ends::by(
+                from,
+                session_id,
+                outgoing_password.as_ref().map(|(s, p, _)| (*s, *p)),
+                None,
+                active.as_ref().map(|a| (a.session_id, a.remote)),
+            );
+            if ends.is_nothing() {
+                // Anyone who knows this desk's ID can make the relay deliver a
+                // reject; one that names no attempt of ours is not obeyed.
+                tracing::debug!(%from, "ignoring a reject that names no live attempt");
+                return;
+            }
+            if ends.call {
+                *outgoing_password = None;
+            }
+            if ends.active {
+                if let Some(a) = active.take() {
+                    stop_session(&a).await;
+                }
             }
             let text = match detail {
                 Some(d) => format!("{reason:?}: {d}"),
@@ -1229,21 +1251,76 @@ async fn handle_relay_message(
             ui.send(Update::SessionEnded(text));
             ui.send(Update::Link(LinkStatus::Ready));
         }
-        ServerToClient::Bye { session_id, .. } => {
-            if pending.as_ref().is_some_and(|p| p.session_id == session_id) {
+        ServerToClient::Bye { from, session_id } => {
+            let ends = Ends::by(
+                from,
+                session_id,
+                outgoing_password.as_ref().map(|(s, p, _)| (*s, *p)),
+                pending.as_ref().map(|p| (p.session_id, p.from)),
+                active.as_ref().map(|a| (a.session_id, a.remote)),
+            );
+            if ends.is_nothing() {
+                tracing::debug!(%from, "ignoring a bye that names no live attempt");
+                return;
+            }
+            if ends.call {
+                *outgoing_password = None;
+            }
+            if ends.incoming {
                 *pending = None;
                 ui.send(Update::IncomingWithdrawn);
             }
-            if let Some(a) = active.take().filter(|a| a.session_id == session_id) {
-                stop_session(&a).await;
-                ui.send(Update::SessionEnded("the peer hung up".into()));
+            if ends.active {
+                if let Some(a) = active.take() {
+                    stop_session(&a).await;
+                    ui.send(Update::SessionEnded("the peer hung up".into()));
+                }
             }
             ui.send(Update::Link(LinkStatus::Ready));
         }
         ServerToClient::Error { message, .. } => ui.toast(true, message),
         ServerToClient::Welcome { .. }
         | ServerToClient::LookupResult { .. }
+        | ServerToClient::IceServers { .. }
+        | ServerToClient::Unknown
         | ServerToClient::Pong => {}
+    }
+}
+
+/// Which of this desk's attempts a relay-borne `bye` or `reject` ends.
+///
+/// The relay delivers these from any registered desk to any ID, so one counts
+/// only when it names the attempt's session *and* comes from that attempt's
+/// partner. Deciding before anything is taken out of the engine's state is the
+/// point: a stray message must leave the live session exactly as it was.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Ends {
+    /// The controller's outgoing call, before the host's challenge.
+    call: bool,
+    /// The host's incoming prompt.
+    incoming: bool,
+    /// The running session.
+    active: bool,
+}
+
+impl Ends {
+    fn by(
+        from: PeerId,
+        session_id: SessionId,
+        call: Option<(SessionId, PeerId)>,
+        incoming: Option<(SessionId, PeerId)>,
+        active: Option<(SessionId, PeerId)>,
+    ) -> Self {
+        let names = |attempt: Option<(SessionId, PeerId)>| attempt == Some((session_id, from));
+        Self {
+            call: names(call),
+            incoming: names(incoming),
+            active: names(active),
+        }
+    }
+
+    fn is_nothing(self) -> bool {
+        self == Self::default()
     }
 }
 
@@ -2486,6 +2563,65 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn peer_id(n: u32) -> PeerId {
+        PeerId::new(n).unwrap()
+    }
+
+    #[test]
+    fn a_bye_or_reject_for_another_session_or_from_another_desk_ends_nothing() {
+        let partner = peer_id(222_222_222);
+        let live = SessionId::random();
+        let attempt = Some((live, partner));
+
+        // The partner, naming a session that is not the live one.
+        let stale = Ends::by(partner, SessionId::random(), attempt, attempt, attempt);
+        assert!(stale.is_nothing(), "{stale:?}");
+
+        // A stranger who learned the live session's id.
+        let stranger = Ends::by(peer_id(333_333_333), live, attempt, attempt, attempt);
+        assert!(stranger.is_nothing(), "{stranger:?}");
+
+        // Nothing in flight at all.
+        assert!(Ends::by(partner, live, None, None, None).is_nothing());
+    }
+
+    #[test]
+    fn a_bye_or_reject_from_the_partner_naming_the_live_session_ends_only_that_attempt() {
+        let partner = peer_id(222_222_222);
+        let live = SessionId::random();
+        let other = (SessionId::random(), peer_id(444_444_444));
+
+        let ends = Ends::by(partner, live, Some(other), None, Some((live, partner)));
+        assert_eq!(
+            ends,
+            Ends {
+                call: false,
+                incoming: false,
+                active: true
+            }
+        );
+
+        let ends = Ends::by(partner, live, Some((live, partner)), None, None);
+        assert_eq!(
+            ends,
+            Ends {
+                call: true,
+                incoming: false,
+                active: false
+            }
+        );
+
+        let ends = Ends::by(partner, live, None, Some((live, partner)), Some(other));
+        assert_eq!(
+            ends,
+            Ends {
+                call: false,
+                incoming: true,
+                active: false
+            }
+        );
+    }
 
     #[test]
     fn ice_config_carries_turn_only_when_one_is_configured() {

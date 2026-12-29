@@ -75,7 +75,7 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 
 | | Component | State |
 |---|---|---|
-| ✅ | **Relay server** | IDs, SDP/ICE forwarding, rate limits, token auth, `/healthz`. 19 end-to-end tests over real WebSockets. |
+| ✅ | **Relay server** | IDs, SDP/ICE forwarding, rate limits that work behind a proxy, connection caps, token auth, TURN credentials, `/healthz`. 34 end-to-end tests over real WebSockets. |
 | ✅ | **Protocol** | Signalling, control and bulk framing, replay-resistant unattended auth. |
 | ✅ | **Screen capture** | ScreenCaptureKit / WGC / PipeWire. |
 | ✅ | **H.264 codec** | Encode, decode, BT.601 conversion. |
@@ -211,16 +211,31 @@ Every flag has an environment variable, so a systemd unit or container needs no 
 | `--host` | `REMU_RELAY_HOST` | `0.0.0.0` | Bind address |
 | `--port` | `REMU_RELAY_PORT` | `8765` | Port |
 | `--token` | `REMU_RELAY_TOKEN` | *unset* | Shared secret required to register |
+| `--trusted-proxy` | `REMU_RELAY_TRUSTED_PROXIES` | *unset* | Reverse proxy whose `X-Forwarded-For` is believed; repeat, or comma-separate the variable. Limits and logs then key on the real client, and a request from the proxy without the header is refused |
+| `--stun-url` | `REMU_RELAY_STUN_URLS` | *unset* | STUN server offered to every desk, as given; repeat, or comma-separate |
+| `--turn-url` | `REMU_RELAY_TURN_URLS` | *unset* | TURN server (`turn:`, UDP) offered with a short-lived credential; needs the secret file |
+| `--turn-secret-file` | `REMU_RELAY_TURN_SECRET_FILE` | *unset* | First line is the secret shared with coturn (`use-auth-secret`, `static-auth-secret`); read once at start, never logged |
+| `--turn-ttl-secs` | `REMU_RELAY_TURN_TTL_SECS` | `43200` | How long a minted credential is good for new allocations (600 to 86400) |
 | `--register-rate` | `REMU_RELAY_REGISTER_RATE` | `30` | Registrations per IP per minute; `0` disables |
 | `--register-burst` | `REMU_RELAY_REGISTER_BURST` | `10` | Per-IP burst |
 | `--message-rate` | `REMU_RELAY_MESSAGE_RATE` | `50` | Messages per IP per second; `0` disables |
 | `--message-burst` | `REMU_RELAY_MESSAGE_BURST` | `200` | Per-IP burst |
+| `--connect-rate` | `REMU_RELAY_CONNECT_RATE` | `10` | `connect` attempts per client per minute; past it the caller gets `rate-limited`; `0` disables |
+| `--connect-burst` | `REMU_RELAY_CONNECT_BURST` | `20` | Per-client burst |
+| `--max-connections` | `REMU_RELAY_MAX_CONNECTIONS` | `20000` | Open connections in total; past it upgrades get 503; `0` disables |
+| `--max-connections-per-ip` | `REMU_RELAY_MAX_CONNECTIONS_PER_IP` | `64` | Open connections per IPv4 address or IPv6 /64; past it upgrades get 429; `0` disables |
+| `--max-connections-per-ipv6-48` | `REMU_RELAY_MAX_CONNECTIONS_PER_IPV6_48` | `256` | Open connections per IPv6 /48, across all its /64s; past it upgrades get 429; `0` disables |
+| `--register-timeout-secs` | `REMU_RELAY_REGISTER_TIMEOUT_SECS` | `10` | A connection that has not registered by then is closed; `0` disables |
+| `--refusal-linger-secs` | `REMU_RELAY_REFUSAL_LINGER_SECS` | `30` | A refused `register` is held this long before the close, so a refused desk retries this often; `0` closes at once |
 | `--heartbeat-secs` | `REMU_RELAY_HEARTBEAT_SECS` | `20` | Keepalive ping interval |
 | `--pong-timeout-secs` | `REMU_RELAY_PONG_TIMEOUT_SECS` | `60` | Silence before a connection is dropped |
 | `--send-queue` | `REMU_RELAY_SEND_QUEUE` | `64` | Messages queued for a slow client before it is dropped |
 | `--log-level` | `REMU_RELAY_LOG_LEVEL` | `info` | `RUST_LOG` overrides it |
 
-`GET /healthz` returns uptime and the connected-client count for your monitoring.
+`GET /healthz` answers `{"status":"ok"}` and nothing else, for your monitoring. `GET /stats` returns
+uptime, registered desks, sessions, limiter size and whether TURN is configured, but only to a request
+made on the relay's own machine straight to its port: anything carrying `X-Forwarded-For`, which a
+proxy adds, gets 404. Do not route `/stats` through your proxy.
 
 </details>
 
@@ -294,7 +309,7 @@ head-of-line blocked every mouse move behind it).
   peer.
   It is the only test that can catch the layers disagreeing.
 
-- **19 relay integration tests** drive a real server on an ephemeral port with real WebSocket
+- **34 relay integration tests** drive a real server on an ephemeral port with real WebSocket
   clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
 - **10 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching

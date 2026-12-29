@@ -99,6 +99,12 @@ impl Registry {
         self.peers.lock().len()
     }
 
+    /// Sessions in progress. Each is recorded on both of its peers.
+    pub fn session_count(&self) -> usize {
+        let peers = self.peers.lock();
+        peers.values().map(|p| p.sessions.len()).sum::<usize>() / 2
+    }
+
     pub fn is_online(&self, id: PeerId) -> bool {
         self.peers.lock().contains_key(&id)
     }
