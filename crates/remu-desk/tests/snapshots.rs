@@ -418,30 +418,29 @@ fn settings_who_can_connect() {
     });
 }
 
+/// The shorter sections, dark and light.
 #[test]
-fn settings_picture() {
-    shoot("settings_picture", settings_section(Section::Picture));
-}
-
-#[test]
-fn settings_files() {
-    shoot("settings_files", settings_section(Section::Files));
-}
-
-#[test]
-fn settings_network() {
-    shots([
-        shoot("settings_network", settings_section(Section::Network)),
-        shoot_narrow("settings_network", settings_section(Section::Network)),
-    ]);
-}
-
-#[test]
-fn settings_permissions() {
-    shoot(
-        "settings_permissions",
-        settings_section(Section::Permissions),
+fn settings_other_sections() {
+    shots(
+        [
+            ("settings_picture", Section::Picture),
+            ("settings_files", Section::Files),
+            ("settings_network", Section::Network),
+            ("settings_permissions", Section::Permissions),
+        ]
+        .into_iter()
+        .flat_map(|(name, section)| {
+            [
+                shoot(name, settings_section(section)),
+                shoot_light(name, settings_section(section)),
+            ]
+        }),
     );
+}
+
+#[test]
+fn settings_network_in_a_narrow_window() {
+    shoot_narrow("settings_network", settings_section(Section::Network));
 }
 
 // --- the question ----------------------------------------------------------------

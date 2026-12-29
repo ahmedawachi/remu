@@ -1,351 +1,683 @@
-//! Identity, connection, security and OS permissions.
+//! Everything that can be changed, a section at a time.
 //!
 //! Every control edits a clone of [`AppState::settings`] and the whole draft is
 //! reported once, at the end, if anything moved. That keeps the view pure while
-//! still letting a checkbox feel instant: the widget already drew the new value
-//! this frame.
+//! still letting a switch feel instant: the widget already drew the new value
+//! this frame. Nothing of the draft is in force until it is saved, except the
+//! theme, which can only be chosen by looking at it.
 
-use egui::FontId;
-use remu_proto::{AcceptPolicy, Quality, Theme};
-
+use egui::{
+    pos2, vec2, Align, Color32, CursorIcon, Id, Layout, Rect, Sense, Stroke, Ui, UiBuilder,
+};
+use egui::{WidgetInfo, WidgetType};
+use egui_phosphor::regular as icons;
 use remu_autostart::State;
+use remu_proto::{AcceptPolicy, Quality, Settings, Theme};
 
 use crate::autostart::Autostart;
-use crate::mac_setup::Permission;
-use crate::state::{Action, AppState, Edit};
-use crate::theme::space;
-use crate::{views, widgets};
+use crate::controls::{
+    focus_ring, icon, icon_fill, note, radio_dot, segmented, switch, text, text_selectable, Button,
+    Field,
+};
+use crate::mac_setup::{self, Permission};
+use crate::state::{Action, AppState, Edit, IdStanding, LinkStatus, Section};
+use crate::theme::{ease, motion, radius, space, Face, Palette};
+use crate::views;
 
-pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
-    let palette = &state.palette;
+/// Below this the sections are a row above the page instead of a column.
+const NARROW: f32 = 776.0;
+const COLUMN: f32 = 212.0;
+const WIDEST: f32 = 652.0;
+const TOP: f32 = 44.0;
+const SAVE_BAR: f32 = 60.0;
+/// Room under the last group, so the save bar never covers a control for good.
+const BELOW: f32 = SAVE_BAR + 36.0;
+
+pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
+    let window = ui.max_rect();
+    let narrow = window.width() < NARROW;
+    let offered = Section::on(&state.platform);
+    let section = if offered.contains(&state.section) {
+        state.section
+    } else {
+        Section::General
+    };
+
+    let body = if narrow {
+        let mut nav = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
+            window.min + vec2(space::PAGE_NARROW, TOP - 4.0),
+            pos2(window.right() - space::PAGE_NARROW, window.bottom()),
+        )));
+        text(&mut nav, Face::Title, state.palette.text, "Settings");
+        nav.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            sections(ui, state, section, false, out);
+        });
+        let top = nav.min_rect().bottom() + 24.0;
+        Rect::from_min_max(
+            pos2(window.left() + space::PAGE_NARROW, top),
+            pos2(window.right() - space::PAGE_NARROW, window.bottom()),
+        )
+    } else {
+        let mut nav = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+            window.min + vec2(24.0, TOP),
+            vec2(COLUMN - 36.0, window.height() - TOP),
+        )));
+        nav.spacing_mut().item_spacing.y = 2.0;
+        nav.horizontal(|ui| {
+            ui.add_space(12.0);
+            text(ui, Face::Title, state.palette.text, "Settings");
+        });
+        nav.add_space(14.0);
+        sections(&mut nav, state, section, true, out);
+        let left = window.left() + COLUMN + 28.0;
+        let right = (window.right() - space::PAGE).min(left + WIDEST);
+        Rect::from_min_max(pos2(left, window.top()), pos2(right, window.bottom()))
+    };
+
     let mut draft = state.settings.clone();
-
-    // The shell owns the scroll container; nesting a second one here made the
-    // inner area claim the full viewport height and stretched every card.
-    {
-        // Clamped to what is actually available. A bare `set_max_width(980)`
-        // forces the Ui wider than the panel on a default-sized window, which
-        // pushed the right-hand column past the window edge and clipped every
-        // hint and permission pill in it.
-        ui.set_max_width(ui.available_width().min(980.0));
-        ui.columns(2, |cols| {
-            identity(&mut cols[0], state, &mut draft, out);
-            connection(&mut cols[0], state, &mut draft, out);
-            security(&mut cols[1], state, &mut draft, out);
-            permissions(&mut cols[1], state, &mut draft, out);
-        });
-
-        ui.add_space(space::MD);
-        ui.horizontal(|ui| {
-            if widgets::primary_button(ui, palette, "Save settings", true).clicked() {
-                out.push(Action::SaveSettings);
-            }
-            widgets::hint(
-                ui,
-                palette,
-                "Quality changes apply to new sessions. Permission changes apply as soon as they are saved.",
-            );
-        });
-    }
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+        egui::ScrollArea::vertical()
+            // A place of its own for each, so none opens half way down.
+            .id_salt(("settings", section.label()))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                if !narrow {
+                    ui.add_space(TOP);
+                }
+                match section {
+                    Section::General => general(ui, state, &mut draft, out),
+                    Section::Access => access(ui, state, &mut draft),
+                    Section::Picture => picture(ui, state, &mut draft),
+                    Section::Files => files(ui, state, &mut draft, out),
+                    Section::Network => network(ui, state, &mut draft, out),
+                    Section::Permissions => permissions(ui, state, &mut draft, out),
+                }
+                ui.add_space(BELOW);
+            });
+    });
+    save_bar(ui, state, body, out);
 
     if draft != state.settings {
         out.push(Action::Edit(Edit::Settings(Box::new(draft))));
     }
 }
 
-fn identity(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    draft: &mut remu_proto::Settings,
-    out: &mut Vec<Action>,
-) {
-    let palette = &state.palette;
-    widgets::card(palette).show(ui, |ui| {
-        widgets::section_title(ui, palette, "Identity");
-        field_label(ui, state, "Alias");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.alias)
-                .id_salt("settings-alias")
-                .hint_text("Shown to remote peers")
-                .desired_width(f32::INFINITY),
-        );
-
-        ui.add_space(space::SM);
-        field_label(ui, state, "Theme");
-        ui.horizontal(|ui| {
-            for (theme, label) in [
-                (Theme::Dark, "Dark"),
-                (Theme::Light, "Light"),
-                (Theme::System, "System"),
-            ] {
-                ui.radio_value(&mut draft.theme, theme, label);
-            }
-        });
-
-        ui.add_space(space::SM);
-        field_label(ui, state, "Starting");
-        autostart(ui, state, out);
-        ui.checkbox(
-            &mut draft.start_minimized,
-            "Start with the window minimized",
-        );
-    });
-    ui.add_space(space::MD);
+fn sections(ui: &mut Ui, state: &AppState, showing: Section, fill: bool, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    for section in Section::on(&state.platform) {
+        let label = section.label();
+        let on = *section == showing;
+        let ink = if on { p.text } else { p.text_2 };
+        let words = Face::Body.line_galley(ui.ctx(), label, ink, f32::INFINITY);
+        let width = if fill {
+            ui.available_width()
+        } else {
+            words.size().x + 52.0
+        };
+        let response = ui.allocate_response(vec2(width, 36.0), Sense::click());
+        response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, on, label));
+        if response.clicked() && !on {
+            out.push(Action::ShowSection(*section));
+        }
+        let rect = response.rect;
+        let back = match (on, response.hovered()) {
+            (true, _) => p.soft,
+            (false, true) => p.raised,
+            (false, false) => Color32::TRANSPARENT,
+        };
+        ui.painter().rect_filled(rect, radius::CONTROL, back);
+        let glyph = match section {
+            Section::General => icons::SLIDERS_HORIZONTAL,
+            Section::Access => icons::SHIELD_CHECK,
+            Section::Picture => icons::MONITOR,
+            Section::Files => icons::FOLDER,
+            Section::Network => icons::GLOBE,
+            Section::Permissions => icons::APPLE_LOGO,
+        };
+        let at = pos2(rect.left() + 21.0, rect.center().y);
+        if on {
+            icon_fill(ui.painter(), at, glyph, 18.0, p.link);
+        } else {
+            icon(ui.painter(), at, glyph, 18.0, ink);
+        }
+        let at = pos2(rect.left() + 40.0, rect.center().y - words.size().y / 2.0);
+        ui.painter().galley(at, words, ink);
+        if *section == Section::Permissions && mac_setup::anything_missing(&state.permissions) {
+            let dot = pos2(rect.right() - 8.0, rect.top() + 8.0);
+            ui.painter().circle_filled(dot, 3.0, p.warn);
+        }
+        focus_ring(ui, &response, rect.shrink(2.0), 6, p.link);
+        response.on_hover_cursor(CursorIcon::PointingHand);
+    }
 }
 
-/// Not part of the draft: the system keeps it, and the box shows what it says.
-fn autostart(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
-    let palette = &state.palette;
+fn save_bar(ui: &mut Ui, state: &AppState, body: Rect, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    let t = ease(
+        ui.ctx(),
+        Id::new("remu-save-bar"),
+        state.unsaved(),
+        motion::DIALOG,
+    );
+    if t <= 0.0 {
+        return;
+    }
+    let rect = Rect::from_min_size(
+        pos2(
+            body.left(),
+            body.bottom() - (20.0 + SAVE_BAR) * t + (1.0 - t) * 4.0,
+        ),
+        vec2(body.width(), SAVE_BAR),
+    );
+    // Clicks between the buttons stop here instead of reaching what it covers.
+    ui.interact(
+        rect,
+        Id::new("remu-save-bar-ground"),
+        Sense::click_and_drag(),
+    );
+    let corner = egui::CornerRadius::same(14);
+    ui.painter().add(p.float().as_shape(rect, corner));
+    ui.painter().rect_filled(rect, corner, p.raised);
+    let inside = Rect::from_min_max(rect.min + vec2(20.0, 0.0), rect.max - vec2(12.0, 0.0));
+    let mut bar = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inside)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    bar.spacing_mut().item_spacing.x = 8.0;
+    if Button::primary("Save").show(&mut bar, p).clicked() {
+        out.push(Action::SaveSettings);
+    }
+    if Button::quiet("Discard").show(&mut bar, p).clicked() {
+        out.push(Action::DiscardSettings);
+    }
+    bar.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        text(ui, Face::Body, p.text, "You have unsaved changes");
+    });
+}
+
+/// The small line under a row's name.
+type Hint = Option<(String, Color32)>;
+
+/// Rows on one surface, with a line between them.
+struct Group<'a> {
+    ui: &'a mut Ui,
+    p: &'a Palette,
+    first: bool,
+}
+
+const ROW_PADDING: egui::Vec2 = vec2(18.0, 14.0);
+
+fn group(ui: &mut Ui, p: &Palette, title: &str, add: impl FnOnce(&mut Group<'_>)) {
+    text(ui, Face::Heading, p.text, title);
+    ui.add_space(12.0);
+    egui::Frame::new()
+        .fill(p.surface)
+        .corner_radius(radius::CARD)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(&mut Group { ui, p, first: true });
+        });
+    ui.add_space(28.0);
+}
+
+impl Group<'_> {
+    fn line(&mut self) {
+        if !std::mem::take(&mut self.first) {
+            let y = self.ui.cursor().top();
+            let across = self.ui.max_rect().x_range();
+            let line = Stroke::new(1.0, self.p.line);
+            self.ui.painter().hline(across, y, line);
+        }
+    }
+
+    /// A name and what it means on the left, `control` on the right in
+    /// `room`.
+    fn row(&mut self, name: &str, hint: Hint, room: f32, control: impl FnOnce(&mut Ui)) {
+        self.line();
+        let (ui, p) = (&mut *self.ui, self.p);
+        let width = ui.available_width() - 2.0 * ROW_PADDING.x - 20.0 - room;
+        let ctx = ui.ctx();
+        let name = Face::Body.wrapped_galley(ctx, name, p.text, width);
+        let hint = hint.map(|(words, ink)| Face::Small.wrapped_galley(ctx, &words, ink, width));
+        let tall = name.size().y + hint.as_ref().map_or(0.0, |h| h.size().y);
+        let height = (tall + 2.0 * ROW_PADDING.y).max(60.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let inside = rect.shrink2(vec2(ROW_PADDING.x, 0.0));
+
+        let words = Rect::from_min_size(
+            pos2(inside.left(), rect.center().y - tall / 2.0),
+            vec2(width, tall),
+        );
+        let mut left = ui.new_child(UiBuilder::new().max_rect(words));
+        left.spacing_mut().item_spacing.y = 0.0;
+        left.add(egui::Label::new(name).selectable(false));
+        if let Some(hint) = hint {
+            left.add(egui::Label::new(hint).selectable(false));
+        }
+        let place = Rect::from_min_max(pos2(inside.right() - room, rect.top()), inside.max);
+        let mut right = ui.new_child(
+            UiBuilder::new()
+                .max_rect(place)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        right.spacing_mut().item_spacing.x = 8.0;
+        control(&mut right);
+    }
+
+    fn switch(&mut self, name: &str, hint: Hint, on: &mut bool) {
+        let p = self.p;
+        self.row(name, hint, 40.0, |ui| {
+            switch(ui, p, name, on, true);
+        });
+    }
+
+    fn field(&mut self, name: &str, hint: Hint, field: Field<'_>, value: &mut String) {
+        const ROOM: f32 = 268.0;
+        let p = self.p;
+        self.row(name, hint, ROOM, |ui| {
+            field.width(ROOM).show(ui, p, value);
+        });
+    }
+
+    /// One of a few answers to the group's question. All of the row is the
+    /// button.
+    fn choice<T: PartialEq + Copy>(
+        &mut self,
+        value: &mut T,
+        this: T,
+        name: &str,
+        hint: (&str, Color32),
+    ) {
+        self.line();
+        let (ui, p) = (&mut *self.ui, self.p);
+        let width = ui.available_width() - 2.0 * ROW_PADDING.x - 30.0;
+        let label = Face::Body.wrapped_galley(ui.ctx(), name, p.text, width);
+        let about = Face::Small.wrapped_galley(ui.ctx(), hint.0, hint.1, width);
+        let height = label.size().y + about.size().y + 2.0 * ROW_PADDING.y;
+        let response = ui.allocate_response(vec2(ui.available_width(), height), Sense::click());
+        if response.clicked() {
+            *value = this;
+        }
+        let on = *value == this;
+        let said = format!("{name}. {}", hint.0);
+        response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, on, &said));
+        let rect = response.rect;
+        let at = rect.min + ROW_PADDING;
+        radio_dot(ui.painter(), p, at + vec2(9.0, 10.0), on);
+        let below = at.y + label.size().y;
+        ui.painter().galley(pos2(at.x + 30.0, at.y), label, p.text);
+        ui.painter().galley(pos2(at.x + 30.0, below), about, hint.1);
+        focus_ring(ui, &response, rect.shrink(3.0), radius::CONTROL, p.link);
+        response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+}
+
+fn hint(p: &Palette, words: &str) -> Hint {
+    Some((words.to_owned(), p.text_2))
+}
+
+fn general(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    group(ui, p, "This desk", |g| {
+        g.field(
+            "Name",
+            hint(p, "What the other desk is told this one is called."),
+            Field::new(Id::new("settings-alias"), "Name").hint("No name"),
+            &mut draft.alias,
+        );
+        g.row("Your ID", id_line(state), 200.0, |ui| {
+            if Button::secondary("Copy")
+                .name("Copy your ID")
+                .enabled(state.my_id.is_some(), "This desk has no ID yet")
+                .show(ui, p)
+                .clicked()
+            {
+                out.push(Action::CopyMyId);
+            }
+            let id = state
+                .my_id
+                .map_or_else(|| "\u{2014}".to_owned(), |id| id.grouped());
+            text_selectable(ui, Face::Mono, p.text, id);
+        });
+        if let Some(fingerprint) = &state.desk_id.fingerprint {
+            g.row(
+                "Key fingerprint",
+                hint(p, "Read it out to prove that this ID is this computer."),
+                230.0,
+                |ui| {
+                    text_selectable(ui, Face::SmallMono, p.text_2, fingerprint.as_str());
+                },
+            );
+        }
+    });
+    group(ui, p, "Opening", |g| {
+        autostart(g, state, out);
+        g.switch(
+            "Open with the window minimised",
+            hint(
+                p,
+                "Remu can still be reached. A request brings the window up.",
+            ),
+            &mut draft.start_minimized,
+        );
+    });
+    group(ui, p, "Appearance", |g| {
+        g.row("Theme", None, 230.0, |ui| {
+            segmented(
+                ui,
+                p,
+                &mut draft.theme,
+                &[
+                    (Theme::Dark, "Dark"),
+                    (Theme::Light, "Light"),
+                    (Theme::System, "System"),
+                ],
+            );
+        });
+    });
+}
+
+/// Whether the number is this desk's to keep.
+fn id_line(state: &AppState) -> Hint {
+    let p = &state.palette;
+    if let Some(notice) = state.desk_id.notice() {
+        return Some((notice.detail, p.warn));
+    }
+    match state.desk_id.standing {
+        IdStanding::Own => hint(
+            p,
+            "Yours for good on this server. It survives restarts and updates.",
+        ),
+        IdStanding::Moved { from } => Some((
+            format!(
+                "New: the previous one, {}, could not be kept. This one is yours for good.",
+                from.grouped()
+            ),
+            p.warn,
+        )),
+        IdStanding::Borrowed => hint(
+            p,
+            "This server does not tie IDs to desks, so it may change.",
+        ),
+        // Both have been said by the notice above.
+        IdStanding::Unknown | IdStanding::Temporary | IdStanding::InUseElsewhere => None,
+    }
+}
+
+const AUTOSTART: &str = "Start Remu when I sign in to this computer";
+
+/// Not part of the draft: the system keeps it, and the switch shows what it
+/// says.
+fn autostart(g: &mut Group<'_>, state: &AppState, out: &mut Vec<Action>) {
+    let p = g.p;
     let mut on = state.autostart == Autostart::Known(State::On);
     let available = matches!(state.autostart, Autostart::Known(_));
-    let label = "Start Remu when I sign in to this computer";
-    if ui
-        .add_enabled(available, egui::Checkbox::new(&mut on, label))
-        .changed()
-    {
-        out.push(Action::SetAutostart(on));
-    }
-    let note = match &state.autostart {
-        Autostart::Unavailable(why) => why.clone(),
-        Autostart::Known(State::Elsewhere(what)) => {
-            format!("Another copy is set to start instead: {what}. Tick this to start this one.")
-        }
-        Autostart::Known(State::SwitchedOff) => {
-            "Switched off in this computer's own startup settings. Tick this to switch it back on."
-                .to_owned()
-        }
-        Autostart::Known(State::On) if state.platform == "macos" => {
-            "macOS can still switch it off, in System Settings › General › Login Items.".to_owned()
-        }
-        Autostart::Known(_) => return,
-    };
-    widgets::hint(ui, palette, &note);
-}
-
-fn connection(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    draft: &mut remu_proto::Settings,
-    out: &mut Vec<Action>,
-) {
-    let palette = &state.palette;
-    widgets::card(palette).show(ui, |ui| {
-        widgets::section_title(ui, palette, "Connection");
-
-        field_label(ui, state, "Relay server URL");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.relay_url)
-                .id_salt("settings-relay-url")
-                .hint_text(format!(
-                    "{} (Remu's public server)",
-                    remu_proto::settings::DEFAULT_RELAY_URL
-                ))
-                .desired_width(f32::INFINITY),
-        );
-        widgets::hint(
-            ui,
-            palette,
-            "Desks find each other through this server; the screen, input and \
-             files then flow directly between them. Leave it as \
-             wss://remu.guardyn.dev (or empty) to use Remu's public server. \
-             Running your own? Enter its address, for example \
-             wss://relay.example.com.",
-        );
-
-        field_label(ui, state, "Relay token (optional)");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.relay_token)
-                .id_salt("settings-relay-token")
-                .password(true)
-                .desired_width(f32::INFINITY),
-        );
-        widgets::hint(
-            ui,
-            palette,
-            "Only for a private relay started with a token. Never sent to \
-             Remu's public server.",
-        );
-
-        ui.add_space(space::SM);
-        if widgets::secondary_button(ui, palette, "Reconnect relay", true).clicked() {
-            out.push(Action::ReconnectRelay);
-        }
-
-        ui.add_space(space::MD);
-        field_label(ui, state, "TURN relay URL (optional)");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.turn.url)
-                .id_salt("settings-turn-url")
-                .hint_text("turn:turn.example.com:3478")
-                .desired_width(f32::INFINITY),
-        );
-        field_label(ui, state, "TURN username");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.turn.username)
-                .id_salt("settings-turn-user")
-                .desired_width(f32::INFINITY),
-        );
-        field_label(ui, state, "TURN credential");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.turn.credential)
-                .id_salt("settings-turn-credential")
-                .password(true)
-                .desired_width(f32::INFINITY),
-        );
-        widgets::hint(
-            ui,
-            palette,
-            "Configure a TURN server to connect across strict corporate NATs \
-             and firewalls. Not needed on a local network.",
-        );
-
-        ui.add_space(space::MD);
-        field_label(ui, state, "Quality");
-        ui.horizontal(|ui| {
-            for (quality, label) in [
-                (Quality::Low, "Low"),
-                (Quality::Balanced, "Balanced"),
-                (Quality::Sharp, "Sharp"),
-            ] {
-                ui.radio_value(&mut draft.quality, quality, label);
-            }
-        });
-        let (bitrate, fps) = draft.quality.targets();
-        widgets::hint(
-            ui,
-            palette,
-            &format!("Targets {bitrate} kbps at {fps} fps."),
-        );
-    });
-    ui.add_space(space::MD);
-}
-
-fn security(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    draft: &mut remu_proto::Settings,
-    out: &mut Vec<Action>,
-) {
-    let palette = &state.palette;
-    widgets::card(palette).show(ui, |ui| {
-        widgets::section_title(ui, palette, "Security");
-
-        field_label(ui, state, "When someone asks to connect");
-        for (policy, label) in [
-            (AcceptPolicy::Prompt, "Always ask me"),
-            (
-                AcceptPolicy::PasswordOrPrompt,
-                "Let the unattended password in, otherwise ask",
+    let about = match &state.autostart {
+        Autostart::Unavailable(why) => Some((why.clone(), p.warn)),
+        Autostart::Known(State::Elsewhere(what)) => Some((
+            format!(
+                "Another copy is set to start instead: {what}. Switch this on to start this one."
             ),
-            (AcceptPolicy::Always, "Accept everything"),
-        ] {
-            ui.radio_value(&mut draft.accept_policy, policy, label);
+            p.warn,
+        )),
+        Autostart::Known(State::SwitchedOff) => Some((
+            "Switched off in this computer's own startup settings. Switch it on here to undo that."
+                .to_owned(),
+            p.warn,
+        )),
+        Autostart::Known(State::On) if state.platform == "macos" => hint(
+            p,
+            "macOS can still switch it off, in System Settings, General, Login Items.",
+        ),
+        Autostart::Known(_) => hint(p, "So that this desk can be reached after a restart."),
+    };
+    g.row(AUTOSTART, about, 40.0, |ui| {
+        if switch(ui, p, AUTOSTART, &mut on, available).changed() {
+            out.push(Action::SetAutostart(on));
         }
-        if draft.accept_policy == AcceptPolicy::Always {
-            ui.label(
-                egui::RichText::new(
-                    "Anyone who knows this desk's ID can take it over without being asked.",
-                )
-                .size(12.0)
-                .color(palette.bad),
-            );
-        }
+    });
+}
 
-        ui.add_space(space::SM);
-        ui.checkbox(&mut draft.allow_input, "Allow remote keyboard & mouse");
-        ui.checkbox(&mut draft.allow_files, "Allow remote file transfer");
-        ui.checkbox(&mut draft.allow_clipboard, "Sync clipboard during sessions");
-        ui.checkbox(
+fn access(ui: &mut Ui, state: &AppState, draft: &mut Settings) {
+    let p = &state.palette;
+    group(ui, p, "When someone asks to connect", |g| {
+        let policy = &mut draft.accept_policy;
+        g.choice(
+            policy,
+            AcceptPolicy::Prompt,
+            "Always ask me",
+            ("Nobody gets in until you press Accept.", p.text_2),
+        );
+        g.choice(
+            policy,
+            AcceptPolicy::PasswordOrPrompt,
+            "Let the right password in, otherwise ask",
+            ("For computers you reach when nobody is there.", p.text_2),
+        );
+        g.choice(
+            policy,
+            AcceptPolicy::Always,
+            "Accept everyone",
+            (
+                "Anyone who knows this ID can take over this computer.",
+                p.warn,
+            ),
+        );
+        let set = !draft.unattended_password.is_empty();
+        let about = match draft.accept_policy {
+            // Otherwise somebody sets a password, sees it saved, and never
+            // learns that the answer above still ignores it.
+            AcceptPolicy::Prompt if set => {
+                Some(("Not used while Remu always asks.".to_owned(), p.warn))
+            }
+            AcceptPolicy::PasswordOrPrompt if !set => {
+                Some(("Set one, or Remu asks you every time.".to_owned(), p.warn))
+            }
+            AcceptPolicy::Always if set => {
+                Some(("Not needed while everyone is accepted.".to_owned(), p.warn))
+            }
+            _ => hint(p, "Repeated wrong guesses are refused for a while."),
+        };
+        g.field(
+            "Password",
+            about,
+            Field::new(Id::new("settings-unattended"), "Password")
+                .hint("None")
+                .password(),
+            &mut draft.unattended_password,
+        );
+    });
+    if !state.secret_backend_is_keychain {
+        note(ui, p, |ui| {
+            text(
+                ui,
+                Face::Body,
+                p.text,
+                "Your password is kept in a private file, because this computer's keychain is \
+                 not available.",
+            );
+        });
+        ui.add_space(28.0);
+    }
+    group(ui, p, "What they can do", |g| {
+        g.switch("Use the mouse and keyboard", None, &mut draft.allow_input);
+        g.switch(
+            "Share the clipboard",
+            hint(p, "Text only, both ways."),
+            &mut draft.allow_clipboard,
+        );
+        g.switch(
+            "Send files",
+            hint(
+                p,
+                "You accept each file, unless you let the desk in without asking.",
+            ),
+            &mut draft.allow_files,
+        );
+        g.switch(
+            "Choose which display they see",
+            None,
             &mut draft.allow_display_switch,
-            "Let the other desk choose which display it sees",
         );
+    });
+}
 
-        ui.add_space(space::SM);
-        field_label(ui, state, "Unattended access password");
-        ui.add(
-            egui::TextEdit::singleline(&mut draft.unattended_password)
-                .id_salt("settings-unattended")
-                .password(true)
-                .hint_text("Empty = ask on every connection")
-                .desired_width(f32::INFINITY),
+fn picture(ui: &mut Ui, state: &AppState, draft: &mut Settings) {
+    let p = &state.palette;
+    group(ui, p, "Picture", |g| {
+        let (bitrate, fps) = draft.quality.targets();
+        let about = format!("Up to {bitrate} kbps at {fps} fps. Applies to new sessions.");
+        g.row(
+            "Quality of the screen you share",
+            hint(p, &about),
+            250.0,
+            |ui| {
+                segmented(
+                    ui,
+                    p,
+                    &mut draft.quality,
+                    &[
+                        (Quality::Low, "Low"),
+                        (Quality::Balanced, "Balanced"),
+                        (Quality::Sharp, "Sharp"),
+                    ],
+                );
+            },
         );
-        widgets::hint(
-            ui,
-            palette,
-            "Peers who prove this password connect without a prompt. \
-             Leave it empty to always ask.",
-        );
-        if !draft.unattended_password.is_empty() && !draft.unattended_enabled() {
-            // Otherwise a user sets a password, sees it saved, and never learns
-            // that the policy above is still refusing to honour it.
-            ui.label(
-                egui::RichText::new(
-                    "This password is ignored while the policy is \"Always ask me\".",
-                )
-                .size(12.0)
-                .color(palette.warn),
-            );
-        }
+    });
+}
 
-        ui.add_space(space::SM);
-        field_label(ui, state, "Save received files to");
-        ui.horizontal(|ui| {
-            // Room kept for the button beside it, which sizes to its label.
-            const CHOOSE_WIDTH: f32 = 84.0;
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.download_dir)
-                    .id_salt("settings-download-dir")
-                    .hint_text("Empty = your Downloads folder")
-                    .desired_width((ui.available_width() - CHOOSE_WIDTH).max(80.0)),
-            );
-            if widgets::secondary_button(ui, palette, "Choose…", true).clicked() {
-                out.push(Action::ChooseDownloadDir);
+fn files(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    group(ui, p, "Files", |g| {
+        g.row(
+            "Save received files to",
+            hint(p, "Your Downloads folder unless you choose another."),
+            368.0,
+            |ui| {
+                if Button::secondary("Choose\u{2026}").show(ui, p).clicked() {
+                    out.push(Action::ChooseDownloadDir);
+                }
+                Field::new(Id::new("settings-download-dir"), "Save received files to")
+                    .hint("Downloads")
+                    .width(ui.available_width())
+                    .show(ui, p, &mut draft.download_dir);
+            },
+        );
+    });
+    text(
+        ui,
+        Face::Small,
+        p.text_2,
+        "You accept each file first. A desk that was let in without asking sends files without \
+         asking too.",
+    );
+}
+
+fn network(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    group(ui, p, "Server", |g| {
+        g.field(
+            "Address",
+            hint(
+                p,
+                "Desks find each other through it. Leave it empty for Remu's public server.",
+            ),
+            Field::new(Id::new("settings-relay-url"), "Server address")
+                .hint(remu_proto::settings::DEFAULT_RELAY_URL),
+            &mut draft.relay_url,
+        );
+        g.field(
+            "Token",
+            hint(
+                p,
+                "Only for a server of your own that asks for one. Never sent to the public one.",
+            ),
+            Field::new(Id::new("settings-relay-token"), "Server token")
+                .hint("None")
+                .password(),
+            &mut draft.relay_token,
+        );
+        let moved = draft.relay_url != state.saved.relay_url
+            || draft.relay_token != state.saved.relay_token;
+        let (words, ink) = match &state.link {
+            LinkStatus::Failed(_) => (state.link.label(), p.bad),
+            LinkStatus::Offline => ("Not connected", p.warn),
+            LinkStatus::Connecting => ("Connecting\u{2026}", p.text_2),
+            _ => ("Connected to the server", p.text_2),
+        };
+        g.row("Connection", Some((words.to_owned(), ink)), 110.0, |ui| {
+            if Button::secondary("Reconnect")
+                .name("Reconnect to the server")
+                .enabled(!moved, "Save the new address first")
+                .show(ui, p)
+                .clicked()
+            {
+                out.push(Action::ReconnectRelay);
             }
         });
-        widgets::hint(
-            ui,
-            palette,
-            "Files from the other desk are saved here once you accept them. A desk \
-             that let a session in without asking takes its files without asking too.",
+    });
+    group(ui, p, "Your own TURN server", |g| {
+        g.field(
+            "Address",
+            hint(
+                p,
+                "Carries sessions across networks that block direct connections. The public \
+                 server brings its own.",
+            ),
+            Field::new(Id::new("settings-turn-url"), "TURN address")
+                .hint("turn:turn.example.com:3478"),
+            &mut draft.turn.url,
+        );
+        g.field(
+            "User name",
+            None,
+            Field::new(Id::new("settings-turn-user"), "TURN user name"),
+            &mut draft.turn.username,
+        );
+        g.field(
+            "Credential",
+            None,
+            Field::new(Id::new("settings-turn-credential"), "TURN credential").password(),
+            &mut draft.turn.credential,
         );
     });
-    ui.add_space(space::MD);
 }
 
-fn permissions(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    draft: &mut remu_proto::Settings,
-    out: &mut Vec<Action>,
-) {
-    let palette = &state.palette;
-    widgets::card(palette).show(ui, |ui| {
-        widgets::section_title(ui, palette, "System permissions");
-        // The same rows as the home screen's setup card, so the one-click
-        // "Allow" and the steps are identical wherever someone looks.
+fn permissions(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    if mac_setup::offers_move(&state.mac_setup) {
+        views::mac_setup::move_notice(ui, state, out);
+        ui.add_space(28.0);
+    }
+    group(ui, p, "What macOS lets Remu do", |g| {
+        // The same rows as the setup card on Home, so the one-click "Allow"
+        // and the steps are identical wherever someone looks.
         for permission in Permission::ALL {
-            views::mac_setup::row(ui, state, permission, out);
+            g.line();
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(18, 16))
+                .show(g.ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    views::mac_setup::row(ui, state, permission, out);
+                });
         }
-        if crate::mac_setup::has_mac_permissions(&state.permissions) {
-            ui.checkbox(
-                &mut draft.mac_setup_auto_open,
+        if mac_setup::has_mac_permissions(&state.permissions) {
+            g.switch(
                 views::mac_setup::AUTO_OPEN_SETTING,
+                None,
+                &mut draft.mac_setup_auto_open,
             );
         }
-        widgets::hint(
-            ui,
-            palette,
-            "Only needed on the Mac whose screen is shared.",
-        );
     });
-}
-
-fn field_label(ui: &mut egui::Ui, state: &AppState, label: &str) {
-    ui.add_space(space::XS);
-    ui.label(
-        egui::RichText::new(label)
-            .font(FontId::proportional(12.0))
-            .color(state.palette.text_3),
+    text(
+        ui,
+        Face::Small,
+        p.text_2,
+        "Only needed on the Mac whose screen is shared.",
     );
 }
 
@@ -354,11 +686,17 @@ mod tests {
     use super::*;
     use crate::views::test_support::populated;
 
+    const SWITCH: egui::accesskit::Role = egui::accesskit::Role::CheckBox;
+
     #[test]
     fn draws_against_a_default_and_a_populated_state() {
-        for state in [AppState::default(), populated()] {
-            let mut out = Vec::new();
-            egui::__run_test_ui(|ui| show(ui, &state, &mut out));
+        for section in Section::on("macos") {
+            for mut state in [AppState::default(), populated()] {
+                state.section = *section;
+                state.platform = "macos".into();
+                let mut out = Vec::new();
+                egui::__run_test_ui(|ui| show(ui, &state, &mut out));
+            }
         }
     }
 
@@ -366,13 +704,20 @@ mod tests {
     fn an_untouched_settings_screen_reports_no_edit() {
         // The draft-and-compare pattern must not report a change every frame,
         // or the runtime would save on every repaint.
-        let state = AppState::default();
-        let mut out = Vec::new();
-        egui::__run_test_ui(|ui| show(ui, &state, &mut out));
-        assert!(
-            !out.iter().any(|a| matches!(a, Action::Edit(_))),
-            "drawing alone must not look like an edit: {out:?}"
-        );
+        for section in Section::on("macos") {
+            let state = on(*section);
+            let mut out = Vec::new();
+            egui::__run_test_ui(|ui| show(ui, &state, &mut out));
+            assert!(out.is_empty(), "{section:?} is not an edit: {out:?}");
+        }
+    }
+
+    fn on(section: Section) -> AppState {
+        AppState {
+            section,
+            platform: "macos".into(),
+            ..AppState::default()
+        }
     }
 
     fn settings_harness(
@@ -390,7 +735,7 @@ mod tests {
     fn settings_asks_for_a_missing_permission_in_one_click() {
         use egui_kittest::kittest::Queryable;
         use remu_input::permissions::PermissionState;
-        let mut state = AppState::default();
+        let mut state = on(Section::Permissions);
         state.permissions.accessibility = PermissionState::Denied;
         let mut harness = settings_harness(state);
         harness.state_mut().1.clear();
@@ -401,8 +746,6 @@ mod tests {
             vec![Action::Allow(Permission::Accessibility)]
         );
     }
-
-    const AUTOSTART: &str = "Start Remu when I sign in to this computer";
 
     #[test]
     fn the_sign_in_checkbox_shows_the_system_and_asks_it_to_change() {
@@ -418,7 +761,7 @@ mod tests {
                 ..AppState::default()
             });
             harness.state_mut().1.clear();
-            harness.get_by_label(AUTOSTART).click();
+            harness.get_by_role_and_label(SWITCH, AUTOSTART).click();
             harness.run();
             assert_eq!(harness.state().1, vec![Action::SetAutostart(asked)]);
         }
@@ -432,7 +775,7 @@ mod tests {
             ..AppState::default()
         });
         harness.state_mut().1.clear();
-        harness.get_by_label(AUTOSTART).click();
+        harness.get_by_role_and_label(SWITCH, AUTOSTART).click();
         harness.run();
         assert!(harness.state().1.is_empty());
         assert!(harness
@@ -444,13 +787,13 @@ mod tests {
     fn the_automatic_opening_checkbox_edits_the_setting() {
         use egui_kittest::kittest::Queryable;
         use remu_input::permissions::PermissionState;
-        let mut state = AppState::default();
+        let mut state = on(Section::Permissions);
         state.permissions.screen_recording = PermissionState::Denied;
         state.permissions.accessibility = PermissionState::Granted;
         let mut harness = settings_harness(state);
         harness.state_mut().1.clear();
         harness
-            .get_by_label(views::mac_setup::AUTO_OPEN_SETTING)
+            .get_by_role_and_label(SWITCH, views::mac_setup::AUTO_OPEN_SETTING)
             .click();
         harness.run();
         let edited = harness
@@ -465,7 +808,7 @@ mod tests {
     fn a_machine_that_needs_no_permission_gets_no_button_for_one() {
         use egui_kittest::kittest::Queryable;
         use remu_input::permissions::PermissionState;
-        let mut state = AppState::default();
+        let mut state = on(Section::Permissions);
         state.permissions.screen_recording = PermissionState::NotRequired;
         state.permissions.accessibility = PermissionState::NotRequired;
         let harness = settings_harness(state);
@@ -482,7 +825,7 @@ mod tests {
     #[test]
     fn choosing_a_download_folder_asks_the_shell_for_a_picker() {
         use egui_kittest::kittest::Queryable;
-        let mut harness = settings_harness(AppState::default());
+        let mut harness = settings_harness(on(Section::Files));
         harness.state_mut().1.clear();
         harness.get_by_label("Choose…").click();
         harness.run();
@@ -492,5 +835,83 @@ mod tests {
             &vec![Action::ChooseDownloadDir],
             "and no edit: {out:?}"
         );
+    }
+
+    fn pressed(state: AppState, label: &str) -> Vec<Action> {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = settings_harness(state);
+        harness.run();
+        harness.state_mut().1.clear();
+        harness.get_by_label(label).click();
+        harness.run();
+        harness.state().1.clone()
+    }
+
+    #[test]
+    fn the_save_bar_is_there_only_while_something_is_unsaved() {
+        use egui_kittest::kittest::Queryable;
+        let mut harness = settings_harness(AppState::default());
+        harness.run();
+        assert!(harness.query_by_label("Save").is_none());
+        harness.state_mut().0.settings.alias = "Front office".into();
+        harness.run();
+        assert!(harness.query_by_label("You have unsaved changes").is_some());
+
+        let changed = || {
+            let mut state = AppState::default();
+            state.settings.allow_input = false;
+            state
+        };
+        assert_eq!(pressed(changed(), "Save"), [Action::SaveSettings]);
+        assert_eq!(pressed(changed(), "Discard"), [Action::DiscardSettings]);
+    }
+
+    #[test]
+    fn every_section_can_be_reached() {
+        for section in &Section::on("macos")[1..] {
+            assert_eq!(
+                pressed(on(Section::General), section.label()),
+                [Action::ShowSection(*section)]
+            );
+        }
+        assert!(!Section::on("linux").contains(&Section::Permissions));
+    }
+
+    #[test]
+    fn who_gets_in_is_chosen_by_the_whole_row() {
+        let out = pressed(
+            on(Section::Access),
+            "Accept everyone. Anyone who knows this ID can take over this computer.",
+        );
+        assert!(
+            out.iter().any(|a| matches!(
+                a,
+                Action::Edit(Edit::Settings(s)) if s.accept_policy == AcceptPolicy::Always
+            )),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn the_server_is_not_reconnected_to_before_its_new_address_is_saved() {
+        let label = "Reconnect to the server";
+        assert_eq!(
+            pressed(on(Section::Network), label),
+            [Action::ReconnectRelay]
+        );
+        let mut state = on(Section::Network);
+        state.settings.relay_url = "wss://relay.example.com".into();
+        assert!(pressed(state, label).is_empty());
+    }
+
+    #[test]
+    fn a_password_that_is_ignored_says_so() {
+        use egui_kittest::kittest::Queryable;
+        let mut state = on(Section::Access);
+        state.settings.unattended_password = "correct horse".into();
+        let harness = settings_harness(state);
+        assert!(harness
+            .query_by_label("Not used while Remu always asks.")
+            .is_some());
     }
 }
