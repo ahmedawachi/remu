@@ -14,8 +14,8 @@ use crate::{CodecError, DecodedFrame, EncodedFrame, EncoderConfig, VideoDecoder,
 /// OpenH264 refuses to initialise past level 5.2, and the failure surfaces as
 /// an opaque native error code deep inside `encode`. Checking here turns it
 /// into a message the session layer can actually show a user.
-const MAX_LONG_EDGE: u32 = 3840;
-const MAX_SHORT_EDGE: u32 = 2160;
+pub(crate) const MAX_LONG_EDGE: u32 = 3840;
+pub(crate) const MAX_SHORT_EDGE: u32 = 2160;
 
 pub(crate) struct OpenH264Encoder {
     cfg: EncoderConfig,
@@ -68,7 +68,7 @@ fn build(cfg: &EncoderConfig) -> Result<Encoder, CodecError> {
         .map_err(|e| CodecError::EncoderInit(e.to_string()))
 }
 
-fn check_dimensions(width: u32, height: u32) -> Result<(), CodecError> {
+pub(crate) fn check_dimensions(width: u32, height: u32) -> Result<(), CodecError> {
     if width == 0 || height == 0 {
         return Err(CodecError::ZeroDimensions { width, height });
     }

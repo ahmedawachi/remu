@@ -54,10 +54,39 @@ pub struct DisplayTarget {
     /// starts (the Linux portal); it is corrected after the first frame.
     pub width: u32,
     pub height: u32,
-    /// Best effort: both macOS and Windows list the main screen first, but
-    /// neither exposes an explicit flag through this backend, and Linux has no
-    /// enumeration at all. Use it to pick a default, not to make decisions.
+    /// The OS's main display: `CGDisplayIsMain` on macOS, the monitor holding
+    /// the desktop origin on Windows, and the single placeholder on Linux.
+    /// Where the OS will not say, the first listed display.
     pub primary: bool,
+    /// Where the display sits on the desktop, in the units the OS places
+    /// synthesized pointer events in — points on macOS, where the frames are
+    /// backing pixels, so `width` and `height` must never stand in for it.
+    /// `None` where no safe API reports it: Windows, the Linux portal, and a
+    /// macOS query that returned nonsense.
+    pub desktop_rect: Option<DesktopRect>,
+}
+
+/// A display's rectangle on the desktop. See [`DisplayTarget::desktop_rect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The largest frame a caller can use, by its long and short edge, so it
+/// holds whichever way round a display is turned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FitWithin {
+    pub long_edge: u32,
+    pub short_edge: u32,
+}
+
+impl FitWithin {
+    pub fn admits(self, width: u32, height: u32) -> bool {
+        width.max(height) <= self.long_edge && width.min(height) <= self.short_edge
+    }
 }
 
 /// One captured screen image, BGRA8, top row first.
@@ -98,6 +127,12 @@ pub struct CaptureOptions {
     /// own cursor, so the host usually wants this off for a remote session and
     /// on for a recording.
     pub show_cursor: bool,
+    /// The largest frame the caller can use. Where the OS can scale a capture
+    /// ([`scales_to_fit`]), a larger display is delivered scaled down to fit,
+    /// keeping its shape; elsewhere frames always come at the display's own
+    /// size, and the caller has to refuse a display that is too large before
+    /// opening it — [`streamed_size`] says which it will be.
+    pub fit_within: Option<FitWithin>,
 }
 
 impl Default for CaptureOptions {
@@ -105,6 +140,7 @@ impl Default for CaptureOptions {
         Self {
             max_fps: 30,
             show_cursor: true,
+            fit_within: None,
         }
     }
 }
@@ -190,14 +226,46 @@ pub fn request_permission() -> bool {
     scap::request_permission()
 }
 
-/// Projects a capture target into the protocol type sent to the controller.
-pub fn to_display_info(target: &DisplayTarget) -> remu_proto::DisplayInfo {
+/// Whether this platform's capture can scale a display down to fit
+/// [`CaptureOptions::fit_within`]. Only ScreenCaptureKit can: scap crops
+/// rather than scales on Windows, and the Linux portal stream comes as it is.
+pub fn scales_to_fit() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// The size frames of `target` arrive at when captured with `fit`.
+///
+/// The display's own size where it already fits, where nothing is asked
+/// of it, or where it cannot be scaled — in which last case the result does
+/// not fit either, and the caller should not open it.
+pub fn streamed_size(target: &DisplayTarget, fit: Option<FitWithin>) -> (u32, u32) {
+    let native = (target.width, target.height);
+    match fit {
+        Some(fit) if scales_to_fit() && target.width > 0 && target.height > 0 => {
+            backend::scaled_to_fit(native, fit)
+        }
+        _ => native,
+    }
+}
+
+/// Projects a capture target into the protocol type sent to the controller,
+/// at the size it will be streamed at.
+///
+/// `accepts_input` is the caller's to decide: whether input can reach a
+/// display belongs to the injector, not to capture.
+pub fn to_display_info(
+    target: &DisplayTarget,
+    fit: Option<FitWithin>,
+    accepts_input: bool,
+) -> remu_proto::DisplayInfo {
+    let (width, height) = streamed_size(target, fit);
     remu_proto::DisplayInfo {
         id: target.id.clone(),
         name: target.name.clone(),
-        width: target.width,
-        height: target.height,
+        width,
+        height,
         primary: target.primary,
+        accepts_input,
     }
 }
 
@@ -212,16 +280,71 @@ mod tests {
             width: 5120,
             height: 2880,
             primary: true,
+            desktop_rect: None,
         }
     }
 
+    const ENCODER: FitWithin = FitWithin {
+        long_edge: 3840,
+        short_edge: 2160,
+    };
+
     #[test]
     fn a_display_target_crosses_into_the_protocol_unchanged() {
-        let info = to_display_info(&target());
+        let info = to_display_info(&target(), None, true);
         assert_eq!(info.id, "display:3");
         assert_eq!(info.name, "Studio Display");
         assert_eq!((info.width, info.height), (5120, 2880));
         assert!(info.primary);
+        assert!(info.accepts_input);
+    }
+
+    #[test]
+    fn a_display_the_host_cannot_drive_is_announced_as_view_only() {
+        let info = to_display_info(&target(), None, false);
+        assert!(!info.accepts_input);
+        assert_eq!(info.id, "display:3");
+    }
+
+    #[test]
+    fn a_display_is_announced_at_the_size_it_will_be_streamed_at() {
+        let info = to_display_info(&target(), Some(ENCODER), true);
+        if scales_to_fit() {
+            assert!(
+                ENCODER.admits(info.width, info.height),
+                "{}x{}",
+                info.width,
+                info.height
+            );
+        } else {
+            assert_eq!(
+                (info.width, info.height),
+                (5120, 2880),
+                "only an OS that scales shrinks it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_display_that_fits_is_never_scaled() {
+        let fits = DisplayTarget {
+            width: 3024,
+            height: 1964,
+            ..target()
+        };
+        assert_eq!(streamed_size(&fits, Some(ENCODER)), (3024, 1964));
+        let unknown = DisplayTarget {
+            width: 0,
+            height: 0,
+            ..target()
+        };
+        assert_eq!(streamed_size(&unknown, Some(ENCODER)), (0, 0));
+    }
+
+    #[test]
+    fn a_portrait_display_fits_by_its_edges_not_its_orientation() {
+        assert!(ENCODER.admits(2160, 3840));
+        assert!(!ENCODER.admits(2234, 3456));
     }
 
     #[test]
@@ -229,7 +352,7 @@ mod tests {
         // The controller echoes DisplayInfo.id in SwitchDisplay, so the two
         // sides must agree byte for byte.
         let target = target();
-        let info = to_display_info(&target);
+        let info = to_display_info(&target, None, true);
         let echoed = remu_proto::ControlMessage::SwitchDisplay {
             source_id: info.id.clone(),
         };

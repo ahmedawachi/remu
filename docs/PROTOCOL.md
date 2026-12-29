@@ -148,8 +148,9 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | `chat` | either | Text plus a Unix-ms timestamp. |
 | `clipboard` | either | Clipboard text; see [Clipboard](#clipboard). |
 | `cursor-pos` | host → controller | Where the host's real cursor is, normalized. |
-| `display-list` | host → controller | Available displays and which is active. |
+| `display-list` | host → controller | Available displays and which is active; see [Displays](#displays). |
 | `switch-display` | controller → host | Share a different display. |
+| `display-switch-failed` | host → controller | The switch did not happen, and why. |
 | `permissions` | host → controller | What the host currently allows. |
 | `stats` | host → controller | fps, bitrate, RTT, dropped frames. |
 | `file-meta` | either | Announces an incoming file. |
@@ -198,6 +199,38 @@ Nothing either user copies outside those moments crosses. Each side applies its 
 during sessions" setting to what it sends *and* what it accepts: `permissions.clipboard` tells the
 controller what the host will accept, but a receiver never relies on its peer's claim. A receiver
 also drops `clipboard` text too large to have been sent within the size limit above.
+
+### Displays
+
+One display is shared at a time, and the host decides which. `display-list` names every display the
+host has and `active`, the one whose frames are on the video track now. It is sent when the channels
+open, after every completed switch — for which it is the acknowledgement — when the shared display
+goes away and the host falls back to another, and when the shared display changes size.
+
+Each entry carries the size its frames are streamed at, which is smaller than the display when the
+host scales it down to fit the encoder and `0` when the host cannot know before it starts capturing,
+and `acceptsInput`: whether the host can place input on that display while it is shared. A display
+that does not accept input can be watched and not controlled; a controller holds its input back
+there rather than have it land on another screen. Hosts that predate the field only ever shared
+their primary display, so an absent field means yes.
+
+`switch-display` carries a `sourceId` from the last `display-list`. The host acts on it only when
+its own "Let the other desk choose which display it sees" setting allows it —
+`permissions.displaySwitch` tells the controller, and is never what the host relies on — and only
+for an id it announced itself, so nothing a peer invents reaches the operating system. A request
+that is not acted on is answered with `display-switch-failed` and a `reason`:
+
+| Reason | Meaning |
+|---|---|
+| `not-permitted` | The host does not let the controller choose. |
+| `no-such-display` | Not a display the host announced, or not one it has any more. |
+| `busy` | A switch is already under way, or the last request was under 250 ms ago. |
+| `too-large` | Too large to stream, and the host cannot scale it down. |
+| `capture-failed` | The host tried and could not start sharing it. |
+
+A reason this build does not know decodes as a generic failure. After a failure the display in the
+last `display-list` is still the one shared. A request for the display already shared is answered
+with the list again.
 
 ---
 

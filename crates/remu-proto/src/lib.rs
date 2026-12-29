@@ -26,8 +26,8 @@ pub mod signaling;
 
 pub use bulk::{decode_chunk, encode_chunk, BulkChunk, BULK_CHUNK_BYTES};
 pub use control::{
-    sanitize_filename, ControlMessage, DisplayInfo, HostPermissions, SessionStats, TransferError,
-    BULK_CHANNEL, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
+    sanitize_filename, ControlMessage, DisplayInfo, DisplaySwitchError, HostPermissions,
+    SessionStats, TransferError, BULK_CHANNEL, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
 };
 pub use input::{InputEvent, KeyCode, KeyModifiers, MouseButton};
 pub use peer::{IdError, PeerId, SessionId, PEER_ID_MAX, PEER_ID_MIN};

@@ -85,7 +85,8 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 | ✅ | **Runtime** | Capture → encode → send and receive → decode → present, wired both ways. |
 | ✅ | **File transfer** | Both directions: a prompt on the receiving side, progress, cancel, drag and drop, verified by SHA-256 before the file is given its name. |
 | ✅ | **Clipboard sync** | Text, both directions, on the copies and pastes that ask for it. Each desk enforces its own setting. |
-| 🚧 | **Session recording, multi-monitor switching** | Protocol support exists; the UI does not drive it yet. |
+| ✅ | **Multi-monitor** | The controller picks which of the host's displays it sees, when the host allows it; a display the host cannot place input on is view only. |
+| 🚧 | **Session recording** | Protocol support exists; the UI does not drive it yet. |
 
 What this alpha label means in practice: the happy path works and is tested, but it has been run on
 one developer's machines, not across the messy variety of real networks. Expect to need a TURN
@@ -324,8 +325,7 @@ Linux — so the app looks native and no proprietary font ships in the binary.
   existing `VideoEncoder` trait — that is why the trait exists.
 - **You supply TURN.** Only STUN is configured. Strict corporate NATs need a TURN server such as
   [coturn](https://github.com/coturn/coturn); set it in Settings.
-- **Session recording and multi-monitor switching** have protocol support but are not driven by the
-  UI yet.
+- **Session recording** has protocol support but is not driven by the UI yet.
 - **File transfer** has no size limit and no free-space check: the prompt shows the size, and a disk
   that fills fails the transfer with the OS's own message. Folders are not sent, only files. Received
   files carry no quarantine or Mark-of-the-Web flag. A crash mid-transfer can leave a hidden

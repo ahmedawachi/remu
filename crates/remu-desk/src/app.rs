@@ -182,9 +182,17 @@ impl DeskApp {
                 }
                 Update::Displays { displays, active } => {
                     if let Some(session) = self.state.session.as_mut() {
-                        session.displays = displays;
-                        session.active_display = active;
+                        session.apply_display_list(displays, active);
                     }
+                }
+                Update::DisplaySwitchFailed { source_id, reason } => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.fail_pending_switch(&source_id);
+                    }
+                    self.toast(
+                        ToastKind::Error,
+                        format!("Could not switch displays: {reason}"),
+                    );
                 }
                 Update::Chat { text, at } => {
                     if let Some(session) = self.state.session.as_mut() {
@@ -413,7 +421,17 @@ impl DeskApp {
                 }
                 self.engine.send(Command::SendChat(text));
             }
-            Action::SwitchDisplay(id) => self.engine.send(Command::SwitchDisplay(id)),
+            Action::SwitchDisplay(id) => {
+                // Nothing moves until the host answers: its display list is
+                // the only thing that changes which display is active.
+                if let Some(session) = self.state.session.as_mut() {
+                    session.pending_display = Some(crate::state::PendingSwitch {
+                        display_id: id.clone(),
+                        since: Instant::now(),
+                    });
+                }
+                self.engine.send(Command::SwitchDisplay(id));
+            }
             Action::ShareClipboard(text) => {
                 // Offered only where it can be accepted; the engine checks the
                 // same things again, and the host enforces its own side.
@@ -515,7 +533,28 @@ impl eframe::App for DeskApp {
         let ctx = ui.ctx().clone();
         self.drain_engine(&ctx);
         let p = self.state.palette;
-        self.state.prune_toasts(Instant::now());
+        let now = Instant::now();
+        self.state.prune_toasts(now);
+        let unanswered = self
+            .state
+            .session
+            .as_mut()
+            .and_then(|s| s.expire_pending_switch(now));
+        if unanswered.is_some() {
+            self.toast(
+                ToastKind::Error,
+                "The other desk did not answer the display switch. It may be running an older Remu.",
+            );
+        }
+        if self
+            .state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.pending_display.is_some())
+        {
+            // The timeout has to fire on a screen nothing else is repainting.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
 
         let focused = ctx.input(|i| i.focused);
         if focused && !self.focused {

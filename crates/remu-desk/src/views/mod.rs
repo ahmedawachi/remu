@@ -92,21 +92,31 @@ pub(crate) mod test_support {
         session.channels_open = true;
         session.displays = vec![
             DisplayInfo {
-                id: "screen:0".into(),
+                id: "display:1".into(),
                 name: "Built-in Retina".into(),
-                width: 3456,
-                height: 2234,
+                width: 2560,
+                height: 1654,
                 primary: true,
+                accepts_input: true,
             },
             DisplayInfo {
-                id: "screen:1".into(),
+                id: "display:2".into(),
                 name: "Dell U2720Q".into(),
                 width: 3840,
                 height: 2160,
                 primary: false,
+                accepts_input: true,
+            },
+            DisplayInfo {
+                id: "display:3".into(),
+                name: "LG UltraFine 5K".into(),
+                width: 5120,
+                height: 2880,
+                primary: false,
+                accepts_input: false,
             },
         ];
-        session.active_display = "screen:0".into();
+        session.active_display = "display:1".into();
         session.panel = SidePanel::Chat;
         session.stats = Some(SessionStats {
             fps: 58.5,

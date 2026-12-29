@@ -351,6 +351,24 @@ pub fn transfer_toast(row: &TransferRow, new: bool, remote: &str) -> Option<(Toa
     }
 }
 
+/// How long the controller waits for the host to answer a display switch.
+/// A host older than switching drops the request without a word, and the
+/// picker must not say "Switching…" forever.
+pub const SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Displays from the host's list that are shown; the rest are dropped. The
+/// list is peer input, and a picker of thousands is no use to anyone.
+const MAX_LISTED_DISPLAYS: usize = 16;
+/// Characters of a display's name that are shown.
+const MAX_DISPLAY_NAME_CHARS: usize = 64;
+
+/// A display switch the controller asked for and the host has not answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSwitch {
+    pub display_id: String,
+    pub since: Instant,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidePanel {
     #[default]
@@ -369,6 +387,8 @@ pub struct SessionUi {
     pub transfers: Vec<TransferRow>,
     pub displays: Vec<DisplayInfo>,
     pub active_display: String,
+    /// Controller side: a switch waiting for the host's answer.
+    pub pending_display: Option<PendingSwitch>,
     pub panel: SidePanel,
     pub stats: Option<SessionStats>,
     pub permissions: HostPermissions,
@@ -392,6 +412,7 @@ impl SessionUi {
             transfers: Vec::new(),
             displays: Vec::new(),
             active_display: String::new(),
+            pending_display: None,
             panel: SidePanel::None,
             stats: None,
             permissions: HostPermissions::default(),
@@ -436,6 +457,67 @@ impl SessionUi {
         changed.then_some(false)
     }
 
+    /// The display being shared, if the host has said which.
+    pub fn active_display_info(&self) -> Option<&DisplayInfo> {
+        self.displays.iter().find(|d| d.id == self.active_display)
+    }
+
+    /// Takes the host's display list, trimmed to what a picker can show.
+    ///
+    /// Returns whether it answered the pending switch: it names the display
+    /// asked for as active, or no longer lists it at all.
+    pub fn apply_display_list(&mut self, mut displays: Vec<DisplayInfo>, active: String) -> bool {
+        displays.truncate(MAX_LISTED_DISPLAYS);
+        for display in &mut displays {
+            if let Some((cut, _)) = display.name.char_indices().nth(MAX_DISPLAY_NAME_CHARS) {
+                display.name.truncate(cut);
+            }
+        }
+        let answered = self.pending_display.as_ref().is_some_and(|pending| {
+            pending.display_id == active || !displays.iter().any(|d| d.id == pending.display_id)
+        });
+        if answered {
+            self.pending_display = None;
+        }
+        self.displays = displays;
+        self.active_display = active;
+        answered
+    }
+
+    /// The host refused a switch. Only one for the pending display ends it.
+    pub fn fail_pending_switch(&mut self, display_id: &str) -> bool {
+        let matches = self
+            .pending_display
+            .as_ref()
+            .is_some_and(|p| p.display_id == display_id);
+        if matches {
+            self.pending_display = None;
+        }
+        matches
+    }
+
+    /// Gives up on a switch the host has not answered within
+    /// [`SWITCH_TIMEOUT`], on the same boundary a toast expires on.
+    pub fn expire_pending_switch(&mut self, now: Instant) -> Option<PendingSwitch> {
+        if self
+            .pending_display
+            .as_ref()
+            .is_some_and(|p| p.since + SWITCH_TIMEOUT <= now)
+        {
+            return self.pending_display.take();
+        }
+        None
+    }
+
+    /// Whether the controller's input should go to the host now: the host
+    /// allows it, no switch is under way — a click would land on whichever
+    /// screen won the race — and the display shown can take it.
+    pub fn input_reaches_host(&self) -> bool {
+        self.permissions.input
+            && self.pending_display.is_none()
+            && self.active_display_info().is_none_or(|d| d.accepts_input)
+    }
+
     /// Offers waiting on this desk's user.
     pub fn pending_offers(&self) -> usize {
         self.transfers
@@ -457,6 +539,7 @@ impl std::fmt::Debug for SessionUi {
             .field("transfers", &self.transfers.len())
             .field("displays", &self.displays)
             .field("active_display", &self.active_display)
+            .field("pending_display", &self.pending_display)
             .field("panel", &self.panel)
             .field("stats", &self.stats)
             .field("permissions", &self.permissions)
@@ -923,6 +1006,120 @@ mod tests {
             assert!(!text.is_empty());
             assert!(!text.contains(&format!("{reason:?}")), "{text}");
         }
+    }
+
+    fn screen(n: u32, accepts_input: bool) -> DisplayInfo {
+        DisplayInfo {
+            id: format!("display:{n}"),
+            name: format!("Display {n}"),
+            width: 1920,
+            height: 1080,
+            primary: n == 1,
+            accepts_input,
+        }
+    }
+
+    fn switching_to(n: u32, since: Instant) -> SessionUi {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        session.apply_display_list(
+            vec![screen(1, true), screen(2, true), screen(3, true)],
+            "display:1".into(),
+        );
+        session.pending_display = Some(PendingSwitch {
+            display_id: format!("display:{n}"),
+            since,
+        });
+        session
+    }
+
+    #[test]
+    fn a_display_list_naming_the_pending_display_completes_the_switch() {
+        let mut session = switching_to(2, Instant::now());
+        let answered =
+            session.apply_display_list(vec![screen(1, true), screen(2, true)], "display:2".into());
+        assert!(answered);
+        assert_eq!(session.pending_display, None);
+        assert_eq!(session.active_display, "display:2");
+    }
+
+    #[test]
+    fn a_display_list_for_another_display_leaves_the_switch_pending() {
+        let mut session = switching_to(2, Instant::now());
+        let answered =
+            session.apply_display_list(vec![screen(1, true), screen(2, true)], "display:1".into());
+        assert!(!answered);
+        assert!(session.pending_display.is_some());
+    }
+
+    #[test]
+    fn a_pending_switch_to_a_display_that_vanished_is_dropped() {
+        let mut session = switching_to(2, Instant::now());
+        assert!(session.apply_display_list(vec![screen(1, true)], "display:1".into()));
+        assert_eq!(session.pending_display, None);
+    }
+
+    #[test]
+    fn a_failure_for_another_display_does_not_cancel_the_pending_switch() {
+        let mut session = switching_to(2, Instant::now());
+        assert!(!session.fail_pending_switch("display:3"));
+        assert!(session.pending_display.is_some());
+        assert!(session.fail_pending_switch("display:2"));
+        assert_eq!(session.pending_display, None);
+    }
+
+    #[test]
+    fn an_unanswered_switch_expires_at_the_timeout_and_not_before() {
+        let since = Instant::now();
+        let mut session = switching_to(2, since);
+        assert_eq!(
+            session.expire_pending_switch(since + SWITCH_TIMEOUT - Duration::from_millis(1)),
+            None
+        );
+        let expired = session.expire_pending_switch(since + SWITCH_TIMEOUT);
+        assert_eq!(expired.map(|p| p.display_id), Some("display:2".into()));
+        assert_eq!(session.pending_display, None);
+    }
+
+    #[test]
+    fn a_hostile_display_list_is_trimmed_before_it_reaches_the_picker() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        let flood: Vec<DisplayInfo> = (0..1000)
+            .map(|n| DisplayInfo {
+                name: "\u{1F600}".repeat(10_000),
+                ..screen(n, true)
+            })
+            .collect();
+        session.apply_display_list(flood, "display:0".into());
+        assert_eq!(session.displays.len(), 16);
+        assert!(session
+            .displays
+            .iter()
+            .all(|d| d.name.chars().count() <= 64));
+    }
+
+    #[test]
+    fn input_does_not_reach_the_host_while_a_switch_is_pending_or_on_a_view_only_display() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        assert!(
+            session.input_reaches_host(),
+            "nothing known yet: the old default"
+        );
+
+        session.apply_display_list(vec![screen(1, true), screen(2, false)], "display:1".into());
+        assert!(session.input_reaches_host());
+
+        session.pending_display = Some(PendingSwitch {
+            display_id: "display:2".into(),
+            since: Instant::now(),
+        });
+        assert!(!session.input_reaches_host(), "mid-switch");
+
+        session.apply_display_list(vec![screen(1, true), screen(2, false)], "display:2".into());
+        assert!(!session.input_reaches_host(), "a view-only display");
+
+        session.apply_display_list(vec![screen(1, true), screen(2, false)], "display:1".into());
+        session.permissions.input = false;
+        assert!(!session.input_reaches_host(), "the host turned input off");
     }
 
     #[test]

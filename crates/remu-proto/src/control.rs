@@ -38,11 +38,24 @@ pub struct DisplayInfo {
     /// Opaque, host-assigned. Only the host interprets it.
     pub id: String,
     pub name: String,
+    /// The size frames of this display are streamed at, which may be smaller
+    /// than the display itself when the host scales it down to fit the
+    /// encoder. `0` when the host cannot know until it starts capturing.
     pub width: u32,
     pub height: u32,
     /// True for the host's primary display.
     #[serde(default)]
     pub primary: bool,
+    /// Whether the host can place input on this display while it is shared.
+    /// Where it cannot, the display can be watched but not controlled. Hosts
+    /// that predate the field only ever injected onto their primary display
+    /// and never offered another, so an absent field means yes.
+    #[serde(default = "yes")]
+    pub accepts_input: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// What the host is willing to let the controller do.
@@ -56,6 +69,10 @@ pub struct HostPermissions {
     pub input: bool,
     pub files: bool,
     pub clipboard: bool,
+    /// Whether the controller may move the session to another of the host's
+    /// displays. Absent from hosts that predate it, which ignored the request.
+    #[serde(default = "yes")]
+    pub display_switch: bool,
 }
 
 impl Default for HostPermissions {
@@ -64,8 +81,35 @@ impl Default for HostPermissions {
             input: true,
             files: true,
             clipboard: true,
+            display_switch: true,
         }
     }
+}
+
+/// Why the host did not switch to the display the controller asked for. The
+/// display it was showing before is still the one shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisplaySwitchError {
+    /// The host does not let the controller choose its display.
+    #[error("the host does not let you choose its display")]
+    NotPermitted,
+    /// Not a display the host announced, or not one it has any more.
+    #[error("that display is not available on the host")]
+    NoSuchDisplay,
+    /// A switch is already under way, or the last one was a moment ago.
+    #[error("the host is still switching displays")]
+    Busy,
+    /// Too large to stream, and the host cannot scale it down.
+    #[error("that display is too large for the host to stream")]
+    TooLarge,
+    /// The host tried and could not start sharing it.
+    #[error("the host could not start sharing that display")]
+    CaptureFailed,
+    /// A reason from a newer host that this build does not know.
+    #[error("the host could not switch displays")]
+    #[serde(other)]
+    Other,
 }
 
 /// Periodic link telemetry, host to controller, for the session status line.
@@ -130,16 +174,28 @@ pub enum ControlMessage {
         x: f32,
         y: f32,
     },
-    /// Host to controller, on channel open and on display changes.
+    /// Host to controller: the displays it has, and `active`, the one whose
+    /// frames are on the video track now. Sent when the channels open, after
+    /// every completed switch — for which it is the acknowledgement — when
+    /// the shared display goes away and the host falls back to another, and
+    /// when the shared display changes size.
     #[serde(rename_all = "camelCase")]
     DisplayList {
         displays: Vec<DisplayInfo>,
         active: String,
     },
-    /// Controller to host: share a different display.
+    /// Controller to host: share a different display. `source_id` is an `id`
+    /// from the last `DisplayList`.
     #[serde(rename_all = "camelCase")]
     SwitchDisplay {
         source_id: String,
+    },
+    /// Host to controller: the switch to `source_id` did not happen. The
+    /// display in the last `DisplayList` is still the one shared.
+    #[serde(rename_all = "camelCase")]
+    DisplaySwitchFailed {
+        source_id: String,
+        reason: DisplaySwitchError,
     },
     /// Host to controller, whenever the host's toggles change.
     Permissions(HostPermissions),
@@ -311,19 +367,38 @@ mod tests {
             },
             ControlMessage::CursorPos { x: 0.5, y: 0.5 },
             ControlMessage::DisplayList {
-                displays: vec![DisplayInfo {
-                    id: "screen:0".into(),
-                    name: "Built-in Retina".into(),
-                    width: 3456,
-                    height: 2234,
-                    primary: true,
-                }],
-                active: "screen:0".into(),
+                displays: vec![
+                    DisplayInfo {
+                        id: "display:1".into(),
+                        name: "Built-in Retina".into(),
+                        width: 3456,
+                        height: 2234,
+                        primary: true,
+                        accepts_input: true,
+                    },
+                    DisplayInfo {
+                        id: "display:2".into(),
+                        name: "DELL U2720Q".into(),
+                        width: 3840,
+                        height: 2160,
+                        primary: false,
+                        accepts_input: false,
+                    },
+                ],
+                active: "display:1".into(),
             },
             ControlMessage::SwitchDisplay {
-                source_id: "screen:1".into(),
+                source_id: "display:2".into(),
+            },
+            ControlMessage::DisplaySwitchFailed {
+                source_id: "display:2".into(),
+                reason: DisplaySwitchError::TooLarge,
             },
             ControlMessage::Permissions(HostPermissions::default()),
+            ControlMessage::Permissions(HostPermissions {
+                display_switch: false,
+                ..HostPermissions::default()
+            }),
             ControlMessage::Stats(SessionStats {
                 fps: 58.5,
                 bitrate_kbps: 4200,
@@ -365,6 +440,75 @@ mod tests {
         .unwrap();
         assert_eq!(json["kind"], "switch-display");
         assert_eq!(json["sourceId"], "screen:1");
+    }
+
+    #[test]
+    fn tags_a_failed_display_switch_in_kebab_case() {
+        let json = serde_json::to_value(ControlMessage::DisplaySwitchFailed {
+            source_id: "display:2".into(),
+            reason: DisplaySwitchError::TooLarge,
+        })
+        .unwrap();
+        assert_eq!(json["kind"], "display-switch-failed");
+        assert_eq!(json["sourceId"], "display:2");
+        assert_eq!(json["reason"], "too-large");
+    }
+
+    #[test]
+    fn every_switch_failure_reason_round_trips_and_reads_as_a_sentence() {
+        for reason in [
+            DisplaySwitchError::NotPermitted,
+            DisplaySwitchError::NoSuchDisplay,
+            DisplaySwitchError::Busy,
+            DisplaySwitchError::TooLarge,
+            DisplaySwitchError::CaptureFailed,
+            DisplaySwitchError::Other,
+        ] {
+            let json = serde_json::to_string(&reason).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DisplaySwitchError>(&json).unwrap(),
+                reason
+            );
+            // Shown to the controller's user as the end of a sentence.
+            let text = reason.to_string();
+            assert!(text.starts_with(|c: char| c.is_lowercase()), "{text}");
+            assert!(!text.contains(&format!("{reason:?}")), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_switch_failure_reason_from_a_newer_host_decodes_as_other() {
+        let json =
+            r#"{"kind":"display-switch-failed","sourceId":"display:2","reason":"quota-exceeded"}"#;
+        let message: ControlMessage = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            message,
+            ControlMessage::DisplaySwitchFailed {
+                source_id: "display:2".into(),
+                reason: DisplaySwitchError::Other,
+            }
+        );
+    }
+
+    #[test]
+    fn a_display_list_from_an_older_host_still_accepts_input() {
+        let json = r#"{"kind":"display-list","displays":[{"id":"display:1","name":"Main","width":1920,"height":1080,"primary":true}],"active":"display:1"}"#;
+        match serde_json::from_str::<ControlMessage>(json).unwrap() {
+            ControlMessage::DisplayList { displays, .. } => assert!(displays[0].accepts_input),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permissions_from_an_older_host_still_allow_choosing_a_display() {
+        let json = r#"{"kind":"permissions","input":true,"files":false,"clipboard":true}"#;
+        match serde_json::from_str::<ControlMessage>(json).unwrap() {
+            ControlMessage::Permissions(p) => {
+                assert!(p.display_switch);
+                assert!(!p.files);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

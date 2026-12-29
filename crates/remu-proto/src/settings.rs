@@ -97,6 +97,10 @@ pub struct Settings {
     pub allow_input: bool,
     pub allow_files: bool,
     pub allow_clipboard: bool,
+    /// Whether a connected controller may move the session to another of
+    /// this desk's displays. Off, it sees only the display the session
+    /// started on.
+    pub allow_display_switch: bool,
     pub turn: TurnConfig,
     pub quality: Quality,
     pub theme: Theme,
@@ -116,6 +120,7 @@ impl Default for Settings {
             allow_input: true,
             allow_files: true,
             allow_clipboard: true,
+            allow_display_switch: true,
             turn: TurnConfig::default(),
             quality: Quality::default(),
             theme: Theme::default(),
@@ -141,6 +146,7 @@ impl Settings {
             input: self.allow_input,
             files: self.allow_files,
             clipboard: self.allow_clipboard,
+            display_switch: self.allow_display_switch,
         }
     }
 }
@@ -178,6 +184,7 @@ mod tests {
         assert_eq!(s.alias, "Reception");
         assert_eq!(s.quality, Quality::Balanced);
         assert!(s.allow_input);
+        assert!(s.allow_display_switch);
         assert_eq!(s.accept_policy, AcceptPolicy::Prompt);
     }
 
@@ -246,6 +253,13 @@ mod tests {
         assert!(!p.input);
         assert!(p.files);
         assert!(p.clipboard);
+        assert!(p.display_switch);
+
+        let s = Settings {
+            allow_display_switch: false,
+            ..Settings::default()
+        };
+        assert!(!s.host_permissions().display_switch);
     }
 
     #[test]

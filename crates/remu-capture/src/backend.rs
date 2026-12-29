@@ -30,7 +30,7 @@ use crate::convert::{nv12_to_bgra8, to_bgra8, PixelLayout};
 use crate::ids::format_display_id;
 #[cfg(not(target_os = "linux"))]
 use crate::ids::parse_display_id;
-use crate::{CaptureError, CaptureOptions, DisplayTarget, Frame, ScreenCapturer};
+use crate::{CaptureError, CaptureOptions, DisplayTarget, FitWithin, Frame, ScreenCapturer};
 
 /// How long the worker sleeps between checks of the stop flag when no frames
 /// are arriving. Bounds how long `stop()` blocks, nothing else — a frame that
@@ -120,13 +120,28 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
         width: 0,
         height: 0,
         primary: true,
+        desktop_rect: None,
     }])
 }
 
 #[cfg(not(target_os = "linux"))]
 fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
+    // scap `expect`s its way through enumerating monitors on Windows, and a
+    // peer asking to switch displays is what makes the host enumerate again,
+    // so a panic here would otherwise be one a peer could reach.
+    let targets = guarded("display enumeration", scap::get_all_targets)?;
+    #[cfg(target_os = "windows")]
+    let primary_raw = guarded("primary monitor lookup", || {
+        // The same projection scap makes for `Display::id`.
+        windows_capture::monitor::Monitor::primary()
+            .ok()
+            .map(|m| m.as_raw_hmonitor() as u32)
+    })
+    .ok()
+    .flatten();
+
     let mut displays = Vec::new();
-    for target in scap::get_all_targets() {
+    for target in targets {
         let scap::Target::Display(display) = target else {
             continue; // windows are a separate feature, not a display
         };
@@ -134,22 +149,104 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
         // it by value and scap does not expose the `Display` type by name, so
         // it cannot be borrowed back out afterwards.
         let (raw_id, title) = (display.id, display.title.clone());
+        #[cfg(target_os = "macos")]
+        let (desktop_rect, primary) = {
+            let bounds = display.raw_handle.bounds();
+            (
+                rect_from_points(
+                    bounds.origin.x,
+                    bounds.origin.y,
+                    bounds.size.width,
+                    bounds.size.height,
+                ),
+                display.raw_handle.is_main(),
+            )
+        };
+        #[cfg(target_os = "windows")]
+        let (desktop_rect, primary) = (None, primary_raw == Some(raw_id));
         let (width, height) = display_size(scap::Target::Display(display), raw_id);
         displays.push(DisplayTarget {
             id: format_display_id(raw_id),
             name: title,
             width,
             height,
-            // Neither ScreenCaptureKit nor EnumDisplayMonitors exposes a
-            // "this is the main screen" flag through scap, but both list the
-            // primary display first. Documented as best-effort on the field.
-            primary: displays.is_empty(),
+            primary,
+            desktop_rect,
         });
     }
     if displays.is_empty() {
         return Err(CaptureError::NoDisplays);
     }
+    ensure_one_primary(&mut displays);
     Ok(displays)
+}
+
+/// Runs a scap call that may panic, turning the panic into an error.
+#[cfg(any(not(target_os = "linux"), test))]
+fn guarded<T>(what: &str, f: impl FnOnce() -> T) -> Result<T, CaptureError> {
+    panic::catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+        CaptureError::Backend(format!("{what} panicked: {}", panic_text(&payload)))
+    })
+}
+
+/// A list the OS named no main display in still needs one, for the default.
+#[cfg(any(not(target_os = "linux"), test))]
+fn ensure_one_primary(displays: &mut [DisplayTarget]) {
+    if !displays.iter().any(|d| d.primary) {
+        if let Some(first) = displays.first_mut() {
+            first.primary = true;
+        }
+    }
+}
+
+/// A display's bounds in points, as macOS reports them, or `None` for a size
+/// no real display has. A far-off origin saturates rather than wrapping.
+#[cfg(any(target_os = "macos", test))]
+fn rect_from_points(x: f64, y: f64, width: f64, height: f64) -> Option<crate::DesktopRect> {
+    if ![x, y, width, height].iter().all(|v| v.is_finite()) || width < 1.0 || height < 1.0 {
+        return None;
+    }
+    // `as` saturates from f64, which is the behaviour wanted at both ends.
+    Some(crate::DesktopRect {
+        x: x.round() as i32,
+        y: y.round() as i32,
+        width: width.round() as u32,
+        height: height.round() as u32,
+    })
+}
+
+/// The size ScreenCaptureKit delivers `native` at under the first of scap's
+/// resolution presets that fits, computed the way scap does: the preset's
+/// width, the height that keeps the display's shape, neither above the
+/// display's own, both even.
+pub(crate) fn scaled_to_fit(native: (u32, u32), fit: FitWithin) -> (u32, u32) {
+    if fit.admits(native.0, native.1) {
+        return native;
+    }
+    let mut size = native;
+    for (_, preset_width) in SCALE_PRESETS {
+        size = preset_size(native, preset_width);
+        if fit.admits(size.0, size.1) {
+            break;
+        }
+    }
+    size
+}
+
+/// scap's presets, largest first, with the width each one sets.
+const SCALE_PRESETS: [(Resolution, u32); 5] = [
+    (Resolution::_2160p, 3840),
+    (Resolution::_1440p, 2560),
+    (Resolution::_1080p, 1920),
+    (Resolution::_720p, 1280),
+    (Resolution::_480p, 640),
+];
+
+fn preset_size(native: (u32, u32), preset_width: u32) -> (u32, u32) {
+    let aspect = native.0 as f32 / native.1 as f32;
+    let width = native.0.min(preset_width);
+    let height = native.1.min((preset_width as f32 / aspect).floor() as u32);
+    (width - width % 2, height - height % 2)
 }
 
 /// Asks scap what a stream on this display would produce.
@@ -235,6 +332,8 @@ pub(crate) fn open(
         // timescale in ScreenCaptureKit's CMTime.
         fps: opts.max_fps.clamp(MIN_FPS, MAX_FPS),
         show_cursor: opts.show_cursor,
+        #[cfg(target_os = "macos")]
+        fit_within: opts.fit_within,
     };
     let shared = Arc::new(Shared {
         state: Mutex::new(SlotState::default()),
@@ -399,6 +498,9 @@ struct WorkerConfig {
     raw_display_id: Option<u32>,
     fps: u32,
     show_cursor: bool,
+    /// Only ScreenCaptureKit scales; elsewhere frames come as they are.
+    #[cfg(target_os = "macos")]
+    fit_within: Option<FitWithin>,
 }
 
 fn worker_main(
@@ -453,6 +555,14 @@ fn worker_body(
         output_resolution: Resolution::Captured,
         ..Default::default()
     };
+    #[cfg(target_os = "macos")]
+    let options = match config.fit_within {
+        Some(fit) => Options {
+            output_resolution: fitting_resolution(&options, fit),
+            ..options
+        },
+        None => options,
+    };
 
     let (raw_tx, raw_rx) = mpsc::channel();
     let mut engine = scap::capturer::engine::Engine::new(&options, raw_tx);
@@ -505,6 +615,28 @@ fn worker_body(
     };
     engine.stop();
     result
+}
+
+/// The largest scap preset whose output ScreenCaptureKit will fit within
+/// `fit`, asking scap itself what each one produces. The smallest, if none do.
+#[cfg(target_os = "macos")]
+fn fitting_resolution(options: &Options, fit: FitWithin) -> Resolution {
+    let fits = |resolution: Resolution| {
+        let trial = Options {
+            output_resolution: resolution,
+            ..options.clone()
+        };
+        let [width, height] = scap::capturer::get_output_frame_size(&trial);
+        fit.admits(width, height)
+    };
+    if fits(Resolution::Captured) {
+        return Resolution::Captured;
+    }
+    SCALE_PRESETS
+        .into_iter()
+        .map(|(resolution, _)| resolution)
+        .find(|r| fits(*r))
+        .unwrap_or(Resolution::_480p)
 }
 
 fn find_display(raw: u32) -> Result<scap::Target, CaptureError> {
@@ -705,6 +837,110 @@ mod tests {
     }
 
     #[test]
+    fn rect_from_points_rejects_sizes_that_are_not_a_real_display() {
+        for (w, h) in [
+            (f64::NAN, 10.0),
+            (10.0, f64::INFINITY),
+            (0.0, 10.0),
+            (10.0, -5.0),
+        ] {
+            assert_eq!(rect_from_points(0.0, 0.0, w, h), None, "{w}x{h}");
+        }
+        assert_eq!(rect_from_points(f64::NEG_INFINITY, 0.0, 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn rect_from_points_keeps_a_negative_origin_and_rounds() {
+        assert_eq!(
+            rect_from_points(-1728.0, -300.4, 1728.0, 1117.0),
+            Some(crate::DesktopRect {
+                x: -1728,
+                y: -300,
+                width: 1728,
+                height: 1117
+            })
+        );
+    }
+
+    #[test]
+    fn rect_from_points_saturates_instead_of_wrapping_a_far_origin() {
+        let rect = rect_from_points(1e12, -1e12, 10.0, 10.0).expect("a rect");
+        assert_eq!((rect.x, rect.y), (i32::MAX, i32::MIN));
+    }
+
+    #[test]
+    fn a_panic_inside_display_enumeration_becomes_a_backend_error() {
+        let result: Result<(), _> = guarded("display enumeration", || {
+            panic!("Failed to enumerate monitors")
+        });
+        match result {
+            Err(CaptureError::Backend(why)) => {
+                assert!(why.contains("Failed to enumerate monitors"), "{why}");
+                assert!(why.contains("display enumeration"), "{why}");
+            }
+            other => panic!("expected a backend error, got {other:?}"),
+        }
+    }
+
+    fn display(n: u32, primary: bool) -> DisplayTarget {
+        DisplayTarget {
+            id: format!("display:{n}"),
+            name: format!("Display {n}"),
+            width: 1920,
+            height: 1080,
+            primary,
+            desktop_rect: None,
+        }
+    }
+
+    #[test]
+    fn a_list_that_names_no_main_display_marks_the_first_as_primary() {
+        let mut none = vec![display(1, false), display(2, false), display(3, false)];
+        ensure_one_primary(&mut none);
+        assert_eq!(none.iter().filter(|d| d.primary).count(), 1);
+        assert!(none[0].primary);
+
+        let mut second = vec![display(1, false), display(2, true)];
+        ensure_one_primary(&mut second);
+        assert!(
+            !second[0].primary && second[1].primary,
+            "left as the OS said"
+        );
+    }
+
+    const ENCODER: FitWithin = FitWithin {
+        long_edge: 3840,
+        short_edge: 2160,
+    };
+
+    #[test]
+    fn a_display_too_large_to_encode_is_scaled_to_the_largest_preset_that_fits() {
+        // The 16-inch MacBook Pro's panel: its short edge is over 2160.
+        assert_eq!(scaled_to_fit((3456, 2234), ENCODER), (2560, 1654));
+        // A 5K display keeps 16:9 at the 4K preset.
+        assert_eq!(scaled_to_fit((5120, 2880), ENCODER), (3840, 2160));
+        // 16:10 at 4K width is too tall for the short edge.
+        assert_eq!(scaled_to_fit((3840, 2400), ENCODER), (2560, 1600));
+        for native in [
+            (3456, 2234),
+            (5120, 2880),
+            (3840, 2400),
+            (6016, 3384),
+            (5120, 1440),
+        ] {
+            let (w, h) = scaled_to_fit(native, ENCODER);
+            assert!(ENCODER.admits(w, h), "{native:?} -> {w}x{h}");
+            assert_eq!((w % 2, h % 2), (0, 0), "{native:?} -> {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn a_display_that_fits_is_left_at_its_own_size() {
+        assert_eq!(scaled_to_fit((3024, 1964), ENCODER), (3024, 1964));
+        assert_eq!(scaled_to_fit((1920, 1080), ENCODER), (1920, 1080));
+    }
+
+    #[test]
     fn a_malformed_display_id_is_rejected_without_asking_the_os() {
         let err = resolve_display("not-a-display").unwrap_err();
         assert_eq!(
@@ -723,6 +959,7 @@ mod tests {
             CaptureOptions {
                 max_fps: 10,
                 show_cursor: false,
+                fit_within: None,
             },
         )
         .expect("capture opens");

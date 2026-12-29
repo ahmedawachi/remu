@@ -201,6 +201,10 @@ fn security(
         ui.checkbox(&mut draft.allow_input, "Allow remote keyboard & mouse");
         ui.checkbox(&mut draft.allow_files, "Allow remote file transfer");
         ui.checkbox(&mut draft.allow_clipboard, "Sync clipboard during sessions");
+        ui.checkbox(
+            &mut draft.allow_display_switch,
+            "Let the other desk choose which display it sees",
+        );
 
         ui.add_space(space::SM);
         field_label(ui, state, "Unattended access password");

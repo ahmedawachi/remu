@@ -5,11 +5,14 @@
 //! channels: the shell sends [`Command`]s and drains [`Update`]s once a frame,
 //! and neither side ever holds a lock the other needs.
 //!
-//! Three execution contexts, deliberately separated:
+//! Four execution contexts, deliberately separated:
 //!
 //! - a **tokio runtime** owning the WebSocket and all WebRTC I/O;
 //! - a **capture thread** per hosted session, because capture and H.264
 //!   encoding are blocking and must never stall the reactor;
+//! - an **input thread** per hosted session, so the ledger of keys held down
+//!   on the host has one owner, and typing a long text never stalls the
+//!   reactor either;
 //! - a **decode thread** per controlled session, for the same reason.
 //!
 //! Frames move by channel and are *moved*, never shared, so no frame is ever
@@ -23,9 +26,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use remu_proto::{
-    auth, ClientToServer, ControlMessage, DisplayInfo, HostPermissions, InputEvent, PeerId,
-    RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats, Settings,
-    TransferError,
+    auth, ClientToServer, ControlMessage, DisplayInfo, DisplaySwitchError, HostPermissions,
+    InputEvent, PeerId, RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats,
+    Settings, TransferError,
 };
 use remu_session::peer::{ConnState, IceConfig, PeerSession, Role, SessionEvent};
 use remu_session::transfer::{FileReceiver, FileSender};
@@ -34,6 +37,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
+use crate::displays::{self, HostDisplays, InputTarget, SwitchDecision};
 use crate::state::{LinkStatus, TransferFailure, TransferPhase, TransferRow};
 use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Transfers};
 
@@ -115,6 +119,12 @@ pub enum Update {
     },
     /// Controller side: what the host currently allows.
     Permissions(HostPermissions),
+    /// Controller side: the host did not switch to `source_id`, and why, in
+    /// words for the user.
+    DisplaySwitchFailed {
+        source_id: String,
+        reason: String,
+    },
     Displays {
         displays: Vec<DisplayInfo>,
         active: String,
@@ -160,6 +170,9 @@ impl std::fmt::Debug for Update {
             Update::SessionEnded(reason) => write!(f, "SessionEnded({reason})"),
             Update::FrameReady { width, height } => write!(f, "FrameReady({width}x{height})"),
             Update::Permissions(p) => write!(f, "Permissions({p:?})"),
+            Update::DisplaySwitchFailed { reason, .. } => {
+                write!(f, "DisplaySwitchFailed({reason})")
+            }
             Update::Displays { displays, active } => {
                 write!(f, "Displays({} available, active={active})", displays.len())
             }
@@ -198,6 +211,8 @@ impl Update {
             | Update::Toast { .. }
             | Update::Displays { .. }
             | Update::Permissions(_) => Some(Shed::Other),
+            // The only answer a pending switch will get, so it must arrive.
+            Update::DisplaySwitchFailed { .. } => None,
             Update::Link(_)
             | Update::MyId(_)
             | Update::Incoming { .. }
@@ -464,8 +479,8 @@ struct Active {
     remote: PeerId,
     session_id: SessionId,
     controller: bool,
-    /// Host side: told to stop when the session ends.
-    capture_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Host side: the capture and input threads, and the displays on offer.
+    host: Option<Hosting>,
     /// Controller side: encoded frames go here to be decoded off-reactor.
     decode_tx: Option<mpsc::Sender<bytes::Bytes>>,
     /// Controller side: what the host last said it allows. Starts from the
@@ -497,7 +512,7 @@ impl Active {
             remote,
             session_id,
             controller,
-            capture_stop: None,
+            host: None,
             decode_tx: None,
             remote_permissions: HostPermissions::default(),
             clipboard_guard: EchoGuard::default(),
@@ -515,6 +530,118 @@ impl Active {
             self.clipboard_reported = true;
             ui.toast(true, format!("Clipboard sharing is not working: {err}"));
         }
+    }
+}
+
+/// A hosted session's threads, and the displays it can share.
+struct Hosting {
+    capture: CaptureHandle,
+    input: InputHandle,
+    displays: HostDisplays,
+}
+
+/// How long a switch waits for the new display's first picture before giving
+/// up on it and keeping the old one.
+const SWITCH_FIRST_FRAME: Duration = Duration::from_secs(5);
+
+/// Input events queued for the injector before new ones are dropped. A
+/// release is never dropped: it is what lifts a key or button already down.
+const INPUT_QUEUE: usize = 256;
+
+/// Why the capture thread says a display is now on the video track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShowCause {
+    Start,
+    Switch,
+    /// The shared display failed, and the same one was opened again.
+    Restarted,
+    /// The shared display went away, and another took its place.
+    Fallback,
+    Resized,
+}
+
+/// What the capture thread reports to the engine.
+#[derive(Debug)]
+enum CaptureEvent {
+    Showing {
+        target: remu_capture::DisplayTarget,
+        /// The host's displays as of the change, when it re-listed them.
+        listed: Option<Vec<remu_capture::DisplayTarget>>,
+        cause: ShowCause,
+    },
+    SwitchFailed {
+        requested: String,
+        failure: SwitchFailure,
+    },
+    /// Capture has ended for good; the text says why.
+    Stopped(String),
+}
+
+/// Why a display could not be switched to.
+#[derive(Debug, thiserror::Error)]
+enum SwitchFailure {
+    #[error(transparent)]
+    Capture(#[from] remu_capture::CaptureError),
+    #[error(transparent)]
+    Codec(#[from] remu_codec::CodecError),
+    #[error("the display sent no picture within {} seconds", SWITCH_FIRST_FRAME.as_secs())]
+    NoPicture,
+}
+
+impl SwitchFailure {
+    /// What the controller is told.
+    fn reason(&self) -> DisplaySwitchError {
+        match self {
+            SwitchFailure::Capture(
+                remu_capture::CaptureError::NoSuchDisplay(_)
+                | remu_capture::CaptureError::NoDisplays,
+            ) => DisplaySwitchError::NoSuchDisplay,
+            SwitchFailure::Codec(remu_codec::CodecError::DimensionsTooLarge { .. }) => {
+                DisplaySwitchError::TooLarge
+            }
+            _ => DisplaySwitchError::CaptureFailed,
+        }
+    }
+}
+
+/// The engine's end of a capture thread.
+struct CaptureHandle {
+    stop: Arc<AtomicBool>,
+    /// Display ids to switch to, one at a time.
+    switch: std::sync::mpsc::Sender<String>,
+}
+
+enum InjectCommand {
+    Event(InputEvent),
+    /// Where input goes from here on: the display now shared.
+    Target(InputTarget),
+}
+
+/// The engine's end of an input thread. Dropping it ends the thread, which
+/// releases whatever is still held on the host.
+struct InputHandle {
+    tx: std::sync::mpsc::Sender<InjectCommand>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl InputHandle {
+    fn event(&self, event: InputEvent) {
+        let lifts = matches!(
+            event,
+            InputEvent::ReleaseAll | InputEvent::KeyUp { .. } | InputEvent::MouseUp { .. }
+        );
+        if !lifts && self.queued.load(Ordering::Acquire) >= INPUT_QUEUE {
+            tracing::trace!("the injector is behind; dropping an input event");
+            return;
+        }
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(InjectCommand::Event(event)).is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn target(&self, target: InputTarget) {
+        let _ = self.tx.send(InjectCommand::Target(target));
     }
 }
 
@@ -546,6 +673,10 @@ async fn drive(
         mpsc::unbounded_channel::<(SessionId, Result<Option<String>, ClipboardError>)>();
     // Transfer tasks report here when their bytes are done moving.
     let (transfer_tx, mut transfer_rx) = mpsc::unbounded_channel::<TransferDone>();
+    // Host side: what the capture thread is showing, tagged with its session so
+    // a late report from one that has ended changes nothing. Unbounded, but only
+    // one switch is ever in flight, so it cannot grow.
+    let (capture_tx, mut capture_rx) = mpsc::unbounded_channel::<(SessionId, CaptureEvent)>();
 
     // Per-session channel, recreated for each session.
     let (mut session_tx, mut session_rx) = mpsc::channel::<SessionEvent>(64);
@@ -624,7 +755,7 @@ async fn drive(
                     }
                     Command::AcceptIncoming => {
                         if let Some(p) = pending.take() {
-                            match begin_host(&p, &settings, &session_tx, &relay, &ui).await {
+                            match begin_host(&p, &settings, &session_tx, &capture_tx, &relay).await {
                                 Ok(a) => {
                                     ui.send(Update::SessionStarted {
                                         remote: a.remote,
@@ -683,9 +814,13 @@ async fn drive(
                     }
                     Command::SwitchDisplay(source_id) => {
                         if let Some(a) = active.as_ref().filter(|a| a.controller) {
-                            let _ = a.peer
-                                .send_control(&ControlMessage::SwitchDisplay { source_id })
-                                .await;
+                            let request = ControlMessage::SwitchDisplay { source_id: source_id.clone() };
+                            if let Err(err) = a.peer.send_control(&request).await {
+                                ui.send(Update::DisplaySwitchFailed {
+                                    source_id,
+                                    reason: format!("the request did not reach the other desk ({err})"),
+                                });
+                            }
                         }
                     }
                     Command::SendFiles(paths) => send_files(active.as_mut(), paths, &ui).await,
@@ -720,7 +855,7 @@ async fn drive(
                     RelayEvent::Error { message } => ui.toast(true, message),
                     RelayEvent::Message(msg) => {
                         handle_relay_message(
-                            msg, &settings, &relay, &ui, &frames, &session_tx,
+                            msg, &settings, &relay, &ui, &frames, &session_tx, &capture_tx,
                             &mut active, &mut pending, &mut issued_nonce, &mut outgoing_password,
                         ).await;
                     }
@@ -795,6 +930,12 @@ async fn drive(
                         // cannot be mistaken for the next one's.
                         (session_tx, session_rx) = mpsc::channel(64);
                     }
+                }
+            }
+
+            Some((session_id, event)) = capture_rx.recv() => {
+                if let Some(a) = active.as_mut().filter(|a| a.session_id == session_id && !a.controller) {
+                    on_capture_event(a, event, &ui).await;
                 }
             }
 
@@ -908,6 +1049,7 @@ async fn handle_relay_message(
     ui: &Emitter,
     frames: &Arc<FrameSlot>,
     session_tx: &mpsc::Sender<SessionEvent>,
+    capture_tx: &mpsc::UnboundedSender<(SessionId, CaptureEvent)>,
     active: &mut Option<Active>,
     pending: &mut Option<Pending>,
     issued_nonce: &mut Option<(SessionId, String)>,
@@ -973,7 +1115,7 @@ async fn handle_relay_message(
                 sdp,
             };
             if auto {
-                match begin_host(&waiting, settings, session_tx, relay, ui).await {
+                match begin_host(&waiting, settings, session_tx, capture_tx, relay).await {
                     Ok(mut a) => {
                         a.auto_accept_files = true;
                         ui.send(Update::SessionStarted {
@@ -1127,19 +1269,31 @@ async fn start_controller(
 }
 
 /// Accepts an offer, starts capturing, and answers.
+///
+/// Capture starts before the answer goes out, so a host that cannot share
+/// its screen — no permission, no display it can stream — refuses the
+/// session with the reason instead of leaving the controller negotiating
+/// with a desk that will never send a picture.
 async fn begin_host(
     waiting: &Pending,
     settings: &Settings,
     events: &mpsc::Sender<SessionEvent>,
+    capture_events: &mpsc::UnboundedSender<(SessionId, CaptureEvent)>,
     relay: &RelayClient,
-    ui: &Emitter,
 ) -> Result<Active, String> {
-    let display = remu_capture::list_displays()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|d| d.primary)
-        .or_else(|| remu_capture::list_displays().ok()?.into_iter().next())
-        .ok_or_else(|| "no capturable display".to_string())?;
+    let targets =
+        remu_capture::list_displays().map_err(|e| format!("Screen capture failed: {e}"))?;
+    let display = displays::initial_display(&targets)
+        .cloned()
+        .ok_or_else(|| "every display here is too large to stream".to_string())?;
+    let options = capture_options(settings.quality);
+    let id = display.id.clone();
+    // `open` blocks until the stream is running, which on Linux includes the
+    // portal's screen picker.
+    let capturer = tokio::task::spawn_blocking(move || remu_capture::open(&id, options))
+        .await
+        .map_err(|e| format!("Screen capture failed: {e}"))?
+        .map_err(|e| format!("Screen capture failed: {e}"))?;
 
     let peer = Arc::new(
         PeerSession::new(
@@ -1157,23 +1311,29 @@ async fn begin_host(
         .accept_offer(waiting.sdp.clone())
         .await
         .map_err(|e| e.to_string())?;
+
+    let capture = spawn_capture(
+        capturer,
+        settings.quality,
+        Arc::clone(&peer),
+        waiting.session_id,
+        capture_events.clone(),
+    )?;
+    let input = spawn_injector()?;
+    input.target(displays::input_target(&display));
+
     relay.send(ClientToServer::Answer {
         to: waiting.from,
         session_id: waiting.session_id,
         sdp: answer,
     });
 
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    spawn_capture(
-        display.id.clone(),
-        settings.quality,
-        Arc::clone(&peer),
-        Arc::clone(&stop),
-        ui.clone(),
-    );
-
     let mut active = Active::new(peer, waiting.from, waiting.session_id, false);
-    active.capture_stop = Some(stop);
+    active.host = Some(Hosting {
+        capture,
+        input,
+        displays: HostDisplays::new(targets, display.id),
+    });
     Ok(active)
 }
 
@@ -1222,114 +1382,397 @@ fn spawn_decoder(ui: Emitter, frames: Arc<FrameSlot>) -> mpsc::Sender<bytes::Byt
     tx
 }
 
-/// Capture → encode → send, on its own thread.
+fn capture_options(quality: remu_proto::Quality) -> remu_capture::CaptureOptions {
+    let (_, fps) = quality.targets();
+    remu_capture::CaptureOptions {
+        max_fps: fps,
+        show_cursor: true,
+        fit_within: Some(displays::ENCODER_FIT),
+    }
+}
+
+/// Capture → encode → send, on its own thread, starting with `capturer`.
 fn spawn_capture(
-    display_id: String,
+    capturer: Box<dyn remu_capture::ScreenCapturer>,
     quality: remu_proto::Quality,
     peer: Arc<PeerSession>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    ui: Emitter,
-) {
-    use std::sync::atomic::Ordering;
+    session_id: SessionId,
+    events: mpsc::UnboundedSender<(SessionId, CaptureEvent)>,
+) -> Result<CaptureHandle, String> {
+    let (frames_tx, mut frames_rx) =
+        mpsc::channel::<(remu_codec::EncodedFrame, Duration)>(FRAME_QUEUE);
 
-    let (frames_tx, mut frames_rx) = mpsc::channel::<(Vec<u8>, Duration)>(FRAME_QUEUE);
-
-    // The writer half stays on the reactor: write_video is async.
+    // The writer half stays on the reactor: write_video is async. There is one
+    // writer for the session's whole life, whichever display it is showing.
     tokio::spawn(async move {
-        while let Some((sample, duration)) = frames_rx.recv().await {
-            if let Err(err) = peer.write_video(&sample, duration).await {
+        while let Some((encoded, duration)) = frames_rx.recv().await {
+            if let Err(err) = peer.write_video(&encoded.data, duration).await {
                 tracing::debug!(%err, "video write failed; ending the capture loop");
                 break;
             }
         }
     });
 
+    let stop = Arc::new(AtomicBool::new(false));
+    let (switch_tx, switches) = std::sync::mpsc::channel();
+    let thread_stop = Arc::clone(&stop);
     std::thread::Builder::new()
         .name("remu-capture".into())
         .spawn(move || {
-            let (bitrate, fps) = quality.targets();
-            let opts = remu_capture::CaptureOptions {
-                max_fps: fps,
-                show_cursor: true,
+            let report = |event| {
+                let _ = events.send((session_id, event));
             };
-            let mut capturer = match remu_capture::open(&display_id, opts) {
-                Ok(c) => c,
-                Err(err) => {
-                    ui.toast(true, format!("Screen capture failed: {err}"));
-                    return;
-                }
-            };
+            capture_loop(
+                capturer,
+                quality,
+                &frames_tx,
+                &thread_stop,
+                &switches,
+                report,
+            );
+        })
+        .map_err(|e| format!("could not start the capture thread: {e}"))?;
+    Ok(CaptureHandle {
+        stop,
+        switch: switch_tx,
+    })
+}
 
-            let mut encoder: Option<Box<dyn remu_codec::VideoEncoder>> = None;
-            let frame_budget = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
-            let started = Instant::now();
+/// The body of the capture thread.
+///
+/// A switch opens the new display beside the live one, and only once its
+/// first picture is encoded — as a keyframe, from a fresh encoder, which a
+/// switch between two displays of the same size would otherwise never
+/// produce — does it go on the track and the old stream stop. A switch that
+/// fails therefore never costs the session its video.
+fn capture_loop(
+    mut capturer: Box<dyn remu_capture::ScreenCapturer>,
+    quality: remu_proto::Quality,
+    frames: &mpsc::Sender<(remu_codec::EncodedFrame, Duration)>,
+    stop: &AtomicBool,
+    switches: &std::sync::mpsc::Receiver<String>,
+    report: impl Fn(CaptureEvent),
+) {
+    let (bitrate, fps) = quality.targets();
+    let budget = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+    let started = Instant::now();
+    let mut encoder: Option<Box<dyn remu_codec::VideoEncoder>> = None;
+    report(CaptureEvent::Showing {
+        target: capturer.target().clone(),
+        listed: None,
+        cause: ShowCause::Start,
+    });
 
-            while !stop.load(Ordering::Relaxed) {
-                let frame = match capturer.next_frame(frame_budget) {
-                    Ok(Some(frame)) => frame,
-                    // An idle screen produces nothing; that is not an error.
-                    Ok(None) => continue,
-                    Err(err) => {
-                        tracing::debug!(%err, "capture ended");
-                        break;
-                    }
-                };
-
-                // Odd dimensions are rejected by the encoder, and a display can
-                // report one; crop rather than fail the session.
-                let width = frame.width & !1;
-                let height = frame.height & !1;
-                if width == 0 || height == 0 {
-                    continue;
-                }
-
-                let needs_new = encoder
-                    .as_ref()
-                    .is_none_or(|e| e.config().width != width || e.config().height != height);
-                if needs_new {
-                    match remu_codec::encoder(remu_codec::EncoderConfig {
-                        width,
-                        height,
-                        bitrate_kbps: bitrate,
-                        max_fps: fps,
-                    }) {
-                        Ok(e) => encoder = Some(e),
-                        Err(err) => {
-                            ui.toast(true, format!("Encoder failed: {err}"));
-                            return;
-                        }
-                    }
-                }
-
-                let Some(enc) = encoder.as_mut() else {
-                    continue;
-                };
-                let timestamp_us = started.elapsed().as_micros() as u64;
-                match enc.encode(
-                    &frame.data,
-                    width,
-                    height,
-                    frame.stride,
-                    timestamp_us,
-                    false,
-                ) {
-                    // `None` is the encoder dropping a frame to hold the
-                    // bitrate; the previous picture stands.
-                    Ok(None) => {}
-                    Ok(Some(encoded)) => {
-                        if frames_tx
-                            .blocking_send((encoded.data, frame_budget))
-                            .is_err()
-                        {
+    while !stop.load(Ordering::Relaxed) {
+        match switches.try_recv() {
+            Ok(id) => {
+                match open_display(&id, quality, budget, started) {
+                    Ok((next, next_encoder, first)) => {
+                        if frames.blocking_send((first, budget)).is_err() {
                             break;
                         }
+                        capturer.stop();
+                        capturer = next;
+                        encoder = Some(next_encoder);
+                        report(CaptureEvent::Showing {
+                            target: capturer.target().clone(),
+                            listed: remu_capture::list_displays().ok(),
+                            cause: ShowCause::Switch,
+                        });
                     }
-                    Err(err) => tracing::debug!(%err, "encode failed; skipping a frame"),
+                    Err(failure) => report(CaptureEvent::SwitchFailed {
+                        requested: id,
+                        failure,
+                    }),
+                }
+                continue;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+        }
+
+        let frame = match capturer.next_frame(budget) {
+            Ok(Some(frame)) => frame,
+            // An idle screen produces nothing; that is not an error.
+            Ok(None) => continue,
+            Err(err) => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let lost = capturer.target().id.clone();
+                match recover(&lost, quality, budget, started) {
+                    Some((next, next_encoder, first, list, cause)) => {
+                        if frames.blocking_send((first, budget)).is_err() {
+                            break;
+                        }
+                        capturer.stop();
+                        capturer = next;
+                        encoder = Some(next_encoder);
+                        report(CaptureEvent::Showing {
+                            target: capturer.target().clone(),
+                            listed: Some(list),
+                            cause,
+                        });
+                        continue;
+                    }
+                    None => {
+                        report(CaptureEvent::Stopped(format!(
+                            "Screen capture stopped: {err}"
+                        )));
+                        break;
+                    }
                 }
             }
-            capturer.stop();
-        })
-        .expect("spawning the capture thread");
+        };
+
+        // Odd dimensions are rejected by the encoder, and a display can
+        // report one; crop rather than fail the session.
+        let width = frame.width & !1;
+        let height = frame.height & !1;
+        if width == 0 || height == 0 {
+            continue;
+        }
+
+        let resized = encoder
+            .as_ref()
+            .is_some_and(|e| e.config().width != width || e.config().height != height);
+        if encoder.is_none() || resized {
+            match remu_codec::encoder(remu_codec::EncoderConfig {
+                width,
+                height,
+                bitrate_kbps: bitrate,
+                max_fps: fps,
+            }) {
+                Ok(e) => encoder = Some(e),
+                Err(err) => {
+                    report(CaptureEvent::Stopped(format!("Encoder failed: {err}")));
+                    break;
+                }
+            }
+            if resized {
+                report(CaptureEvent::Showing {
+                    target: capturer.target().clone(),
+                    listed: remu_capture::list_displays().ok(),
+                    cause: ShowCause::Resized,
+                });
+            }
+        }
+
+        let Some(enc) = encoder.as_mut() else {
+            continue;
+        };
+        let timestamp_us = started.elapsed().as_micros() as u64;
+        match enc.encode(
+            &frame.data,
+            width,
+            height,
+            frame.stride,
+            timestamp_us,
+            false,
+        ) {
+            // `None` is the encoder dropping a frame to hold the bitrate; the
+            // previous picture stands.
+            Ok(None) => {}
+            Ok(Some(encoded)) => {
+                if frames.blocking_send((encoded, budget)).is_err() {
+                    break;
+                }
+            }
+            Err(err) => tracing::debug!(%err, "encode failed; skipping a frame"),
+        }
+    }
+    capturer.stop();
+}
+
+type Opened = (
+    Box<dyn remu_capture::ScreenCapturer>,
+    Box<dyn remu_codec::VideoEncoder>,
+    remu_codec::EncodedFrame,
+);
+
+/// Opens `id` and encodes its first picture, ready to go on the track.
+fn open_display(
+    id: &str,
+    quality: remu_proto::Quality,
+    budget: Duration,
+    started: Instant,
+) -> Result<Opened, SwitchFailure> {
+    let mut capturer = remu_capture::open(id, capture_options(quality))?;
+    let deadline = Instant::now() + SWITCH_FIRST_FRAME;
+    let frame = loop {
+        match capturer.next_frame(budget)? {
+            Some(frame) if frame.width >= 2 && frame.height >= 2 => break frame,
+            _ if Instant::now() >= deadline => return Err(SwitchFailure::NoPicture),
+            _ => {}
+        }
+    };
+    let (encoder, first) =
+        encode_first_frame(&frame, quality, started.elapsed().as_micros() as u64)?;
+    Ok((capturer, encoder, first))
+}
+
+/// Builds a fresh encoder for `frame` and encodes it as a keyframe: the first
+/// picture of a display, which the viewer has to be able to start from
+/// whatever it was showing before.
+fn encode_first_frame(
+    frame: &remu_capture::Frame,
+    quality: remu_proto::Quality,
+    timestamp_us: u64,
+) -> Result<(Box<dyn remu_codec::VideoEncoder>, remu_codec::EncodedFrame), SwitchFailure> {
+    let (bitrate, fps) = quality.targets();
+    let (width, height) = (frame.width & !1, frame.height & !1);
+    let mut encoder = remu_codec::encoder(remu_codec::EncoderConfig {
+        width,
+        height,
+        bitrate_kbps: bitrate,
+        max_fps: fps,
+    })?;
+    match encoder.encode(&frame.data, width, height, frame.stride, timestamp_us, true)? {
+        Some(first) => Ok((encoder, first)),
+        None => Err(SwitchFailure::NoPicture),
+    }
+}
+
+/// What a recovered capture hands back: the capturer and encoder for the
+/// display now shown, its first picture, the displays as listed at the time,
+/// and why it is the one shown.
+type Recovered = (
+    Box<dyn remu_capture::ScreenCapturer>,
+    Box<dyn remu_codec::VideoEncoder>,
+    remu_codec::EncodedFrame,
+    Vec<remu_capture::DisplayTarget>,
+    ShowCause,
+);
+
+/// After the shared display failed: the same display again if it is still
+/// there — a hiccup should not move the session — otherwise the fallback.
+fn recover(
+    lost: &str,
+    quality: remu_proto::Quality,
+    budget: Duration,
+    started: Instant,
+) -> Option<Recovered> {
+    let list = remu_capture::list_displays().ok()?;
+    if list.iter().any(|t| t.id == lost) {
+        match open_display(lost, quality, budget, started) {
+            Ok((capturer, encoder, first)) => {
+                return Some((capturer, encoder, first, list, ShowCause::Restarted));
+            }
+            Err(err) => tracing::debug!(%err, "could not reopen the shared display"),
+        }
+    }
+    let fallback = displays::fallback_display(&list, lost)?.id.clone();
+    match open_display(&fallback, quality, budget, started) {
+        Ok((capturer, encoder, first)) => {
+            Some((capturer, encoder, first, list, ShowCause::Fallback))
+        }
+        Err(err) => {
+            tracing::debug!(%err, "could not fall back to another display");
+            None
+        }
+    }
+}
+
+/// Starts the thread that injects a hosted session's input.
+fn spawn_injector() -> Result<InputHandle, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&queued);
+    std::thread::Builder::new()
+        .name("remu-input".into())
+        .spawn(move || run_injector(&rx, &counter))
+        .map_err(|e| format!("could not start the input thread: {e}"))?;
+    Ok(InputHandle { tx, queued })
+}
+
+/// How often a primary display the input backend could not measure is
+/// measured again, so granting the permission mid-session is enough.
+const GEOMETRY_RETRY: Duration = Duration::from_millis(500);
+
+fn run_injector(commands: &std::sync::mpsc::Receiver<InjectCommand>, queued: &AtomicUsize) {
+    let mut injector: Option<remu_input::InputInjector> = None;
+    let mut target = InputTarget::Unreachable;
+    let mut geometry: Option<remu_input::ScreenGeometry> = None;
+    let mut measured_at: Option<Instant> = None;
+    let mut said_unplaceable = false;
+
+    while let Ok(command) = commands.recv() {
+        let event = match command {
+            InjectCommand::Target(next) => {
+                target = next;
+                geometry = resolve_geometry(target, remu_input::primary_geometry);
+                measured_at = Some(Instant::now());
+                said_unplaceable = false;
+                continue;
+            }
+            InjectCommand::Event(event) => {
+                queued.fetch_sub(1, Ordering::AcqRel);
+                event
+            }
+        };
+        if injector.is_none() {
+            match remu_input::InputInjector::new() {
+                Ok(i) => injector = Some(i),
+                Err(err) => {
+                    tracing::warn!(%err, "cannot inject input");
+                    continue;
+                }
+            }
+        }
+        let Some(injector) = injector.as_mut() else {
+            continue;
+        };
+        if matches!(event, InputEvent::ReleaseAll) {
+            if let Err(err) = injector.release_all() {
+                tracing::debug!(%err, "releasing held input failed");
+            }
+            continue;
+        }
+        if geometry.is_none()
+            && target == InputTarget::Primary
+            && measured_at.is_none_or(|at| at.elapsed() >= GEOMETRY_RETRY)
+        {
+            geometry = resolve_geometry(target, remu_input::primary_geometry);
+            measured_at = Some(Instant::now());
+        }
+        let Some(screen) = geometry else {
+            if !said_unplaceable {
+                said_unplaceable = true;
+                tracing::debug!(
+                    ?target,
+                    "no geometry for the shared display; dropping input"
+                );
+            }
+            continue;
+        };
+        if let Err(err) = injector.inject(&event, screen) {
+            tracing::debug!(%err, "input injection failed");
+        }
+    }
+    // The session is over. Enigo releases on drop as well; saying it here
+    // does not depend on that default.
+    if let Some(mut injector) = injector {
+        let _ = injector.release_all();
+    }
+}
+
+/// The rectangle input is placed in for `target`. A rectangle the OS already
+/// reported is used as it is, without asking the input backend.
+fn resolve_geometry(
+    target: InputTarget,
+    primary: impl FnOnce() -> Result<remu_input::ScreenGeometry, remu_input::InputError>,
+) -> Option<remu_input::ScreenGeometry> {
+    match target {
+        InputTarget::Rect(geometry) => Some(geometry),
+        InputTarget::Primary => match primary() {
+            Ok(geometry) => Some(geometry),
+            Err(err) => {
+                tracing::debug!(%err, "cannot measure the primary display");
+                None
+            }
+        },
+        InputTarget::Unreachable => None,
+    }
 }
 
 /// Announces what this host allows and which displays it has.
@@ -1341,24 +1784,92 @@ async fn on_channels_open(active: &Active, settings: &Settings, ui: &Emitter) {
         .peer
         .send_control(&ControlMessage::Permissions(settings.host_permissions()))
         .await;
-
-    if let Ok(displays) = remu_capture::list_displays() {
-        let infos: Vec<DisplayInfo> = displays.iter().map(remu_capture::to_display_info).collect();
-        let active_id = infos
-            .iter()
-            .find(|d| d.primary)
-            .or_else(|| infos.first())
-            .map(|d| d.id.clone())
-            .unwrap_or_default();
-        let _ = active
-            .peer
-            .send_control(&ControlMessage::DisplayList {
-                displays: infos,
-                active: active_id,
-            })
-            .await;
+    if let Some(host) = active.host.as_ref() {
+        announce_displays(&active.peer, &host.displays, ui).await;
     }
     ui.toast(false, "Session connected");
+}
+
+/// Tells both the controller and this host's own screen which displays there
+/// are and which one is shared.
+async fn announce_displays(peer: &PeerSession, displays: &HostDisplays, ui: &Emitter) {
+    let (list, active) = displays.announcement();
+    ui.send(Update::Displays {
+        displays: list.clone(),
+        active: active.clone(),
+    });
+    if let Err(err) = peer
+        .send_control(&ControlMessage::DisplayList {
+            displays: list,
+            active,
+        })
+        .await
+    {
+        // Before the channels open; the announcement on open covers it.
+        tracing::debug!(%err, "could not announce the display list");
+    }
+}
+
+/// Acts on what the capture thread reports.
+async fn on_capture_event(active: &mut Active, event: CaptureEvent, ui: &Emitter) {
+    let Active {
+        peer,
+        host,
+        channels_open,
+        ..
+    } = active;
+    let Some(host) = host.as_mut() else {
+        return;
+    };
+    match event {
+        CaptureEvent::Showing {
+            target,
+            listed,
+            cause,
+        } => {
+            host.displays.showing(target, listed);
+            if let Some(shown) = host.displays.active_target() {
+                // In the same order as the video: input for the new display
+                // only once its picture is the one on the track.
+                host.input.target(displays::input_target(shown));
+                let name = shown.name.clone();
+                match cause {
+                    ShowCause::Switch => {
+                        ui.toast(false, format!("The other desk is now viewing {name}"));
+                    }
+                    ShowCause::Fallback => ui.toast(
+                        true,
+                        format!("The shared display went away; now sharing {name}"),
+                    ),
+                    ShowCause::Start | ShowCause::Restarted | ShowCause::Resized => {}
+                }
+            }
+            if *channels_open {
+                announce_displays(peer, &host.displays, ui).await;
+            } else {
+                let (displays, active) = host.displays.announcement();
+                ui.send(Update::Displays { displays, active });
+            }
+        }
+        CaptureEvent::SwitchFailed { requested, failure } => {
+            host.displays.failed();
+            let reason = failure.reason();
+            tracing::debug!(%failure, "a display switch failed");
+            if reason == DisplaySwitchError::CaptureFailed {
+                ui.toast(
+                    true,
+                    format!("Could not share the display the other desk asked for: {failure}"),
+                );
+            }
+            let _ = peer
+                .send_control(&ControlMessage::DisplaySwitchFailed {
+                    source_id: requested,
+                    reason,
+                })
+                .await;
+        }
+        CaptureEvent::Stopped(why) => ui.toast(true, why),
+    }
 }
 
 /// Applies a control message from the peer.
@@ -1379,7 +1890,9 @@ async fn handle_control(
                 return;
             }
             let copy = clipboard::is_copy_shortcut(&event);
-            inject(event);
+            if let Some(host) = active.host.as_ref() {
+                host.input.event(event);
+            }
             // The copy has only just been injected; the application it went to
             // updates the clipboard a moment later, so the read waits for it
             // off the event loop and comes back through `copied`.
@@ -1414,9 +1927,58 @@ async fn handle_control(
             }
         }
         ControlMessage::Chat { text, at } => ui.send(Update::Chat { text, at }),
-        ControlMessage::DisplayList { displays, active } => {
-            ui.send(Update::Displays { displays, active })
+        // Only from the host: a controller telling the host what it is
+        // sharing would be rewriting the host's own screen.
+        ControlMessage::DisplayList {
+            displays,
+            active: shown,
+        } if active.controller => ui.send(Update::Displays {
+            displays,
+            active: shown,
+        }),
+        ControlMessage::DisplayList { .. } => {}
+        ControlMessage::SwitchDisplay { source_id } if !active.controller => {
+            let Active { peer, host, .. } = active;
+            let Some(host) = host.as_mut() else {
+                return;
+            };
+            let refuse = |reason| ControlMessage::DisplaySwitchFailed {
+                source_id: displays::echo(&source_id),
+                reason,
+            };
+            match host
+                .displays
+                .request(&source_id, settings.allow_display_switch, Instant::now())
+            {
+                Ok(SwitchDecision::AlreadyShowing) => {
+                    announce_displays(peer, &host.displays, ui).await;
+                }
+                Ok(SwitchDecision::Start(id)) => {
+                    // The next click lands on another screen: lift whatever is
+                    // held on this one first. The host does this itself rather
+                    // than trusting the controller to have.
+                    host.input.event(InputEvent::ReleaseAll);
+                    if host.capture.switch.send(id).is_err() {
+                        host.displays.failed();
+                        let _ = peer
+                            .send_control(&refuse(DisplaySwitchError::CaptureFailed))
+                            .await;
+                    }
+                }
+                Err(reason) => {
+                    tracing::debug!(len = source_id.len(), ?reason, "refused a display switch");
+                    let _ = peer.send_control(&refuse(reason)).await;
+                }
+            }
         }
+        ControlMessage::SwitchDisplay { .. } => {}
+        ControlMessage::DisplaySwitchFailed { source_id, reason } if active.controller => {
+            ui.send(Update::DisplaySwitchFailed {
+                source_id: displays::echo(&source_id),
+                reason: reason.to_string(),
+            });
+        }
+        ControlMessage::DisplaySwitchFailed { .. } => {}
         ControlMessage::Stats(stats) => ui.send(Update::Stats(stats)),
         // Only a controller is told what the host allows; a host that received
         // one would be taking orders about its own permissions from the peer.
@@ -1425,7 +1987,7 @@ async fn handle_control(
             ui.send(Update::Permissions(permissions))
         }
         ControlMessage::Permissions(_) => {}
-        ControlMessage::CursorPos { .. } | ControlMessage::SwitchDisplay { .. } => {}
+        ControlMessage::CursorPos { .. } => {}
         // Routed to `on_file_control` before this is reached.
         ControlMessage::FileMeta { .. }
         | ControlMessage::FileAccept { .. }
@@ -1881,46 +2443,11 @@ async fn finish_transfer(active: &mut Active, done: TransferDone, ui: &Emitter) 
     announce(active, ui).await;
 }
 
-/// Injects one event on the shared injector.
-///
-/// Held in a thread-local rather than rebuilt per event: constructing an
-/// `Enigo` opens a connection to the window server, which at input rates would
-/// dominate the cost of the injection itself.
-fn inject(event: InputEvent) {
-    use std::cell::RefCell;
-    thread_local! {
-        static INJECTOR: RefCell<Option<remu_input::InputInjector>> = const { RefCell::new(None) };
-    }
-    INJECTOR.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            match remu_input::InputInjector::new() {
-                Ok(i) => *slot = Some(i),
-                Err(err) => {
-                    tracing::warn!(%err, "cannot inject input");
-                    return;
-                }
-            }
-        }
-        let Some(injector) = slot.as_mut() else {
-            return;
-        };
-        let geometry = match remu_input::primary_geometry() {
-            Ok(g) => g,
-            Err(err) => {
-                tracing::debug!(%err, "no screen geometry; dropping input");
-                return;
-            }
-        };
-        if let Err(err) = injector.inject(&event, geometry) {
-            tracing::debug!(%err, "input injection failed");
-        }
-    });
-}
-
 async fn stop_session(active: &Active) {
-    if let Some(stop) = active.capture_stop.as_ref() {
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The input thread ends, releasing what it holds, when `Active` is
+    // dropped with the session.
+    if let Some(host) = active.host.as_ref() {
+        host.capture.stop.store(true, Ordering::Relaxed);
     }
     // Outgoing streams stop on their tokens; incoming writers stop when their
     // inboxes are dropped with the session, and remove their partial files.
@@ -2154,6 +2681,230 @@ mod tests {
         // nothing is left queued behind it.
         assert_eq!(slot.take().map(|f| f.width), Some(100));
         assert!(slot.take().is_none());
+    }
+
+    fn gradient(width: u32, height: u32, seed: u8) -> remu_capture::Frame {
+        let stride = width as usize * 4;
+        let data = (0..stride * height as usize)
+            .map(|n| (n as u8).wrapping_mul(7).wrapping_add(seed))
+            .collect();
+        remu_capture::Frame {
+            width,
+            height,
+            stride,
+            data,
+        }
+    }
+
+    #[test]
+    fn a_switch_between_same_size_displays_starts_on_a_keyframe() {
+        // The old display's encoder, some way into its stream: a keyframe,
+        // then a frame that is not one.
+        let quality = remu_proto::Quality::Balanced;
+        let (mut old, first) = encode_first_frame(&gradient(160, 96, 1), quality, 0)
+            .expect("the first display encodes");
+        assert!(first.keyframe);
+        let frame = gradient(160, 96, 2);
+        let later = old
+            .encode(&frame.data, 160, 96, frame.stride, 33_000, false)
+            .expect("encodes")
+            .expect("a packet");
+        assert!(!later.keyframe, "the steady stream is not all keyframes");
+
+        // The same size on another display: nothing the old encoder could see
+        // would have made this a keyframe.
+        let (_, switched) = encode_first_frame(&gradient(160, 96, 99), quality, 66_000)
+            .expect("the new display encodes");
+        assert!(switched.keyframe, "a switch has to start on a keyframe");
+        let decoded = remu_codec::decoder()
+            .expect("a decoder")
+            .decode(&switched.data)
+            .expect("decodes")
+            .expect("on its own, with nothing before it");
+        assert_eq!((decoded.width, decoded.height), (160, 96));
+    }
+
+    #[test]
+    fn a_first_frame_too_large_to_encode_is_refused_as_too_large() {
+        let huge = remu_capture::Frame {
+            width: 5120,
+            height: 2880,
+            stride: 5120 * 4,
+            data: Vec::new(),
+        };
+        let failure = match encode_first_frame(&huge, remu_proto::Quality::Balanced, 0) {
+            Err(failure) => failure,
+            Ok(_) => panic!("a 5K frame was encoded"),
+        };
+        assert!(matches!(
+            failure,
+            SwitchFailure::Codec(remu_codec::CodecError::DimensionsTooLarge { .. })
+        ));
+        assert_eq!(failure.reason(), DisplaySwitchError::TooLarge);
+    }
+
+    #[test]
+    fn an_odd_sized_first_frame_is_cropped_rather_than_refused() {
+        let mut frame = gradient(162, 98, 3);
+        frame.width = 161;
+        frame.height = 97;
+        let (encoder, first) =
+            encode_first_frame(&frame, remu_proto::Quality::Balanced, 0).expect("encodes");
+        assert_eq!((encoder.config().width, encoder.config().height), (160, 96));
+        assert!(first.keyframe);
+    }
+
+    #[test]
+    fn capture_and_codec_failures_map_to_the_reason_the_controller_is_told() {
+        use remu_capture::CaptureError;
+        let cases = [
+            (
+                SwitchFailure::Capture(CaptureError::NoSuchDisplay("display:9".into())),
+                DisplaySwitchError::NoSuchDisplay,
+            ),
+            (
+                SwitchFailure::Capture(CaptureError::NoDisplays),
+                DisplaySwitchError::NoSuchDisplay,
+            ),
+            (
+                SwitchFailure::Codec(remu_codec::CodecError::DimensionsTooLarge {
+                    width: 5120,
+                    height: 2880,
+                }),
+                DisplaySwitchError::TooLarge,
+            ),
+            (
+                SwitchFailure::Capture(CaptureError::PermissionDenied),
+                DisplaySwitchError::CaptureFailed,
+            ),
+            (
+                SwitchFailure::Capture(CaptureError::Backend("stream refused".into())),
+                DisplaySwitchError::CaptureFailed,
+            ),
+            (SwitchFailure::NoPicture, DisplaySwitchError::CaptureFailed),
+        ];
+        for (failure, reason) in cases {
+            assert_eq!(failure.reason(), reason, "{failure}");
+        }
+    }
+
+    #[test]
+    fn an_unreachable_display_resolves_to_no_geometry_and_a_rectangle_never_asks_the_os() {
+        let rect = remu_input::ScreenGeometry {
+            width: 1920,
+            height: 1080,
+            origin_x: -1920,
+            origin_y: 0,
+        };
+        let never = || -> Result<remu_input::ScreenGeometry, remu_input::InputError> {
+            panic!("the input backend was asked for a rectangle the OS already gave")
+        };
+        assert_eq!(resolve_geometry(InputTarget::Rect(rect), never), Some(rect));
+        assert_eq!(resolve_geometry(InputTarget::Unreachable, never), None);
+
+        let mut asked = 0;
+        let primary = remu_input::ScreenGeometry::primary(2560, 1440);
+        let measured = resolve_geometry(InputTarget::Primary, || {
+            asked += 1;
+            Ok(primary)
+        });
+        assert_eq!((measured, asked), (Some(primary), 1));
+    }
+
+    #[test]
+    fn a_flooded_injector_still_takes_the_events_that_lift_a_key() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let input = InputHandle {
+            tx,
+            queued: Arc::new(AtomicUsize::new(INPUT_QUEUE)),
+        };
+        input.event(InputEvent::MouseMove { x: 0.5, y: 0.5 });
+        input.event(InputEvent::KeyUp {
+            code: remu_proto::KeyCode::A,
+            modifiers: remu_proto::KeyModifiers::default(),
+        });
+        input.event(InputEvent::ReleaseAll);
+        let got: Vec<_> = rx
+            .try_iter()
+            .map(|c| match c {
+                InjectCommand::Event(e) => e,
+                InjectCommand::Target(_) => panic!("no target was sent"),
+            })
+            .collect();
+        assert_eq!(
+            got.len(),
+            2,
+            "the move is dropped, the release and key-up are not"
+        );
+        assert!(matches!(got[0], InputEvent::KeyUp { .. }));
+        assert!(matches!(got[1], InputEvent::ReleaseAll));
+    }
+
+    /// Switches the real capture loop from the primary display to itself: on
+    /// a machine with one screen that is the only switch there is to make,
+    /// and it runs every step of one — the second stream opened beside the
+    /// first, the fresh keyframe, the swap, the report.
+    #[test]
+    #[ignore = "needs a real display and screen-recording permission; run with --ignored"]
+    fn the_capture_loop_switches_streams_without_dropping_the_video() {
+        let targets = remu_capture::list_displays().expect("displays");
+        let display = displays::initial_display(&targets)
+            .expect("one that fits")
+            .clone();
+        let quality = remu_proto::Quality::Balanced;
+        let capturer =
+            remu_capture::open(&display.id, capture_options(quality)).expect("capture opens");
+
+        let (frames_tx, mut frames) = mpsc::channel::<(remu_codec::EncodedFrame, Duration)>(4);
+        // Drained as they come, as the writer would, or the loop would block
+        // on a full channel and never see the switch.
+        let keyframes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&keyframes);
+        let drain = std::thread::spawn(move || {
+            while let Some((encoded, _)) = frames.blocking_recv() {
+                counted.fetch_add(usize::from(encoded.keyframe), Ordering::AcqRel);
+            }
+        });
+        let (switch_tx, switches) = std::sync::mpsc::channel();
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            capture_loop(
+                capturer,
+                quality,
+                &frames_tx,
+                &thread_stop,
+                &switches,
+                |e| {
+                    let _ = events_tx.send(e);
+                },
+            );
+        });
+
+        let wait_for = |want: ShowCause| loop {
+            match events.recv_timeout(Duration::from_secs(15)) {
+                Ok(CaptureEvent::Showing { cause, target, .. }) if cause == want => break target,
+                Ok(CaptureEvent::Showing { .. }) => {}
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(err) => panic!("no {want:?} report: {err}"),
+            }
+        };
+        assert_eq!(wait_for(ShowCause::Start).id, display.id);
+        switch_tx
+            .send(display.id.clone())
+            .expect("the loop is listening");
+        assert_eq!(wait_for(ShowCause::Switch).id, display.id);
+
+        stop.store(true, Ordering::Relaxed);
+        worker.join().expect("the capture loop ends cleanly");
+        drain.join().expect("the drain ends with the loop");
+        // The switch's first picture was on the channel before it was
+        // reported, and the stream's own first picture before that.
+        assert!(
+            keyframes.load(Ordering::Acquire) >= 2,
+            "the start and the switch both open on a keyframe"
+        );
     }
 
     #[test]

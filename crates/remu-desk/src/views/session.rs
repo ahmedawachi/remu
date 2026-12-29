@@ -9,7 +9,7 @@ use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
 };
-use remu_proto::InputEvent;
+use remu_proto::{DisplayInfo, InputEvent};
 
 use crate::state::{Action, AppState, Edit, SessionUi, SidePanel, TransferPhase, TransferRow};
 use crate::theme::{radius, space, Palette, StatusTone};
@@ -209,7 +209,10 @@ fn host_card(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) 
         palette.fg_secondary,
     );
     y += 28.0;
-    for line in [
+    let showing = session
+        .active_display_info()
+        .map(|d| format!("Showing: {}", display_name(&session.displays, d)));
+    for line in showing.into_iter().chain([
         format!(
             "Keyboard & mouse: {}",
             yes_no(session.permissions.input, "forwarded", "blocked")
@@ -222,7 +225,11 @@ fn host_card(ui: &egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) 
             "Clipboard: {}",
             yes_no(session.permissions.clipboard, "shared", "blocked")
         ),
-    ] {
+        format!(
+            "Choosing a display: {}",
+            yes_no(session.permissions.display_switch, "allowed", "blocked")
+        ),
+    ]) {
         painter.text(
             pos2(stage.center().x, y),
             Align2::CENTER_CENTER,
@@ -296,9 +303,11 @@ fn forward_input(
     }
 
     for event in translated {
-        // A host with input switched off still needs ReleaseAll: it is what
-        // clears a key that was already held when the toggle flipped.
-        if !session.permissions.input && !matches!(event, InputEvent::ReleaseAll) {
+        // Held back while the host refuses input, while a display switch is
+        // under way, and on a display the host cannot place input on. A
+        // ReleaseAll still goes: it is what clears a key that was already
+        // held when that changed.
+        if !session.input_reaches_host() && !matches!(event, InputEvent::ReleaseAll) {
             continue;
         }
         out.push(Action::RemoteInput(event));
@@ -365,6 +374,15 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
         if session.role_is_controller && !session.permissions.clipboard {
             widgets::pill(ui, palette, StatusTone::Idle, "Clipboard off on host");
         }
+        if session.role_is_controller && session.pending_display.is_some() {
+            widgets::pill(ui, palette, StatusTone::Working, "Switching display…");
+        } else if session.role_is_controller
+            && session
+                .active_display_info()
+                .is_some_and(|d| !d.accepts_input)
+        {
+            widgets::pill(ui, palette, StatusTone::Warn, "View only on this display");
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::danger_button(ui, palette, "End", true).clicked() {
@@ -423,34 +441,85 @@ fn panel_toggle(
 }
 
 /// Only shown when there is a choice to make: one monitor needs no picker.
-fn display_picker(ui: &mut egui::Ui, session: &SessionUi, out: &mut Vec<Action>) {
-    if session.displays.len() < 2 {
+fn has_choice(session: &SessionUi) -> bool {
+    session.displays.len() >= 2
+}
+
+/// Whether `display` can be chosen now, and if not, why not.
+fn display_choice(session: &SessionUi, display: &DisplayInfo) -> Result<(), &'static str> {
+    if session.pending_display.is_some() {
+        return Err("A switch is already under way");
+    }
+    if !session.permissions.display_switch {
+        return Err("The other desk does not let you choose its display");
+    }
+    if !crate::displays::fits_encoder(display.width, display.height) {
+        return Err("Too large for the other desk to stream");
+    }
+    Ok(())
+}
+
+/// Asks for `display`, releasing the host first: the next click after a
+/// switch lands on another screen, and a button still down would drag
+/// across to it.
+fn choose_display(session: &SessionUi, display: &DisplayInfo, out: &mut Vec<Action>) {
+    if display.id == session.active_display || display_choice(session, display).is_err() {
         return;
     }
-    let selected = session
-        .displays
-        .iter()
-        .find(|d| d.id == session.active_display)
-        .map_or_else(
-            || "Display".to_owned(),
-            |d| display_name(&session.displays, d),
-        );
+    out.push(Action::RemoteInput(InputEvent::ReleaseAll));
+    out.push(Action::SwitchDisplay(display.id.clone()));
+}
 
-    egui::ComboBox::from_id_salt("session-display")
-        .width(170.0)
-        .selected_text(selected)
-        .show_ui(ui, |ui| {
-            for display in &session.displays {
-                let label = display_name(&session.displays, display);
-                if ui
-                    .selectable_label(display.id == session.active_display, label)
-                    .clicked()
-                    && display.id != session.active_display
-                {
-                    out.push(Action::SwitchDisplay(display.id.clone()));
+fn display_picker(ui: &mut egui::Ui, session: &SessionUi, out: &mut Vec<Action>) {
+    if !has_choice(session) {
+        return;
+    }
+    let label = |d: &DisplayInfo| {
+        let name = display_name(&session.displays, d);
+        if d.accepts_input {
+            name
+        } else {
+            format!("{name} · view only")
+        }
+    };
+    let selected = if session.pending_display.is_some() {
+        "Switching…".to_owned()
+    } else {
+        session
+            .active_display_info()
+            .map_or_else(|| "Display".to_owned(), label)
+    };
+    let usable = session.pending_display.is_none() && session.permissions.display_switch;
+    let why_not = if session.permissions.display_switch {
+        "Waiting for the other desk to switch"
+    } else {
+        "The other desk does not let you choose its display"
+    };
+
+    ui.add_enabled_ui(usable, |ui| {
+        egui::ComboBox::from_id_salt("session-display")
+            .width(190.0)
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for display in &session.displays {
+                    let active = display.id == session.active_display;
+                    let choice = display_choice(session, display);
+                    let response = ui.add_enabled(
+                        active || choice.is_ok(),
+                        egui::Button::selectable(active, label(display)),
+                    );
+                    let response = match choice {
+                        Err(why) => response.on_disabled_hover_text(why),
+                        Ok(()) => response,
+                    };
+                    if response.clicked() {
+                        choose_display(session, display, out);
+                    }
                 }
-            }
-        });
+            })
+    })
+    .response
+    .on_disabled_hover_text(why_not);
 }
 
 /// A host that reported no name for a monitor still needs one in the list.
@@ -1079,22 +1148,178 @@ mod tests {
         assert!(harness.query_by_label("Files · 1").is_some());
     }
 
+    fn with_displays() -> SessionUi {
+        let mut session = SessionUi::new(peer(987_654_321), true);
+        session.channels_open = true;
+        session.apply_display_list(
+            vec![
+                DisplayInfo {
+                    id: "display:1".into(),
+                    name: "Built-in Retina".into(),
+                    width: 3024,
+                    height: 1964,
+                    primary: true,
+                    accepts_input: true,
+                },
+                DisplayInfo {
+                    id: "display:2".into(),
+                    name: "DELL U2720Q".into(),
+                    width: 3840,
+                    height: 2160,
+                    primary: false,
+                    accepts_input: false,
+                },
+                DisplayInfo {
+                    id: "display:3".into(),
+                    name: "LG UltraFine 5K".into(),
+                    width: 5120,
+                    height: 2880,
+                    primary: false,
+                    accepts_input: true,
+                },
+            ],
+            "display:1".into(),
+        );
+        session
+    }
+
+    #[test]
+    fn choosing_another_display_releases_the_host_before_asking_to_switch() {
+        let session = with_displays();
+        let mut out = Vec::new();
+        choose_display(&session, &session.displays[1], &mut out);
+        assert_eq!(
+            out,
+            vec![
+                Action::RemoteInput(InputEvent::ReleaseAll),
+                Action::SwitchDisplay("display:2".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn choosing_the_display_already_shown_asks_for_nothing() {
+        let session = with_displays();
+        let mut out = Vec::new();
+        choose_display(&session, &session.displays[0], &mut out);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn nothing_is_asked_while_a_switch_is_pending() {
+        let mut session = with_displays();
+        session.pending_display = Some(crate::state::PendingSwitch {
+            display_id: "display:2".into(),
+            since: std::time::Instant::now(),
+        });
+        let mut out = Vec::new();
+        choose_display(&session, &session.displays[1], &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(display_choice(&session, &session.displays[1]).is_err());
+    }
+
+    #[test]
+    fn nothing_is_asked_when_the_host_forbids_choosing_a_display() {
+        let mut session = with_displays();
+        session.permissions.display_switch = false;
+        let mut out = Vec::new();
+        choose_display(&session, &session.displays[1], &mut out);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_display_too_large_to_stream_cannot_be_chosen() {
+        let session = with_displays();
+        assert_eq!(
+            display_choice(&session, &session.displays[2]),
+            Err("Too large for the other desk to stream")
+        );
+        let mut out = Vec::new();
+        choose_display(&session, &session.displays[2], &mut out);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_single_display_needs_no_picker() {
+        let mut session = with_displays();
+        assert!(has_choice(&session));
+        session.displays.truncate(1);
+        assert!(!has_choice(&session));
+        session.displays.clear();
+        assert!(!has_choice(&session));
+    }
+
+    #[test]
+    fn a_press_on_the_video_is_not_forwarded_while_a_switch_is_pending() {
+        let mut session = with_displays();
+        session.pending_display = Some(crate::state::PendingSwitch {
+            display_id: "display:2".into(),
+            since: std::time::Instant::now(),
+        });
+        let state = AppState {
+            session: Some(session),
+            ..AppState::default()
+        };
+        let ctx = egui::Context::default();
+        let inside = pos2(400.0, 200.0);
+        run_frame(&ctx, &state, Vec::new());
+        let out = run_frame(
+            &ctx,
+            &state,
+            vec![egui::Event::PointerMoved(inside), press(inside, true)],
+        );
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::RemoteInput(InputEvent::MouseDown { .. }))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn draws_a_pending_switch_and_a_view_only_display_without_panicking() {
+        let mut pending = with_displays();
+        pending.pending_display = Some(crate::state::PendingSwitch {
+            display_id: "display:2".into(),
+            since: std::time::Instant::now(),
+        });
+        let mut view_only = with_displays();
+        view_only.active_display = "display:2".into();
+        let mut forbidden = with_displays();
+        forbidden.permissions.display_switch = false;
+        let mut host = with_displays();
+        host.role_is_controller = false;
+        for session in [pending, view_only, forbidden, host] {
+            let host_side = !session.role_is_controller;
+            let state = AppState {
+                session: Some(session),
+                ..AppState::default()
+            };
+            let mut out = Vec::new();
+            egui::__run_test_ui(|ui| show(ui, &state, &mut out));
+            if host_side {
+                assert!(!out.iter().any(|a| matches!(a, Action::RemoteInput(_))));
+            }
+        }
+    }
+
     #[test]
     fn an_unnamed_monitor_still_gets_a_label() {
         let displays = vec![
             remu_proto::DisplayInfo {
-                id: "screen:0".into(),
+                id: "display:1".into(),
                 name: String::new(),
                 width: 1920,
                 height: 1080,
                 primary: true,
+                accepts_input: true,
             },
             remu_proto::DisplayInfo {
-                id: "screen:1".into(),
+                id: "display:2".into(),
                 name: "  ".into(),
                 width: 1920,
                 height: 1080,
                 primary: false,
+                accepts_input: true,
             },
         ];
         assert_eq!(display_name(&displays, &displays[0]), "Display 1");

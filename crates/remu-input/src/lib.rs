@@ -8,10 +8,11 @@
 //! Two failures from the Electron original are fixed here by construction, and
 //! both are worth knowing before changing anything:
 //!
-//! 1. **Positions are pixels, not points.** [`ScreenGeometry`] must come from
-//!    the same backend that captures the frames, in physical pixels. Feeding it
+//! 1. **Positions are in the input system's units.** [`ScreenGeometry`] is in
+//!    whatever the OS places synthesized pointer events in: physical pixels in
+//!    a DPI-aware Windows process and on X11, points on macOS. Feeding Windows
 //!    a DPI-scaled logical size puts every click at a fraction of its intended
-//!    position on a scaled Windows or Linux display.
+//!    position; feeding macOS the captured backing pixels puts it at twice.
 //! 2. **A key event moves exactly one key.** Modifiers arrive as their own
 //!    [`remu_proto::KeyCode::ShiftLeft`]-style events, so injecting a key-up
 //!    must not also re-apply or clear the modifier flags that came with it —
@@ -48,12 +49,15 @@ pub enum InputError {
     InvalidGeometry { width: i32, height: i32 },
 }
 
-/// The pixel rectangle that normalized coordinates are relative to.
+/// The rectangle that normalized coordinates are relative to, in the input
+/// system's units (see the module documentation).
 ///
 /// `origin_x`/`origin_y` place the rectangle in the desktop's global coordinate
-/// space, so a session sharing a monitor to the left of the primary one (a
-/// negative origin on Windows and Linux) lands its clicks on that monitor
-/// rather than on the primary.
+/// space, so a session sharing a monitor to the left of the primary one — a
+/// negative origin — lands its clicks on that monitor rather than on the
+/// primary. That only works where the backend addresses the whole desktop:
+/// macOS does, while on Windows absolute moves are scaled to the primary
+/// monitor and cannot reach another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScreenGeometry {
     pub width: u32,
@@ -219,7 +223,7 @@ impl InputInjector {
     /// Injects one event from a remote peer.
     ///
     /// `screen` is the rectangle the peer's normalized coordinates refer to,
-    /// in physical pixels as reported by the capture backend.
+    /// in the input system's units — see [`ScreenGeometry`].
     ///
     /// # Errors
     ///
@@ -364,12 +368,13 @@ fn to_enigo_button(button: MouseButton) -> Button {
     }
 }
 
-/// The primary display's size in the pixel units input is injected in.
+/// The primary display's size in the units input is injected in: points on
+/// macOS, the primary monitor's physical pixels on Windows, and the first
+/// screen mode's pixels on X11.
 ///
-/// Note that this is the *input* backend's view of the display. A host that
-/// captures with a different backend should pass that backend's geometry to
-/// [`InputInjector::inject`] instead, because a mismatch of even a scale factor
-/// puts every click at the wrong place.
+/// This is the *input* backend's view of the display, and it is what
+/// [`InputInjector::inject`] wants. The capture backend's frame size is not a
+/// substitute: on a Retina display it is twice this.
 ///
 /// # Errors
 ///

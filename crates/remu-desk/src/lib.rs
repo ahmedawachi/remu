@@ -1,5 +1,6 @@
 pub mod app;
 pub mod clipboard;
+pub mod displays;
 pub mod fonts;
 pub mod runtime;
 pub mod state;
