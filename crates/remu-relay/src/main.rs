@@ -93,7 +93,8 @@ struct Cli {
     public_hosts: Vec<String>,
 
     /// Days a desk keeps its ID without connecting. An ID used only once is
-    /// let go after 7 days, or this if shorter.
+    /// let go after 30 days, or this if shorter. A number let go is held back
+    /// for its old desk for another year.
     #[arg(long, env = "REMU_RELAY_ID_TTL_DAYS", default_value_t = 180,
           value_parser = clap::value_parser!(u32).range(1..))]
     id_ttl_days: u32,

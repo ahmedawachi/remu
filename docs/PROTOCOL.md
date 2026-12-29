@@ -65,7 +65,9 @@ Signatures are checked strictly: weak keys and malleable signatures are refused.
 
 A desk **without a key** (every version before 0.3) is lent an ID for as long as it is connected. It
 can ask for a number and gets it if no key owns it and nobody is using it. It can never have a number
-a key owns, whether or not that desk is online. The relay keeps nothing about it.
+a key owns or lately owned, whether or not that desk is online. The relay remembers which numbers it
+lent and when, and for 30 days after the last use gives none of them to a key, so a desk that is
+asleep does not lose its number for good to whoever asks first.
 
 A **session ID** (`SessionId`, a UUID) identifies one connection *attempt*. It exists so that a stale
 `bye` or `ice` from an abandoned attempt cannot disturb a newer session with the same peer.
@@ -127,23 +129,25 @@ answered with `register-challenge { nonce }`, and with `welcome` once the proof 
 |---|---|
 | `kept` | The ID already belonged to this key. |
 | `new` | It belongs to this key from now on: the `preferredId` it asked for, or a fresh one when it asked for none. |
-| `reassigned` | It belongs to this key from now on, but it is not the one asked for, which was someone else's or in use. |
+| `reassigned` | It belongs to this key from now on, but it is not the one asked for, which was someone else's, in use, or held back. |
 | `temporary` | The relay could not keep an ID for this key just now. The number works until the desk disconnects. |
 
 A status the desk does not know decodes as `unknown`. A relay from before keys ignores `key` and sends
 a `welcome` without `idStatus`.
 
 `preferredId` only matters while the desk has no ID of its own at this relay. It is honoured if the
-number is free, which is how a desk that had an ID before it had a key keeps it. Once a key owns an
-ID, it gets that one whatever it asks for.
+number is free, was never owned by another key, and was not lent to anyone else in the last 30 days.
+A relay whose `--data-dir` is new grants none to a key for its first month: until then it cannot know
+which numbers desks already use. Once a key owns an ID, it gets that one whatever it asks for.
 
 One key is online once. When a second connection proves the same key, it takes the ID over: the first
 is closed with code **4001**, whoever was in a session through it gets a `bye`, and a desk closed
 with 4001 does not reconnect by itself, or two copies would evict each other forever.
 
-A relay keeps an ID for 180 days after its desk was last there, by default, and for 7 days when the
-desk has not come back at least 20 hours after its first visit. After that the number can go to
-someone else.
+A relay keeps an ID for 180 days after its desk was last there, by default, and for 30 days when the
+desk has not come back at least 20 hours after its first visit. After that the number is held back
+for a year more: only the key that owned it gets it, and asking for it gives the same answer as when
+it was owned. Only then can it go to someone else.
 
 | Type | Meaning |
 |---|---|

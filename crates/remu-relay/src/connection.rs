@@ -388,7 +388,7 @@ fn handle(
         }
         let alias = alias.as_deref().and_then(sanitize_alias);
         return match key {
-            None => registration::lend(ctx, me, preferred_id, alias, None),
+            None => registration::lend(ctx, me, None, preferred_id, alias),
             Some(key) => {
                 let audience = audience.unwrap_or_default();
                 registration::challenge(ctx, refused, proving, key, audience, preferred_id, alias)

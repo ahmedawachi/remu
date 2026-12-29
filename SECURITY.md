@@ -40,8 +40,8 @@ treated as vulnerabilities:
   tells the two ends of a call who the other one is. The ends do not yet check each other's key, so
   a dishonest relay can still say a call comes from, or goes to, a desk it does not.
 - **IDs from before 0.3 were never owned.** A desk running 0.2 has no key, so its number is only lent
-  while it is connected, and the first desk with a key to ask for that number while it is free gets
-  it. Update a desk to give it an ID of its own.
+  while it is connected, and anyone who knows it can borrow it while that desk is away. No key gets it
+  for good until 30 days after it was last used. Update a desk to give it an ID of its own.
 - **A desk's key lives in the operating system's secret store.** Whoever can read that store as you can
   be your desk. If the key is lost, the ID is lost with it and the desk gets a new one: there is no
   account to recover it with. If the key cannot be read, Remu uses a temporary ID and says so, and
@@ -61,7 +61,9 @@ it does not hand desk IDs to anyone who connects. Both are one flag and one reve
 relay exposed to the internet without them is an open directory of reachable desks.
 
 Give it a `--data-dir` on a disk that survives restarts. That is where it keeps which desk key owns
-which ID; without it every restart forgets them, and a number can then go to whoever asks first. The
+which ID; without it every restart forgets them, and a number can then go to whoever asks first. If the
+directory is lost, its desks get new numbers: a relay with a new one grants no number for the asking
+for a month, because it cannot tell an owner from a thief. The
 directory holds public keys, IDs and the dates they were used, and no secret, but whoever can write to
 it can give one desk's ID to another, so keep it readable and writable by the relay alone, and back it
 up. Run one relay per directory: two on the same one are not detected and can damage it. A relay

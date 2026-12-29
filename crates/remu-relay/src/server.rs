@@ -150,7 +150,7 @@ fn open_bindings(config: &RelayConfig) -> Result<Bindings, RelayError> {
     };
     let bindings = Bindings::load(store, config.max_ids, config.id_ttl.as_secs(), unix_now())?;
     match &config.data_dir {
-        Some(dir) => info!(path = %dir.display(), ids = bindings.count(), "desk IDs loaded"),
+        Some(dir) => info!(path = %dir.display(), ids = bindings.counts().owned, "desk IDs loaded"),
         None => warn!(
             "no data directory (--data-dir): this relay forgets which desk owns which ID when \
              it restarts, and until its owner is back anyone can ask for it"
@@ -205,6 +205,7 @@ async fn stats(
     if !client_addr::is_direct_loopback(peer.ip(), forwarded) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let ids = state.bindings.counts();
     Json(serde_json::json!({
         "status": "ok",
         "uptimeSeconds": state.registry.started_at().elapsed().as_secs(),
@@ -212,7 +213,9 @@ async fn stats(
         "registered": state.registry.client_count(),
         "sessions": state.registry.session_count(),
         "ids": {
-            "kept": state.bindings.count(),
+            "kept": ids.owned,
+            "heldBack": ids.kept_back,
+            "lent": ids.lent,
             "persistent": state.bindings.is_persistent(),
             "healthy": state.bindings.is_healthy(),
         },

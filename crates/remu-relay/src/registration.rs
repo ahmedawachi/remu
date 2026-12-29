@@ -132,13 +132,13 @@ pub(crate) async fn prove(
         |id| state.registry.is_online(id),
     );
     let Some(claim) = claim else {
-        return lend(ctx, me, preferred, alias, Some(IdStatus::Temporary));
+        return lend(ctx, me, Some(key), preferred, alias);
     };
     if let Some(commit) = claim.commit {
         if !commit.done().await {
             // Never announced, so nobody was promised it.
             state.bindings.withdraw(key, claim.id);
-            return lend(ctx, me, preferred, alias, Some(IdStatus::Temporary));
+            return lend(ctx, me, Some(key), preferred, alias);
         }
     }
     state
@@ -147,26 +147,27 @@ pub(crate) async fn prove(
     welcome(ctx, me, claim.id, alias, Some(claim.status))
 }
 
-/// Puts a desk online under an ID no key owns.
+/// Puts a desk online under an ID no key owns: one without a key, or one with a
+/// `key` the relay cannot bind an ID to just now.
 pub(crate) fn lend(
     ctx: &Conn,
     me: &mut Option<Identity>,
+    key: Option<DeskKey>,
     preferred: Option<PeerId>,
     alias: Option<String>,
-    status: Option<IdStatus>,
 ) -> ControlFlow<()> {
     let state = &ctx.state;
-    let lent = state.bindings.with_owned(unix_now(), |owned| {
+    let lent = state.bindings.lend(key, unix_now(), |lendable| {
         state.registry.register(
             ctx.conn,
             preferred,
             alias.clone(),
             ctx.handle.clone(),
-            owned,
+            lendable,
         )
     });
     match lent {
-        Ok(id) => welcome(ctx, me, id, alias, status),
+        Ok(id) => welcome(ctx, me, id, alias, key.map(|_| IdStatus::Temporary)),
         Err(IdUnavailable) => {
             error!("peer id space exhausted");
             push(

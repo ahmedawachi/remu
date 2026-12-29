@@ -123,7 +123,7 @@ pub enum IdStatus {
     /// one when it asked for none.
     New,
     /// The ID now belongs to this desk's key, but it is not the one asked for,
-    /// which was someone else's or in use.
+    /// which was someone else's, in use, or held back.
     Reassigned,
     /// The relay could not tie an ID to this key just now. The number works
     /// until the desk disconnects, and nothing holds it after that.
@@ -154,7 +154,7 @@ pub enum ClientToServer {
     /// First message on every connection. `preferred_id` asks to keep the ID
     /// from a previous connection so saved contacts stay reachable across a
     /// network blip; the relay grants it only if it is currently unused and
-    /// belongs to no other desk's key.
+    /// was no other desk's.
     ///
     /// With a `key`, the relay answers `register-challenge` and waits for a
     /// `register-proof` before the `welcome`. Without one (every desk before

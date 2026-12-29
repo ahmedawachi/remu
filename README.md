@@ -223,7 +223,7 @@ Every flag has an environment variable, so a systemd unit or container needs no 
 | `--turn-ttl-secs` | `REMU_RELAY_TURN_TTL_SECS` | `43200` | How long a minted credential is good for new allocations (600 to 86400) |
 | `--data-dir` | `REMU_RELAY_DATA_DIR` | *unset* | Directory (created `0700`) where the relay keeps which desk owns which ID. Unset keeps it in memory, so a restart forgets it, and the relay says so at start |
 | `--public-host` | `REMU_RELAY_PUBLIC_HOST` | *unset* | The name desks dial, with the port when it is not the usual one; repeat, or comma-separate. Desks with a key that dialled another name are refused, so no other relay can register in their place here |
-| `--id-ttl-days` | `REMU_RELAY_ID_TTL_DAYS` | `180` | How long an ID is kept for a desk that does not connect; 7 days for one that connected only once |
+| `--id-ttl-days` | `REMU_RELAY_ID_TTL_DAYS` | `180` | How long an ID is kept for a desk that does not connect; 30 days for one that connected only once. The number then stays reserved for that desk for another year |
 | `--max-ids` | `REMU_RELAY_MAX_IDS` | `100000` | IDs kept in total; past it new desks get numbers that are not kept |
 | `--new-id-rate` | `REMU_RELAY_NEW_ID_RATE` | `6` | New IDs kept per client (IPv4, or IPv6 /48) per hour; past it a new desk still connects, with a number that is not kept; `0` disables |
 | `--new-id-burst` | `REMU_RELAY_NEW_ID_BURST` | `64` | Per-client burst |
