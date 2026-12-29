@@ -597,6 +597,17 @@ impl InputForwarder {
         out
     }
 
+    /// The host's cursor under a pointer that stayed still while the picture
+    /// moved beneath it.
+    pub fn follow(&mut self, picture: Rect, pointer: Pos2) -> Option<InputEvent> {
+        let (x, y) = normalize_in_picture(picture, pointer);
+        if (x, y) == self.last_pos {
+            return None;
+        }
+        self.last_pos = (x, y);
+        Some(InputEvent::MouseMove { x, y })
+    }
+
     /// Stops forwarding: lifts whatever is still down on the host, and forgets
     /// it, so a key let go of later is not released there a second time.
     pub fn suspend(&mut self) -> Vec<InputEvent> {

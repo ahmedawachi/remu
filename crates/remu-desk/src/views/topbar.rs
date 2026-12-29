@@ -10,7 +10,10 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     let palette = &state.palette;
 
     ui.horizontal(|ui| {
+        // A live session keeps its screen until it ends, so there is nowhere to
+        // go back to while one runs.
         if state.route == Route::Session
+            && state.session.is_none()
             && widgets::ghost_button(ui, palette, "← Back", false, true).clicked()
         {
             out.push(Action::Navigate(Route::NewConnection));

@@ -11,6 +11,7 @@ use egui::{
 };
 use remu_proto::{DisplayInfo, InputEvent};
 
+use crate::stage_view::{self, ViewMode};
 use crate::state::{Action, AppState, Edit, SessionUi, SidePanel, TransferPhase, TransferRow};
 use crate::theme::{radius, space, Palette, StatusTone};
 use crate::views::session_menus;
@@ -18,6 +19,8 @@ use crate::widgets;
 
 const TOOLBAR_HEIGHT: f32 = 34.0;
 const PANEL_WIDTH: f32 = 320.0;
+/// About what the toolbar's buttons take up.
+const CONTROLS_WIDTH: f32 = 420.0;
 
 pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     let palette = &state.palette;
@@ -41,6 +44,12 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         out.push(Action::SendFiles(dropped));
     }
 
+    if state.immersive() {
+        fullscreen(ui, state, session, out);
+        return;
+    }
+    ui.data_mut(|d| d.remove::<Reveal>(egui::Id::new(REVEAL)));
+
     let full = ui.available_rect_before_wrap();
     let panel_gutter = if session.panel == SidePanel::None {
         0.0
@@ -55,16 +64,8 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             vec2(stage_width, full.height()),
             Layout::top_down(Align::Min),
             |ui| {
-                let (stage, response) = ui
-                    .allocate_exact_size(vec2(stage_width, stage_height), Sense::click_and_drag());
-                let picture = paint_stage(ui, state, session, stage);
-                if ui.input(|i| !i.raw.hovered_files.is_empty()) {
-                    drop_overlay(ui, &state.palette, session, stage);
-                }
-                if session.role_is_controller {
-                    let response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
-                    forward_input(ui, session, stage, picture, &response, out);
-                }
+                let (_, rect) = ui.allocate_space(vec2(stage_width, stage_height));
+                stage(ui, state, session, rect, out);
                 ui.add_space(space::SM);
                 toolbar(ui, state, session, out);
             },
@@ -75,46 +76,231 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             ui.allocate_ui_with_layout(
                 vec2(PANEL_WIDTH, full.height()),
                 Layout::top_down(Align::Min),
-                |ui| match session.panel {
-                    SidePanel::Chat => chat_panel(ui, state, session, out),
-                    SidePanel::Files => files_panel(ui, state, session, out),
-                    SidePanel::None => {}
-                },
+                |ui| side_panel(ui, state, session, out),
             );
         }
     });
 }
 
-/// Paints the stage and returns where the picture ended up, which is the rect
-/// every pointer coordinate is measured against.
-fn paint_stage(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, stage: Rect) -> Rect {
+fn side_panel(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut Vec<Action>) {
+    match session.panel {
+        SidePanel::Chat => chat_panel(ui, state, session, out),
+        SidePanel::Files => files_panel(ui, state, session, out),
+        SidePanel::None => {}
+    }
+}
+
+/// Where the fullscreen toolbar's [`Reveal`] lives in egui's memory.
+const REVEAL: &str = "remu-fullscreen-toolbar";
+/// How long the toolbar stays on entering fullscreen, so it is known to exist.
+const REVEAL_FIRST: f64 = 4.0;
+/// How long it stays after the pointer has left it.
+const REVEAL_LINGER: f64 = 1.2;
+/// How long the pointer rests on the top edge before the toolbar comes. The
+/// other screen's own menus are up there, and passing over them must not
+/// bring it out.
+const REVEAL_DWELL: f64 = 0.25;
+
+/// When the fullscreen toolbar is shown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Reveal {
+    until: f64,
+    at_edge_since: Option<f64>,
+    /// Where the toolbar was drawn last frame.
+    bar: Rect,
+}
+
+impl Reveal {
+    fn entered(now: f64) -> Self {
+        Self {
+            until: now + REVEAL_FIRST,
+            at_edge_since: None,
+            bar: Rect::NOTHING,
+        }
+    }
+
+    /// Whether the toolbar shows this frame.
+    fn step(&mut self, now: f64, top: f32, pointer: Option<Pos2>, menu_open: bool) -> bool {
+        let shown = now < self.until;
+        if pointer.is_some_and(|p| p.y <= top + 3.0) {
+            let since = *self.at_edge_since.get_or_insert(now);
+            if now - since >= REVEAL_DWELL {
+                self.until = self.until.max(now + REVEAL_LINGER);
+            }
+        } else {
+            self.at_edge_since = None;
+        }
+        let on_bar = pointer.is_some_and(|p| self.bar.expand(space::MD).contains(p));
+        if shown && (on_bar || menu_open) {
+            self.until = self.until.max(now + REVEAL_LINGER);
+        }
+        now < self.until
+    }
+}
+
+/// The remote picture over the whole window, with the toolbar on call at the
+/// top edge.
+fn fullscreen(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut Vec<Action>) {
     let palette = &state.palette;
-    ui.painter().rect(
-        stage,
-        CornerRadius::same(radius::MD),
-        palette.stage,
-        Stroke::new(1.0, palette.border),
-        StrokeKind::Inside,
-    );
+    let full = ui.max_rect();
+    let mut rect = full;
+    if session.panel != SidePanel::None {
+        rect.max.x -= PANEL_WIDTH + space::MD * 2.0;
+        let panel = Rect::from_min_max(pos2(rect.max.x, full.min.y), full.max).shrink(space::MD);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
+            side_panel(ui, state, session, out);
+        });
+    }
+    stage(ui, state, session, rect, out);
+
+    let id = egui::Id::new(REVEAL);
+    let (now, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
+    let mut reveal = ui
+        .data(|d| d.get_temp::<Reveal>(id))
+        .unwrap_or_else(|| Reveal::entered(now));
+    if reveal.step(now, full.top(), pointer, egui::Popup::is_any_open(ui.ctx())) {
+        // macOS slides its menu bar over the window when the pointer reaches
+        // the top edge, which is also what brings this out.
+        let below = if cfg!(target_os = "macos") { 44.0 } else { 8.0 };
+        let width = (rect.width() - space::LG * 2.0).clamp(200.0, 1040.0);
+        let shown = egui::Area::new(id)
+            .order(egui::Order::Middle)
+            .fixed_pos(pos2(rect.center().x - width / 2.0, full.top() + below))
+            .show(ui.ctx(), |ui| {
+                widgets::subtle_card(palette).show(ui, |ui| {
+                    ui.set_width(width - space::SM * 2.0);
+                    toolbar(ui, state, session, out);
+                    widgets::hint(
+                        ui,
+                        palette,
+                        "Rest the pointer on the top edge to bring this back.",
+                    );
+                });
+            });
+        reveal.bar = shown.response.rect;
+        let left = std::time::Duration::from_secs_f64((reveal.until - now).max(0.0));
+        ui.ctx().request_repaint_after(left);
+    } else if reveal.at_edge_since.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(REVEAL_DWELL));
+    }
+    ui.data_mut(|d| d.insert_temp(id, reveal));
+}
+
+/// The remote picture and the input that goes to it.
+fn stage(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    session: &SessionUi,
+    rect: Rect,
+    out: &mut Vec<Action>,
+) {
+    // A fixed id: going fullscreen lays the screen out differently, and a key
+    // held across that still has to be lifted by the same forwarder.
+    let response = ui.interact(rect, egui::Id::new("remu-stage"), Sense::click_and_drag());
+    let (picture, panned) = paint_stage(ui, state, session, rect, &response);
+    if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+        drop_overlay(ui, &state.palette, session, rect);
+    }
+    if session.role_is_controller {
+        let cursor = if session.view_only {
+            egui::CursorIcon::Default
+        } else {
+            egui::CursorIcon::Crosshair
+        };
+        let response = response.on_hover_cursor(cursor);
+        forward_input(ui, session, rect, picture, panned, &response, out);
+    }
+}
+
+/// Paints the stage and returns where the picture ended up, which is the rect
+/// every pointer coordinate is measured against, and whether it was panned
+/// this frame.
+fn paint_stage(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    session: &SessionUi,
+    stage: Rect,
+    response: &egui::Response,
+) -> (Rect, bool) {
+    let palette = &state.palette;
+    if state.immersive() {
+        ui.painter().rect_filled(stage, 0.0, palette.stage);
+    } else {
+        ui.painter().rect(
+            stage,
+            CornerRadius::same(radius::MD),
+            palette.stage,
+            Stroke::new(1.0, palette.border),
+            StrokeKind::Inside,
+        );
+    }
 
     if !session.role_is_controller {
         host_card(ui, state, session, stage);
-        return stage;
+        return (stage, false);
     }
 
     let Some((texture, size)) = session.frame.as_ref() else {
         placeholder(ui, state, session, stage);
-        return stage;
+        return (stage, false);
     };
 
-    let picture = widgets::picture_rect(stage, *size);
-    ui.painter().image(
+    let (picture, panned) = place_picture(ui, session, stage, *size, response);
+    // Clipped, because at its original size it reaches past the stage.
+    ui.painter_at(stage).image(
         texture.id(),
         picture,
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         Color32::WHITE,
     );
-    picture
+    (picture, panned)
+}
+
+/// Where the picture goes, after this frame's panning.
+///
+/// While controlling, the pointer near an edge pans; the wheel and the buttons
+/// belong to the host. While only watching they are free, so the picture can
+/// be dragged and scrolled.
+fn place_picture(
+    ui: &egui::Ui,
+    session: &SessionUi,
+    stage: Rect,
+    size: [u32; 2],
+    response: &egui::Response,
+) -> (Rect, bool) {
+    let id = egui::Id::new("remu-stage-pan");
+    let ppp = ui.ctx().pixels_per_point();
+    let kept = ui.data(|d| d.get_temp::<Vec2>(id)).unwrap_or_default();
+    let before = stage_view::place(stage, size, ppp, session.view_mode, kept);
+    if session.view_mode == ViewMode::Fit || !stage_view::overflows(stage, before) {
+        return (before, false);
+    }
+
+    let by = if session.view_only {
+        let scrolled = if response.contains_pointer() {
+            ui.input(|i| i.smooth_scroll_delta())
+        } else {
+            Vec2::ZERO
+        };
+        response.drag_delta() + scrolled
+    } else if response.contains_pointer() || response.is_pointer_button_down_on() {
+        let (pointer, dt, focused) = ui.input(|i| (i.pointer.hover_pos(), i.stable_dt, i.focused));
+        pointer
+            .filter(|_| focused)
+            .map_or(Vec2::ZERO, |p| stage_view::edge_pan(stage, p, dt))
+    } else {
+        Vec2::ZERO
+    };
+
+    let pan = stage_view::clamp_pan(stage, before.size(), kept + by);
+    ui.data_mut(|d| d.insert_temp(id, pan));
+    let after = stage_view::place(stage, size, ppp, session.view_mode, pan);
+    let panned = after != before;
+    if panned {
+        ui.ctx().request_repaint();
+    }
+    (after, panned)
 }
 
 /// Shown while files are dragged over the window: what dropping them will do.
@@ -261,6 +447,7 @@ fn forward_input(
     session: &SessionUi,
     stage: Rect,
     picture: Rect,
+    panned: bool,
     response: &egui::Response,
     out: &mut Vec<Action>,
 ) {
@@ -279,7 +466,12 @@ fn forward_input(
         return;
     }
 
-    let elsewhere = ui.memory(|m| m.focused().is_some_and(|w| w != response.id));
+    // An open menu takes the keyboard, and pressing the picture gives it back
+    // from whatever button Tab had reached meanwhile.
+    let menu = egui::Popup::is_any_open(ui.ctx());
+    let pressed = response.is_pointer_button_down_on();
+    let elsewhere =
+        menu || !pressed && ui.memory(|m| m.focused().is_some_and(|w| w != response.id));
     let keyboard = keyboard_is_ours(session.panel, elsewhere);
     hold_keyboard_focus(ui, response, keyboard);
 
@@ -299,7 +491,10 @@ fn forward_input(
         owns_pointer,
         keyboard,
     };
-    let translated = forwarder.translate(frame, &events);
+    let mut translated = forwarder.translate(frame, &events);
+    if let (true, true, Some(pointer)) = (panned, owns_pointer, pointer) {
+        translated.extend(forwarder.follow(picture, pointer));
+    }
     ui.ctx().data_mut(|d| d.insert_temp(id, forwarder));
 
     // A paste the remote screen receives carries the controller's clipboard
@@ -399,7 +594,10 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
             &format!("{verb} · {}", session.remote_label()),
         );
 
-        if let Some(stats) = session.stats {
+        // The buttons matter more than the numbers when there is not room for
+        // both beside an open panel.
+        let roomy = ui.available_width() >= CONTROLS_WIDTH + 180.0;
+        if let Some(stats) = session.stats.filter(|_| roomy) {
             ui.label(
                 egui::RichText::new(format!(
                     "{:.0} fps · {} kbps · {} ms{}",
@@ -448,23 +646,16 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
             panel_toggle(ui, state, session, SidePanel::Chat, "Chat", out);
 
             if session.role_is_controller {
-                let has_frame = session.frame.is_some();
-                if widgets::ghost_button(ui, palette, "⛶", false, true)
-                    .on_hover_text("Fullscreen")
-                    .clicked()
-                {
-                    out.push(Action::ToggleFullscreen);
-                }
-                let (label, tip) = if session.recording {
-                    ("⏹ Stop", "Stop recording")
+                let (label, tip) = if state.fullscreen {
+                    ("Exit fullscreen", "Back to a window")
                 } else {
-                    ("⏺ Rec", "Record this session to a video file")
+                    ("⛶", "Fullscreen")
                 };
-                if widgets::ghost_button(ui, palette, label, session.recording, has_frame)
+                if widgets::ghost_button(ui, palette, label, false, true)
                     .on_hover_text(tip)
                     .clicked()
                 {
-                    out.push(Action::ToggleRecording);
+                    out.push(Action::ToggleFullscreen);
                 }
                 display_picker(ui, session, out);
                 if widgets::ghost_button(ui, palette, "View only", session.view_only, true)
@@ -477,6 +668,7 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
                 {
                     set_view_only(!session.view_only, out);
                 }
+                session_menus::view(ui, palette, session, out);
                 session_menus::keys(ui, palette, session, out);
             }
         });
@@ -1103,6 +1295,116 @@ mod tests {
             vec![key(egui::Key::ShiftLeft, false), press(inside, false)],
         );
         assert!(inputs(&late).is_empty(), "{late:?}");
+    }
+
+    /// A session showing a picture larger than the 900 by 600 test window.
+    fn large_picture(ctx: &egui::Context, view_only: bool) -> AppState {
+        let mut state = controller_state();
+        let texture = ctx.load_texture(
+            "test-frame",
+            egui::ColorImage::filled([4, 4], Color32::GRAY),
+            egui::TextureOptions::default(),
+        );
+        if let Some(session) = state.session.as_mut() {
+            session.view_only = view_only;
+            session.view_mode = ViewMode::Original;
+            session.frame = Some((texture, [3000, 2000]));
+        }
+        state
+    }
+
+    fn last_position(out: &[Action]) -> Option<(f32, f32)> {
+        inputs(out).iter().rev().find_map(|event| match event {
+            InputEvent::MouseMove { x, y }
+            | InputEvent::MouseDown { x, y, .. }
+            | InputEvent::MouseUp { x, y, .. } => Some((*x, *y)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn resting_on_an_edge_at_original_size_pans_and_the_hosts_cursor_follows() {
+        let ctx = egui::Context::default();
+        let state = large_picture(&ctx, false);
+        run_frame(&ctx, &state, Vec::new());
+        let right = pos2(898.0, 280.0);
+        let first = last_position(&run_frame(
+            &ctx,
+            &state,
+            vec![egui::Event::PointerMoved(right)],
+        ))
+        .expect("the move is sent");
+        let mut at = first;
+        for _ in 0..200 {
+            if let Some(moved) = last_position(&run_frame(&ctx, &state, Vec::new())) {
+                assert!(moved.0 >= at.0, "{moved:?} after {at:?}");
+                at = moved;
+            }
+        }
+        assert!(first.0 < 0.7, "{first:?}");
+        assert!(at.0 > 0.99, "the far edge is reachable: {at:?}");
+    }
+
+    #[test]
+    fn dragging_moves_the_picture_only_while_nothing_is_being_controlled() {
+        let ctx = egui::Context::default();
+        let state = large_picture(&ctx, true);
+        let (from, to) = (pos2(450.0, 280.0), pos2(350.0, 280.0));
+        run_frame(&ctx, &state, Vec::new());
+        run_frame(&ctx, &state, vec![egui::Event::PointerMoved(from)]);
+        let mut sent = run_frame(&ctx, &state, vec![press(from, true)]);
+        sent.extend(run_frame(&ctx, &state, vec![egui::Event::PointerMoved(to)]));
+        sent.extend(run_frame(&ctx, &state, vec![press(to, false)]));
+        assert!(sent.is_empty(), "{sent:?}");
+        let pan = ctx.data(|d| d.get_temp::<Vec2>(egui::Id::new("remu-stage-pan")));
+        assert_eq!(pan, Some(vec2(-100.0, 0.0)));
+    }
+
+    #[test]
+    fn fullscreen_fills_the_window_and_maps_the_pointer_to_it() {
+        let ctx = egui::Context::default();
+        let mut state = large_picture(&ctx, false);
+        state.route = crate::state::Route::Session;
+        state.fullscreen = true;
+        if let Some(session) = state.session.as_mut() {
+            session.view_mode = ViewMode::Fit;
+        }
+        assert!(state.immersive());
+        run_frame(&ctx, &state, Vec::new());
+        let at = last_position(&run_frame(
+            &ctx,
+            &state,
+            vec![egui::Event::PointerMoved(pos2(225.0, 450.0))],
+        ))
+        .expect("the move is sent");
+        // 3000 by 2000 fits 900 by 600 exactly, less the test Ui's margin.
+        assert!(
+            (at.0 - 0.25).abs() < 0.01 && (at.1 - 0.75).abs() < 0.01,
+            "{at:?}"
+        );
+    }
+
+    #[test]
+    fn the_fullscreen_toolbar_comes_for_a_resting_pointer_and_stays_while_used() {
+        let top = Some(pos2(300.0, 0.0));
+        let away = Some(pos2(300.0, 400.0));
+        let mut reveal = Reveal::entered(0.0);
+        assert!(reveal.step(1.0, 0.0, away, false), "shown on entering");
+        assert!(!reveal.step(5.0, 0.0, away, false), "then out of the way");
+        assert!(
+            !reveal.step(6.0, 0.0, top, false),
+            "not for a passing pointer"
+        );
+        assert!(!reveal.step(6.1, 0.0, away, false));
+        assert!(!reveal.step(7.0, 0.0, top, false));
+        assert!(reveal.step(7.3, 0.0, top, false));
+        reveal.bar = Rect::from_min_size(pos2(200.0, 40.0), vec2(400.0, 40.0));
+        for tenth in 0..50 {
+            let now = 8.0 + f64::from(tenth) / 10.0;
+            assert!(reveal.step(now, 0.0, Some(pos2(300.0, 60.0)), false));
+        }
+        assert!(reveal.step(14.0, 0.0, away, true), "an open menu keeps it");
+        assert!(!reveal.step(16.0, 0.0, away, false));
     }
 
     #[test]

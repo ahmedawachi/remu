@@ -7,6 +7,7 @@ pub mod lock_screen;
 pub mod mac_setup;
 pub mod runtime;
 pub mod special_keys;
+pub mod stage_view;
 pub mod state;
 pub mod store;
 pub mod theme;

@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::mac_setup::{MacSetup, Permission};
 use crate::special_keys;
+use crate::stage_view::ViewMode;
 use crate::theme::{Palette, StatusTone};
 
 /// Which screen is showing.
@@ -401,6 +402,8 @@ pub struct SessionUi {
     /// Controller side: this user is only watching, so nothing they press or
     /// type is sent.
     pub view_only: bool,
+    /// Controller side: how the remote picture is sized on the stage.
+    pub view_mode: ViewMode,
     /// Both data channels are up, so chat and files can be sent. The session
     /// screen opens before this, while the link is still negotiating.
     pub channels_open: bool,
@@ -427,6 +430,7 @@ impl SessionUi {
             permissions: HostPermissions::default(),
             host_os: None,
             view_only: false,
+            view_mode: ViewMode::default(),
             channels_open: false,
             recording: false,
             frame: None,
@@ -571,6 +575,7 @@ impl std::fmt::Debug for SessionUi {
             .field("permissions", &self.permissions)
             .field("host_os", &self.host_os)
             .field("view_only", &self.view_only)
+            .field("view_mode", &self.view_mode)
             .field("channels_open", &self.channels_open)
             .field("recording", &self.recording)
             .field("frame", &self.frame.as_ref().map(|(_, size)| *size))
@@ -621,6 +626,8 @@ pub struct AppState {
     pub toasts: Vec<Toast>,
     pub incoming: Option<IncomingRequest>,
     pub session: Option<SessionUi>,
+    /// The window fills the screen, whoever asked for that.
+    pub fullscreen: bool,
     pub connect_id: String,
     pub connect_password: String,
     pub new_contact_id: String,
@@ -647,6 +654,7 @@ impl Default for AppState {
             toasts: Vec::new(),
             incoming: None,
             session: None,
+            fullscreen: false,
             connect_id: String::new(),
             connect_password: String::new(),
             new_contact_id: String::new(),
@@ -661,6 +669,14 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// Whether the remote picture gets the whole window, without the sidebar
+    /// and the bars. Only for a controller: the host's side has no picture.
+    pub fn immersive(&self) -> bool {
+        self.fullscreen
+            && self.route == Route::Session
+            && self.session.as_ref().is_some_and(|s| s.role_is_controller)
+    }
+
     /// Toasts that have not yet timed out, oldest first.
     pub fn live_toasts(&self, now: Instant) -> impl Iterator<Item = &Toast> {
         self.toasts.iter().filter(move |t| !t.is_expired(now))
@@ -760,6 +776,7 @@ pub enum Action {
     /// Only watch, or control again. The view pushes a release of everything
     /// held ahead of it.
     SetViewOnly(bool),
+    SetViewMode(ViewMode),
     /// Something from the Keys menu. See [`crate::special_keys`].
     SendSpecialKey(special_keys::Send),
     /// A text field changed. See the module docs for why this is an action.

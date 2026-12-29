@@ -83,6 +83,10 @@ pub struct DeskApp {
     /// When the first frame was drawn, which the launch chain waits on so the
     /// card is on screen before System Settings comes up in front of it.
     first_frame_at: Option<Instant>,
+    /// The window was made fullscreen from the session toolbar, so it goes
+    /// back when the session does. One the user filled the screen with
+    /// themselves is left alone.
+    fullscreen_for_session: bool,
 }
 
 impl DeskApp {
@@ -131,6 +135,7 @@ impl DeskApp {
             focused: true,
             permissions_read_at: Instant::now(),
             first_frame_at: None,
+            fullscreen_for_session: false,
         };
         // Read once up front. Neither probe prompts, and without this the
         // setup card could not know whether to show on the first frame.
@@ -467,8 +472,9 @@ impl DeskApp {
                 }
             }
             Action::ToggleFullscreen => {
-                let now = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!now));
+                let on = !self.state.fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+                self.fullscreen_for_session = on;
             }
             Action::SetPanel(panel) => {
                 if let Some(session) = self.state.session.as_mut() {
@@ -537,6 +543,11 @@ impl DeskApp {
                         .is_some_and(SessionUi::input_reaches_host);
                 if goes {
                     self.engine.send(Command::RemoteInput(event));
+                }
+            }
+            Action::SetViewMode(mode) => {
+                if let Some(session) = self.state.session.as_mut() {
+                    session.view_mode = mode;
                 }
             }
             Action::SetViewOnly(on) => {
@@ -729,6 +740,48 @@ impl DeskApp {
         }
         self.relaunch(ctx, target);
     }
+    /// The sidebar and the two bars around every screen.
+    fn chrome(&self, ui: &mut egui::Ui, out: &mut Vec<Action>) {
+        let p = self.state.palette;
+        // Sidebar spans the full height so the macOS traffic lights sit over it
+        // rather than over a light strip of their own, matching the predecessor.
+        egui::Panel::left("sidebar")
+            .exact_size(SIDEBAR_WIDTH)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_surface)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .inner_margin(Margin {
+                        left: space::MD as i8,
+                        right: space::MD as i8,
+                        top: (space::MD + TITLEBAR_INSET) as i8,
+                        bottom: space::MD as i8,
+                    }),
+            )
+            .show(ui, |ui| views::sidebar::show(ui, &self.state, out));
+
+        egui::Panel::top("topbar")
+            .exact_size(TOPBAR_HEIGHT)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(p.bg_surface).inner_margin(Margin {
+                left: space::LG as i8,
+                right: space::LG as i8,
+                top: space::SM as i8,
+                bottom: space::SM as i8,
+            }))
+            .show(ui, |ui| views::topbar::show(ui, &self.state, out));
+
+        egui::Panel::bottom("statusbar")
+            .exact_size(STATUSBAR_HEIGHT)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg_surface)
+                    .inner_margin(Margin::symmetric(space::LG as i8, space::XS as i8)),
+            )
+            .show(ui, |ui| views::statusbar::show(ui, &self.state, out));
+    }
 }
 
 impl eframe::App for DeskApp {
@@ -759,6 +812,12 @@ impl eframe::App for DeskApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
+        self.state.fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.fullscreen_for_session && self.state.session.is_none() {
+            self.fullscreen_for_session = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+
         let focused = ctx.input(|i| i.focused);
         let missing = mac_setup::anything_missing(&self.state.permissions);
         let due = missing && self.permissions_read_at.elapsed() >= PERMISSION_RECHECK;
@@ -787,44 +846,10 @@ impl eframe::App for DeskApp {
 
         let mut out: Vec<Action> = Vec::new();
 
-        // Sidebar spans the full height so the macOS traffic lights sit over it
-        // rather than over a light strip of their own, matching the predecessor.
-        egui::Panel::left("sidebar")
-            .exact_size(SIDEBAR_WIDTH)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_surface)
-                    .stroke(egui::Stroke::new(1.0, p.border))
-                    .inner_margin(Margin {
-                        left: space::MD as i8,
-                        right: space::MD as i8,
-                        top: (space::MD + TITLEBAR_INSET) as i8,
-                        bottom: space::MD as i8,
-                    }),
-            )
-            .show(ui, |ui| views::sidebar::show(ui, &self.state, &mut out));
-
-        egui::Panel::top("topbar")
-            .exact_size(TOPBAR_HEIGHT)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(p.bg_surface).inner_margin(Margin {
-                left: space::LG as i8,
-                right: space::LG as i8,
-                top: space::SM as i8,
-                bottom: space::SM as i8,
-            }))
-            .show(ui, |ui| views::topbar::show(ui, &self.state, &mut out));
-
-        egui::Panel::bottom("statusbar")
-            .exact_size(STATUSBAR_HEIGHT)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_surface)
-                    .inner_margin(Margin::symmetric(space::LG as i8, space::XS as i8)),
-            )
-            .show(ui, |ui| views::statusbar::show(ui, &self.state, &mut out));
+        let immersive = self.state.immersive();
+        if !immersive {
+            self.chrome(ui, &mut out);
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -832,7 +857,9 @@ impl eframe::App for DeskApp {
                     .fill(p.bg_base)
                     // The session view fills its area edge to edge; every other
                     // screen is a document and wants breathing room.
-                    .inner_margin(if self.state.route == Route::Session {
+                    .inner_margin(if immersive {
+                        Margin::ZERO
+                    } else if self.state.route == Route::Session {
                         Margin::same(space::SM as i8)
                     } else {
                         Margin::symmetric(space::XL as i8, space::LG as i8)

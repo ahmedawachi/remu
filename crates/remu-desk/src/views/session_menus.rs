@@ -1,6 +1,7 @@
 //! The menus on the session toolbar.
 
 use crate::special_keys;
+use crate::stage_view::ViewMode;
 use crate::state::{Action, SessionUi};
 use crate::theme::Palette;
 use crate::widgets;
@@ -50,6 +51,47 @@ pub fn keys(ui: &mut egui::Ui, palette: &Palette, session: &SessionUi, out: &mut
     });
 }
 
+/// How the remote picture is shown.
+pub fn view(ui: &mut egui::Ui, palette: &Palette, session: &SessionUi, out: &mut Vec<Action>) {
+    let button = widgets::ghost_button(ui, palette, "View", false, true)
+        .on_hover_text("How the other screen is shown here");
+    egui::Popup::menu(&button).show(|ui| {
+        ui.set_min_width(MENU_WIDTH);
+        for (mode, label, about) in [
+            (
+                ViewMode::Fit,
+                "Fit to window",
+                "The whole screen, as large as fits",
+            ),
+            (
+                ViewMode::Original,
+                "Original size",
+                "One pixel of the picture per pixel of this screen.\n\
+                 Move the pointer to an edge to see the rest;\n\
+                 while only viewing, drag or scroll.",
+            ),
+        ] {
+            let chosen = session.view_mode == mode;
+            if ui
+                .add(egui::Button::selectable(chosen, label))
+                .on_hover_text(about)
+                .clicked()
+                && !chosen
+            {
+                out.push(Action::SetViewMode(mode));
+            }
+        }
+        ui.separator();
+        if ui
+            .button("Fullscreen")
+            .on_hover_text("Rest the pointer on the top edge for the toolbar")
+            .clicked()
+        {
+            out.push(Action::ToggleFullscreen);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +118,21 @@ mod tests {
                 },
                 (session, Vec::new()),
             )
+    }
+
+    #[test]
+    fn the_view_menu_changes_the_size_and_choosing_the_current_one_does_nothing() {
+        let mut harness = harness(view, controlling(None));
+        for label in ["Fit to window", "Original size"] {
+            harness.get_by_label("View").click();
+            harness.run();
+            harness.get_by_label(label).click();
+            harness.run();
+        }
+        assert_eq!(
+            harness.state().1,
+            vec![Action::SetViewMode(ViewMode::Original)]
+        );
     }
 
     #[test]
