@@ -601,6 +601,14 @@ fn session() {
     ]);
 }
 
+/// Wide enough for every word on the toolbar, and not for that beside the
+/// window's own buttons.
+#[test]
+fn session_in_a_window_the_toolbar_just_fits() {
+    let mut harness = window(egui::vec2(1000.0, 760.0), controlling());
+    harness.snapshot("session_1000");
+}
+
 /// The toolbar is away, and what must not be missed is on the handle.
 #[test]
 fn session_with_the_toolbar_away() {

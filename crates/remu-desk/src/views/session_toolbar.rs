@@ -47,6 +47,9 @@ const LINGER: f64 = 0.6;
 /// it out.
 const DWELL: f64 = 0.12;
 const EDGE: f32 = 6.0;
+/// How far the close, minimise and zoom buttons reach into a macOS window
+/// from its left edge, with room to miss them.
+const LIGHTS: f32 = 84.0;
 
 /// When the toolbar is down.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -161,16 +164,16 @@ pub(super) fn show(
     let p = &Palette::DARK;
     let ctx = ui.ctx();
     let bar = Bar::fit(ctx, p, session, stage.width());
+    // Snapped, or every glyph on it is blurred over two pixels.
+    let left = (stage.center().x - bar.width / 2.0).round();
     let mac = state.platform == "macos";
     let top = match (mac, state.fullscreen) {
         // macOS slides its menu bar over the window for a pointer at the top.
         (true, true) => 44.0,
-        // Clear of the window's own buttons.
-        (true, false) if bar.squeeze > Squeeze::None => 32.0,
+        // Below the window's own buttons where it would lie under them.
+        (true, false) if left < window.left() + LIGHTS => 32.0,
         _ => 0.0,
     };
-    // Snapped, or every glyph on it is blurred over two pixels.
-    let left = (stage.center().x - bar.width / 2.0).round();
     let size = vec2(bar.width, bar.height());
 
     let menu = egui::Popup::is_any_open(ctx);
@@ -1370,6 +1373,40 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn the_toolbar_never_lies_under_the_buttons_of_a_mac_window() {
+        let buttons = Rect::from_min_size(Pos2::ZERO, vec2(80.0, 28.0));
+        for panel in [SidePanel::None, SidePanel::Files] {
+            for width in (640..=1700).step_by(20) {
+                let mut state = controlling(|s| {
+                    *s = SessionUi {
+                        pinned: true,
+                        channels_open: true,
+                        remote_alias: Some("Accounts department, second floor".into()),
+                        panel,
+                        ..with_displays()
+                    };
+                });
+                state.platform = "macos".into();
+                let session = SessionUi::new(state.session.as_ref().unwrap().remote, true);
+                click_in(vec2(width as f32, 700.0), state, session::show, |h| {
+                    // The harness draws inside a margin; what counts is where
+                    // the bar is in its window.
+                    let window = h.ctx.content_rect();
+                    let reveal = Reveal::load(&h.ctx, &session);
+                    assert!(reveal.bar.is_positive(), "it was drawn");
+                    assert!(
+                        !reveal
+                            .bar
+                            .intersects(buttons.translate(window.min.to_vec2())),
+                        "{width} wide: {:?}",
+                        reveal.bar
+                    );
+                });
+            }
+        }
     }
 
     const TOP: f32 = 0.0;
