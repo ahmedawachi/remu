@@ -32,7 +32,7 @@ use remu_proto::{
 };
 use remu_session::peer::{ConnState, IceConfig, PeerSession, Role, SessionEvent};
 use remu_session::transfer::{FileReceiver, FileSender};
-use remu_session::{RelayClient, RelayEvent, SessionError};
+use remu_session::{DialError, RelayClient, RelayEvent, SessionError};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -663,6 +663,9 @@ async fn drive(
     let mut relay_events = relay.events();
     // A relay reconnect asked for while a session was up, done once it ends.
     let mut relay_reconnect_pending = false;
+    // The last dial failure toasted, so a relay that stays down is announced
+    // once rather than on every retry. Cleared when the relay welcomes us.
+    let mut relay_problem: Option<DialError> = None;
     // The app's one clipboard owner; see `ClipboardWorker` for why it outlives
     // every session.
     let clipboard = ClipboardWorker::spawn();
@@ -846,8 +849,16 @@ async fn drive(
                 match event {
                     RelayEvent::Connected => ui.send(Update::Link(LinkStatus::Connecting)),
                     RelayEvent::Welcome { peer_id } => {
+                        relay_problem = None;
                         ui.send(Update::MyId(peer_id));
                         ui.send(Update::Link(LinkStatus::Ready));
+                    }
+                    RelayEvent::Unreachable(err) => {
+                        let sentence = err.to_string();
+                        ui.send(Update::Link(LinkStatus::Failed(sentence.clone())));
+                        if is_new_relay_problem(&mut relay_problem, err) {
+                            ui.toast(true, sentence);
+                        }
                     }
                     RelayEvent::Disconnected { reason } => {
                         ui.send(Update::Link(LinkStatus::Failed(reason)));
@@ -1030,6 +1041,17 @@ async fn send_copied_text(
         Ok(()) => active.clipboard_guard.synced(&text),
         Err(err) => tracing::debug!(%err, "could not send clipboard text"),
     }
+}
+
+/// Whether a failed relay dial deserves a toast: only when it is not the
+/// problem already announced. The status line shows every attempt; a toast per
+/// retry would bury everything else under one unchanging message.
+fn is_new_relay_problem(last: &mut Option<DialError>, err: DialError) -> bool {
+    if last.as_ref() == Some(&err) {
+        return false;
+    }
+    *last = Some(err);
+    true
 }
 
 fn connect_relay(settings: &Settings, ui: &Emitter) -> RelayClient {
@@ -2638,6 +2660,26 @@ mod tests {
         }
         row.phase = TransferPhase::Active;
         assert_eq!(Update::Transfer(row).shed(), Some(Shed::Progress));
+    }
+
+    #[test]
+    fn a_relay_that_stays_down_is_announced_once_and_a_new_problem_again() {
+        let refused = DialError::Refused {
+            host: "relay.example.com".into(),
+            port: 443,
+        };
+        let mut last = None;
+        assert!(is_new_relay_problem(&mut last, refused.clone()));
+        assert!(!is_new_relay_problem(&mut last, refused.clone()));
+        assert!(!is_new_relay_problem(&mut last, refused.clone()));
+        let expired = DialError::ExpiredCertificate {
+            host: "relay.example.com".into(),
+        };
+        assert!(is_new_relay_problem(&mut last, expired));
+        assert!(
+            is_new_relay_problem(&mut last, refused),
+            "going back to an earlier problem is news again"
+        );
     }
 
     #[test]

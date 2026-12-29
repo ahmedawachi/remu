@@ -18,7 +18,7 @@ pub use error::SessionError;
 pub use peer::{
     event_channel, ConnState, IceConfig, PeerSession, Role, SessionEvent, EVENT_CHANNEL_CAPACITY,
 };
-pub use relay::{RelayClient, RelayEvent};
+pub use relay::{RelayClient, RelayEvent, RelayOptions, WELCOME_TIMEOUT};
 pub use transfer::{
     BulkSink, CancelToken, FileReceiver, FileSender, TransferProgress, TransferState,
 };
