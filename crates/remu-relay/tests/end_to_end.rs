@@ -27,7 +27,7 @@ use remu_proto::{
     ClientToServer, ErrorCode, IceCandidate, PeerId, RejectReason, SdpKind, ServerToClient,
     SessionDescription, SessionId, MAX_SIGNALING_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
-use remu_relay::{Relay, RelayConfig, RelayHandle};
+use remu_relay::{IceConfig, Relay, RelayConfig, RelayHandle, DEFAULT_TURN_TTL_SECS};
 
 /// Long enough that a loaded CI box does not trip it, short enough that a
 /// genuinely missing message fails the run rather than hanging it.
@@ -222,11 +222,11 @@ impl Client {
         }
     }
 
-    /// Sends `register` and asserts the relay welcomed it, returning the
-    /// allocated ID.
+    /// Sends `register` and asserts the relay welcomed it and then offered
+    /// ICE servers, returning the allocated ID.
     async fn register(&mut self, msg: ClientToServer) -> PeerId {
         self.send(&msg).await;
-        match self.recv().await {
+        let id = match self.recv().await {
             ServerToClient::Welcome {
                 peer_id, protocol, ..
             } => {
@@ -234,7 +234,12 @@ impl Client {
                 peer_id
             }
             other => panic!("expected a welcome, got {other:?}"),
+        };
+        match self.recv().await {
+            ServerToClient::IceServers { .. } => {}
+            other => panic!("expected ice-servers straight after the welcome, got {other:?}"),
         }
+        id
     }
 
     /// Reads until the relay hangs up, collecting anything it said first.
@@ -303,6 +308,8 @@ async fn two_clients_are_welcomed_with_distinct_nine_digit_ids() {
     let mut ids = Vec::new();
     for client in [&mut first, &mut second] {
         let welcome = client.recv_json().await;
+        let offer = client.recv_json().await;
+        assert_eq!(offer["type"], "ice-servers", "{offer}");
         assert_eq!(welcome["type"], "welcome");
         assert_eq!(welcome["protocol"], PROTOCOL_VERSION);
         assert!(
@@ -1150,4 +1157,145 @@ async fn a_trusted_proxy_that_does_not_name_the_client_is_refused_with_400() {
             Ok(_) => panic!("the upgrade must be refused, not bucketed as the proxy"),
         }
     }
+}
+
+/// A TURN secret in a file of its own, removed with the guard.
+struct SecretFile {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl SecretFile {
+    fn new(name: &str, secret: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("remu-relay-e2e-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("turn.secret");
+        std::fs::write(&path, format!("{secret}\n")).expect("write the secret");
+        Self { dir, path }
+    }
+}
+
+impl Drop for SecretFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const TURN_SECRET: &str = "pS3kQ0r7m2Vb1xYc9dLzT4wN8hJf6aGe5uKiOlRqWsE";
+
+fn with_turn(secret: &SecretFile) -> RelayConfig {
+    RelayConfig {
+        ice: IceConfig::build(
+            vec!["stun:remu.guardyn.dev:3478".into()],
+            vec!["turn:remu.guardyn.dev:3478".into()],
+            Some(&secret.path),
+            DEFAULT_TURN_TTL_SECS,
+        )
+        .expect("a valid TURN configuration"),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_registered_desk_is_offered_stun_and_a_turn_credential_coturn_accepts() {
+    let secret = SecretFile::new("offer", TURN_SECRET);
+    let relay = TestRelay::start_with(with_turn(&secret)).await;
+    let mut client = relay.client().await;
+    client
+        .send(&ClientToServer::Register {
+            protocol: PROTOCOL_VERSION,
+            preferred_id: Some(peer(123_456_789)),
+            alias: None,
+            token: None,
+        })
+        .await;
+    assert!(matches!(
+        client.recv().await,
+        ServerToClient::Welcome { .. }
+    ));
+
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_secs();
+    let offer = client.recv_json().await;
+    assert_eq!(offer["type"], "ice-servers");
+    assert_eq!(offer["stun"][0], "stun:remu.guardyn.dev:3478");
+    assert_eq!(offer["ttlSeconds"], DEFAULT_TURN_TTL_SECS);
+    let turn = &offer["turn"][0];
+    assert_eq!(turn["urls"][0], "turn:remu.guardyn.dev:3478");
+
+    let username = turn["username"].as_str().expect("a username");
+    let (expiry, label) = username.split_once(':').expect("<expiry>:<label>");
+    let expiry: u64 = expiry.parse().expect("a unix time");
+    let ttl = u64::from(DEFAULT_TURN_TTL_SECS);
+    assert!(
+        (before + ttl - 5..=before + ttl + 5).contains(&expiry),
+        "expiry {expiry} is not {ttl} s from {before}"
+    );
+    assert!(
+        !label.contains("123456789"),
+        "the desk ID must not be in the username"
+    );
+
+    // What coturn does with `use-auth-secret`: recompute and compare.
+    let expected = remu_relay::TurnSecret::from_file(&secret.path)
+        .expect("the same secret")
+        .mint(label, expiry - ttl, DEFAULT_TURN_TTL_SECS);
+    assert_eq!(turn["credential"], expected.1);
+}
+
+#[tokio::test]
+async fn a_registered_desk_can_ask_for_fresh_ice_servers_and_a_stranger_cannot() {
+    let secret = SecretFile::new("request", TURN_SECRET);
+    let relay = TestRelay::start_with(with_turn(&secret)).await;
+
+    let mut stranger = relay.client().await;
+    stranger.send(&ClientToServer::IceServers).await;
+    match stranger.recv().await {
+        ServerToClient::Error { code, .. } => assert_eq!(code, ErrorCode::NotRegistered),
+        other => panic!("credentials must go only to a registered desk, got {other:?}"),
+    }
+
+    let (mut desk, _) = relay.registered(None, None).await;
+    desk.send(&ClientToServer::IceServers).await;
+    match desk.recv().await {
+        ServerToClient::IceServers {
+            stun,
+            turn,
+            ttl_seconds,
+        } => {
+            assert_eq!(stun.len(), 1);
+            assert_eq!(turn.len(), 1);
+            assert_eq!(ttl_seconds, DEFAULT_TURN_TTL_SECS);
+        }
+        other => panic!("expected ice-servers, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_relay_with_no_ice_servers_says_so_with_empty_lists() {
+    let relay = TestRelay::start().await;
+    let mut client = relay.client().await;
+    client
+        .send(&ClientToServer::Register {
+            protocol: PROTOCOL_VERSION,
+            preferred_id: None,
+            alias: None,
+            token: None,
+        })
+        .await;
+    assert!(matches!(
+        client.recv().await,
+        ServerToClient::Welcome { .. }
+    ));
+    assert_eq!(
+        client.recv().await,
+        ServerToClient::IceServers {
+            stun: Vec::new(),
+            turn: Vec::new(),
+            ttl_seconds: 0
+        }
+    );
 }

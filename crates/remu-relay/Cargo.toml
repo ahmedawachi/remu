@@ -24,6 +24,12 @@ parking_lot = { workspace = true }
 rand = { workspace = true }
 anyhow = { workspace = true }
 subtle = { workspace = true }
+hmac = { workspace = true }
+hex = { workspace = true }
+# coturn's REST credentials are HMAC-SHA1 in standard base64; both pure Rust,
+# so the static musl build is unaffected.
+sha1 = "0.10"
+base64 = "0.22"
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }

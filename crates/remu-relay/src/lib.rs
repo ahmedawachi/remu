@@ -32,8 +32,13 @@ mod net;
 mod rate;
 mod registry;
 mod server;
+mod turn;
 
 pub use config::{sanitize_alias, RelayConfig, MAX_ALIAS_CHARS};
 pub use error::RelayError;
 pub use net::primary_lan_ipv4;
 pub use server::{shutdown_signal, Relay, RelayHandle};
+pub use turn::{
+    IceConfig, IceConfigError, Turn, TurnSecret, DEFAULT_TURN_TTL_SECS, MIN_TURN_SECRET_BYTES,
+    TURN_TTL_RANGE,
+};

@@ -23,6 +23,7 @@ use crate::client_addr::ClientAddr;
 use crate::config::sanitize_alias;
 use crate::registry::{ConnId, DeliveryError, IdUnavailable, Outbound, PeerHandle};
 use crate::server::Shared;
+use crate::turn::unix_now;
 
 /// How long the writer gets to flush a final error or `bye` after the read
 /// side has gone. Short: the socket is already closing, and nothing here is
@@ -299,17 +300,10 @@ fn handle(ctx: &Conn, me: &mut Option<Identity>, msg: ClientToServer) -> Control
 
     match &msg {
         ClientToServer::Ping => return push(ctx, ServerToClient::Pong),
-        // This relay has no ICE servers to offer yet; saying so with empty
-        // lists lets the desk tell "none" from "not answered".
+        // Minting is one HMAC and keeps no state, so a request rides on the
+        // ordinary message budget like anything else.
         ClientToServer::IceServers => {
-            return push(
-                ctx,
-                ServerToClient::IceServers {
-                    stun: Vec::new(),
-                    turn: Vec::new(),
-                    ttl_seconds: 0,
-                },
-            )
+            return push(ctx, ctx.state.config.ice.offer(identity.id, unix_now()))
         }
         ClientToServer::Lookup { peer_id } => {
             let found = ctx.state.registry.lookup(*peer_id);
@@ -462,7 +456,10 @@ fn register(
             protocol: PROTOCOL_VERSION,
             server: remu_proto::server_banner(),
         },
-    )
+    )?;
+    // Unasked, so a desk has servers before its first session; empty lists
+    // when none are configured, so it can tell "none" from "not yet".
+    push(ctx, ctx.state.config.ice.offer(id, unix_now()))
 }
 
 /// Rewrites a client's routed message into what its destination receives:

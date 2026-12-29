@@ -212,6 +212,10 @@ Every flag has an environment variable, so a systemd unit or container needs no 
 | `--port` | `REMU_RELAY_PORT` | `8765` | Port |
 | `--token` | `REMU_RELAY_TOKEN` | *unset* | Shared secret required to register |
 | `--trusted-proxy` | `REMU_RELAY_TRUSTED_PROXIES` | *unset* | Reverse proxy whose `X-Forwarded-For` is believed; repeat, or comma-separate the variable. Limits and logs then key on the real client, and a request from the proxy without the header is refused |
+| `--stun-url` | `REMU_RELAY_STUN_URLS` | *unset* | STUN server offered to every desk, as given; repeat, or comma-separate |
+| `--turn-url` | `REMU_RELAY_TURN_URLS` | *unset* | TURN server (`turn:`, UDP) offered with a short-lived credential; needs the secret file |
+| `--turn-secret-file` | `REMU_RELAY_TURN_SECRET_FILE` | *unset* | First line is the secret shared with coturn (`use-auth-secret`, `static-auth-secret`); read once at start, never logged |
+| `--turn-ttl-secs` | `REMU_RELAY_TURN_TTL_SECS` | `43200` | How long a minted credential is good for new allocations (600 to 86400) |
 | `--register-rate` | `REMU_RELAY_REGISTER_RATE` | `30` | Registrations per IP per minute; `0` disables |
 | `--register-burst` | `REMU_RELAY_REGISTER_BURST` | `10` | Per-IP burst |
 | `--message-rate` | `REMU_RELAY_MESSAGE_RATE` | `50` | Messages per IP per second; `0` disables |

@@ -3,11 +3,15 @@
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
-use remu_relay::{primary_lan_ipv4, shutdown_signal, Relay, RelayConfig};
+use remu_relay::{
+    primary_lan_ipv4, shutdown_signal, IceConfig, IceConfigError, Relay, RelayConfig,
+    DEFAULT_TURN_TTL_SECS,
+};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -41,6 +45,35 @@ struct Cli {
         value_name = "IP"
     )]
     trusted_proxies: Vec<IpAddr>,
+
+    /// STUN server offered to desks, as given; repeat, or comma-separate the
+    /// variable, for more than one.
+    #[arg(
+        long = "stun-url",
+        env = "REMU_RELAY_STUN_URLS",
+        value_delimiter = ',',
+        value_name = "URL"
+    )]
+    stun_urls: Vec<String>,
+
+    /// TURN server offered to desks with a short-lived credential; must be
+    /// `turn:` over UDP. Needs --turn-secret-file.
+    #[arg(
+        long = "turn-url",
+        env = "REMU_RELAY_TURN_URLS",
+        value_delimiter = ',',
+        value_name = "URL"
+    )]
+    turn_urls: Vec<String>,
+
+    /// File whose first line is the secret shared with the TURN server
+    /// (coturn's `static-auth-secret`). Read once at start-up.
+    #[arg(long, env = "REMU_RELAY_TURN_SECRET_FILE", value_name = "PATH")]
+    turn_secret_file: Option<PathBuf>,
+
+    /// Seconds a minted TURN credential stays good for new allocations.
+    #[arg(long, env = "REMU_RELAY_TURN_TTL_SECS", default_value_t = DEFAULT_TURN_TTL_SECS)]
+    turn_ttl_secs: u32,
 
     /// Sustained registrations allowed per source address, per minute. 0
     /// disables the limit.
@@ -80,8 +113,14 @@ struct Cli {
 }
 
 impl Cli {
-    fn into_config(self) -> RelayConfig {
-        RelayConfig {
+    fn into_config(self) -> Result<RelayConfig, IceConfigError> {
+        let ice = IceConfig::build(
+            self.stun_urls,
+            self.turn_urls,
+            self.turn_secret_file.as_deref(),
+            self.turn_ttl_secs,
+        )?;
+        Ok(RelayConfig {
             host: self.host,
             port: self.port,
             token: self.token,
@@ -93,7 +132,8 @@ impl Cli {
             heartbeat: Duration::from_secs(self.heartbeat_secs),
             pong_timeout: Duration::from_secs(self.pong_timeout_secs),
             send_queue_depth: self.send_queue,
-        }
+            ice,
+        })
     }
 }
 
@@ -108,7 +148,17 @@ async fn main() -> anyhow::Result<()> {
 
     let guarded = cli.token.is_some();
     let behind_proxy = !cli.trusted_proxies.is_empty();
-    let config = cli.into_config();
+    let config = match cli.into_config() {
+        Ok(config) => config,
+        Err(err) => {
+            // Exit 2, as clap does for a bad flag: the configuration needs
+            // fixing, and restarting will not help.
+            eprintln!("remu-relay: {err}");
+            std::process::exit(2);
+        }
+    };
+    let stun = config.ice.stun_urls.len();
+    let turn = config.ice.has_turn();
     let relay = Relay::bind(config).await?;
     let addr = relay.local_addr();
 
@@ -116,6 +166,8 @@ async fn main() -> anyhow::Result<()> {
         %addr,
         token_required = guarded,
         trusted_proxies = behind_proxy,
+        stun_servers = stun,
+        turn,
         "remu-relay listening"
     );
     info!("  local:   ws://localhost:{}", addr.port());
@@ -137,9 +189,81 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+
+    /// Clap reads the environment, and the process has one environment, so
+    /// every test here holds this while it parses.
+    static ENV: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    const RELAY_ENV: [&str; 8] = [
+        "REMU_RELAY_HOST",
+        "REMU_RELAY_PORT",
+        "REMU_RELAY_TRUSTED_PROXIES",
+        "REMU_RELAY_LOG_LEVEL",
+        "REMU_RELAY_STUN_URLS",
+        "REMU_RELAY_TURN_URLS",
+        "REMU_RELAY_TURN_SECRET_FILE",
+        "REMU_RELAY_TURN_TTL_SECS",
+    ];
+
+    #[test]
+    fn the_environment_file_the_public_server_renders_configures_the_relay() {
+        let _env = ENV.lock();
+        let dir = std::env::temp_dir().join(format!("remu-relay-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("turn.secret");
+        std::fs::File::create(&secret)
+            .unwrap()
+            .write_all(b"pS3kQ0r7m2Vb1xYc9dLzT4wN8hJf6aGe5uKiOlRqWsE")
+            .unwrap();
+
+        // Exactly what /etc/remu/relay.env holds on remu.guardyn.dev.
+        let rendered = [
+            ("REMU_RELAY_HOST", "127.0.0.1"),
+            ("REMU_RELAY_PORT", "8797"),
+            ("REMU_RELAY_TRUSTED_PROXIES", "127.0.0.1"),
+            ("REMU_RELAY_LOG_LEVEL", "info"),
+            ("REMU_RELAY_STUN_URLS", "stun:remu.guardyn.dev:3478"),
+            ("REMU_RELAY_TURN_URLS", "turn:remu.guardyn.dev:3478"),
+        ];
+        for (name, value) in rendered {
+            std::env::set_var(name, value);
+        }
+        std::env::set_var("REMU_RELAY_TURN_SECRET_FILE", &secret);
+
+        let parsed = Cli::try_parse_from(["remu-relay"]);
+        for name in RELAY_ENV {
+            std::env::remove_var(name);
+        }
+        let config = parsed.unwrap().into_config().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(config.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(config.port, 8797);
+        assert_eq!(
+            config.trusted_proxies,
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+        assert_eq!(config.ice.stun_urls, vec!["stun:remu.guardyn.dev:3478"]);
+        let turn = config.ice.turn.expect("TURN is configured");
+        assert_eq!(turn.urls, vec!["turn:remu.guardyn.dev:3478"]);
+        assert_eq!(turn.ttl_seconds, DEFAULT_TURN_TTL_SECS);
+    }
+
+    #[test]
+    fn a_turn_url_without_a_secret_file_is_refused_at_start_up() {
+        let _env = ENV.lock();
+        let cli =
+            Cli::try_parse_from(["remu-relay", "--turn-url", "turn:relay.example:3478"]).unwrap();
+        assert!(matches!(
+            cli.into_config(),
+            Err(IceConfigError::TurnWithoutSecret)
+        ));
+    }
 
     #[test]
     fn trusted_proxies_are_taken_from_repeated_flags() {
+        let _env = ENV.lock();
         let cli = Cli::try_parse_from([
             "remu-relay",
             "--trusted-proxy",
@@ -159,6 +283,7 @@ mod tests {
 
     #[test]
     fn a_trusted_proxy_that_is_not_an_ip_address_is_a_usage_error() {
+        let _env = ENV.lock();
         let err = Cli::try_parse_from(["remu-relay", "--trusted-proxy", "proxy.local"])
             .expect_err("a host name must be refused");
         // Usage errors exit 2, which is what a supervisor reads as "fix the config".

@@ -3,6 +3,8 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
+use crate::turn::IceConfig;
+
 /// The longest alias the relay will store and echo back.
 ///
 /// The alias is attacker-controlled and ends up in another peer's UI, so it is
@@ -25,6 +27,8 @@ pub struct RelayConfig {
     /// Reverse proxies whose `X-Forwarded-For` is believed. Empty means the
     /// TCP peer is the client and the header is ignored, whoever sends it.
     pub trusted_proxies: Vec<IpAddr>,
+    /// STUN and TURN servers offered to every registered desk.
+    pub ice: IceConfig,
     /// Sustained registrations allowed per source IP, per minute. Zero
     /// disables the limiter.
     pub registrations_per_minute: f64,
@@ -53,6 +57,7 @@ impl Default for RelayConfig {
             port: 8765,
             token: None,
             trusted_proxies: Vec::new(),
+            ice: IceConfig::default(),
             registrations_per_minute: 30.0,
             registration_burst: 10,
             messages_per_second: 50.0,
