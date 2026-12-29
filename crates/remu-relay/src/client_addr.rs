@@ -56,6 +56,27 @@ impl LimitKey {
     }
 }
 
+impl LimitKey {
+    /// The key a limit on lasting things is counted under: the whole IPv6 /48
+    /// rather than the /64, because what is handed out stays handed out and a
+    /// /48 has 65536 /64s to ask from.
+    pub fn site(self) -> Self {
+        match self {
+            LimitKey::V4(_) => self,
+            LimitKey::V6Prefix64(prefix) => LimitKey::V6Prefix64(prefix & !0xffff),
+        }
+    }
+
+    /// The IPv6 /40 around this key, for a looser limit of its own: whoever has
+    /// one has 256 /48s, each of which would otherwise count as a stranger.
+    pub fn region(self) -> Option<Self> {
+        match self {
+            LimitKey::V4(_) => None,
+            LimitKey::V6Prefix64(prefix) => Some(LimitKey::V6Prefix64(prefix & !0xff_ffff)),
+        }
+    }
+}
+
 impl ClientAddr {
     pub fn direct(ip: IpAddr) -> Self {
         let ip = ip.to_canonical();

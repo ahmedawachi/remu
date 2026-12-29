@@ -4,6 +4,8 @@
 //! older build still loads: a missing key takes the default rather than failing
 //! the whole parse and silently resetting someone's address book.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::peer::PeerId;
@@ -27,7 +29,7 @@ pub enum AcceptPolicy {
     #[default]
     Prompt,
     /// Accept without a prompt when the controller proves the unattended
-    /// password; still prompt when it does not.
+    /// password; prompt when it offers none. A wrong one is refused.
     PasswordOrPrompt,
     /// Accept anything. Only sensible on a machine meant to be openly reachable.
     Always,
@@ -122,6 +124,15 @@ pub struct Settings {
     pub start_minimized: bool,
     /// Where received files land. Empty means the OS download directory.
     pub download_dir: String,
+    /// The ID each relay gave this desk, by the relay's
+    /// [`relay_audience`](crate::identity::relay_audience), to ask for again.
+    /// The relay goes by the desk's key; this is for a relay that has none on
+    /// record.
+    pub desk_ids: BTreeMap<String, PeerId>,
+    /// Desks that have signed in here with the unattended password, newest
+    /// first. It lets nobody in: it gives them a count of wrong passwords of
+    /// their own, which strangers cannot use up.
+    pub password_desks: Vec<PeerId>,
     /// Whether a Mac missing a permission opens System Settings by itself at
     /// launch. On by default, so a file from before the field reads as on;
     /// "Not now" on the setup card turns it off for good.
@@ -146,6 +157,8 @@ impl Default for Settings {
             theme: Theme::default(),
             start_minimized: false,
             download_dir: String::new(),
+            desk_ids: BTreeMap::new(),
+            password_desks: Vec::new(),
             mac_setup_auto_open: true,
         }
     }

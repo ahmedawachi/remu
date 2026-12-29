@@ -16,13 +16,14 @@ use std::time::Instant;
 
 use remu_input::permissions::PermissionState;
 use remu_proto::{
-    ConnectionRecord, DisplayInfo, HostPermissions, InputEvent, PeerId, SessionId, SessionStats,
-    Settings, TransferError,
+    ConnectionRecord, DisplayInfo, HostPermissions, IdStatus, InputEvent, PeerId, SessionId,
+    SessionStats, Settings, TransferError,
 };
 use uuid::Uuid;
 
 use crate::mac_setup::{MacSetup, Permission};
 use crate::theme::{Palette, StatusTone};
+use crate::vault::KeyStatus;
 
 /// Which screen is showing.
 ///
@@ -77,6 +78,106 @@ impl Route {
     }
 }
 
+/// Whether this desk's ID is really its own, and why not when it is not.
+///
+/// The number itself is [`AppState::my_id`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeskIdUi {
+    /// What became of the desk's key at start.
+    pub key: KeyStatus,
+    /// The key's short form, to compare over the phone. `None` without a key.
+    pub fingerprint: Option<String>,
+    pub standing: IdStanding,
+}
+
+/// How the relay in use holds this desk's ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdStanding {
+    /// Not registered yet, or the relay said something this version does not
+    /// know.
+    #[default]
+    Unknown,
+    /// Tied to this desk's key: it survives restarts and nobody else can have
+    /// it.
+    Own,
+    /// As [`IdStanding::Own`], but a different number from the one this desk
+    /// had before on this relay.
+    Moved { from: PeerId },
+    /// The relay could not keep it just now; it lasts until the desk
+    /// disconnects.
+    Temporary,
+    /// Nothing ties it to this desk: there is no key, or the relay is from
+    /// before keys.
+    Borrowed,
+    /// Another running copy of this desk has it.
+    InUseElsewhere,
+}
+
+/// Something wrong with this desk's ID that its user should know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdNotice {
+    /// A few words, for a line or a badge.
+    pub short: &'static str,
+    pub detail: String,
+}
+
+impl DeskIdUi {
+    pub fn standing_of(status: Option<IdStatus>, previous: Option<PeerId>) -> IdStanding {
+        match status {
+            None => IdStanding::Borrowed,
+            Some(IdStatus::Temporary) => IdStanding::Temporary,
+            Some(IdStatus::Unknown) => IdStanding::Unknown,
+            Some(IdStatus::Kept | IdStatus::New | IdStatus::Reassigned) => match previous {
+                Some(from) => IdStanding::Moved { from },
+                None => IdStanding::Own,
+            },
+        }
+    }
+
+    /// What to show for as long as it lasts, or `None` when all is well.
+    ///
+    /// A borrowed ID from a relay without keys is not a fault of this desk and
+    /// is not one of these; [`DeskIdUi::standing`] still says it.
+    pub fn notice(&self) -> Option<IdNotice> {
+        if self.standing == IdStanding::InUseElsewhere {
+            return Some(IdNotice {
+                short: "Desk in use elsewhere",
+                detail: "Another running copy of Remu has this desk's identity and took its ID \
+                         over. This one gets the ID back within a few minutes of that copy closing. To \
+                         take it back now, use Reconnect relay in Settings."
+                    .into(),
+            });
+        }
+        match &self.key {
+            KeyStatus::Unreadable(why) => {
+                return Some(IdNotice {
+                    short: "Temporary ID",
+                    detail: format!(
+                        "Remu could not read this desk's identity ({why}). It has a temporary ID \
+                         until that is fixed; its own ID is not lost. Restart Remu to try again."
+                    ),
+                })
+            }
+            KeyStatus::NotSaved(why) => {
+                return Some(IdNotice {
+                    short: "Temporary ID",
+                    detail: format!(
+                        "Remu could not store an identity for this desk ({why}), so its ID will \
+                         change when it restarts."
+                    ),
+                })
+            }
+            KeyStatus::Unknown | KeyStatus::Kept | KeyStatus::Created | KeyStatus::Remade => {}
+        }
+        (self.standing == IdStanding::Temporary).then(|| IdNotice {
+            short: "Temporary ID",
+            detail: "The relay cannot keep an ID for this desk right now, so this one may change \
+                     the next time Remu connects."
+                .into(),
+        })
+    }
+}
+
 /// How the desk is doing on the relay, and in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum LinkStatus {
@@ -85,6 +186,8 @@ pub enum LinkStatus {
     Connecting,
     Ready,
     Calling,
+    /// The offer is out with no password, so it is up to the other desk.
+    Asking,
     Incoming,
     Negotiating,
     Connected,
@@ -98,6 +201,7 @@ impl LinkStatus {
             LinkStatus::Connecting => "Connecting…",
             LinkStatus::Ready => "Ready",
             LinkStatus::Calling => "Calling…",
+            LinkStatus::Asking => "Waiting to be let in…",
             LinkStatus::Incoming => "Incoming…",
             LinkStatus::Negotiating => "Negotiating…",
             LinkStatus::Connected => "Connected",
@@ -110,9 +214,10 @@ impl LinkStatus {
     pub fn tone(&self) -> StatusTone {
         match self {
             LinkStatus::Offline => StatusTone::Idle,
-            LinkStatus::Connecting | LinkStatus::Calling | LinkStatus::Negotiating => {
-                StatusTone::Working
-            }
+            LinkStatus::Connecting
+            | LinkStatus::Calling
+            | LinkStatus::Asking
+            | LinkStatus::Negotiating => StatusTone::Working,
             LinkStatus::Ready | LinkStatus::Connected => StatusTone::Good,
             LinkStatus::Incoming => StatusTone::Warn,
             LinkStatus::Failed(_) => StatusTone::Bad,
@@ -587,6 +692,8 @@ pub struct AppState {
     pub route: Route,
     pub palette: Palette,
     pub my_id: Option<PeerId>,
+    /// Whether that ID is this desk's own.
+    pub desk_id: DeskIdUi,
     pub link: LinkStatus,
     /// The live draft the Settings view edits. Persisted only on
     /// [`Action::SaveSettings`].
@@ -615,6 +722,7 @@ impl Default for AppState {
             route: Route::default(),
             palette: Palette::DARK,
             my_id: None,
+            desk_id: DeskIdUi::default(),
             link: LinkStatus::default(),
             settings: Settings::default(),
             history: Vec::new(),
@@ -1178,5 +1286,32 @@ mod tests {
         for route in Route::NAV {
             assert!(!route.label().is_empty());
         }
+    }
+
+    #[test]
+    fn an_id_that_is_the_desks_own_needs_no_notice_and_every_other_fault_has_one() {
+        let ui = |key, standing| DeskIdUi {
+            key,
+            standing,
+            ..DeskIdUi::default()
+        };
+        let from = PeerId::new(123_456_789).unwrap();
+        for standing in [
+            IdStanding::Own,
+            IdStanding::Moved { from },
+            IdStanding::Borrowed,
+        ] {
+            assert_eq!(ui(KeyStatus::Kept, standing).notice(), None);
+        }
+        assert!(ui(KeyStatus::Kept, IdStanding::Temporary)
+            .notice()
+            .is_some());
+        assert!(ui(KeyStatus::Kept, IdStanding::InUseElsewhere)
+            .notice()
+            .is_some());
+        let unread = ui(KeyStatus::Unreadable("denied".into()), IdStanding::Borrowed)
+            .notice()
+            .unwrap();
+        assert!(unread.detail.contains("denied"), "{}", unread.detail);
     }
 }

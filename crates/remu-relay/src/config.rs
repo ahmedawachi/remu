@@ -1,6 +1,7 @@
 //! Runtime knobs, shared by the binary's CLI and by the integration tests.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::turn::IceConfig;
@@ -43,6 +44,29 @@ pub struct RelayConfig {
     /// disables the limiter.
     pub connects_per_minute: f64,
     pub connect_burst: u32,
+    /// Where desk IDs and their keys are kept. `None` keeps them in memory, so
+    /// a restart forgets who owns which ID.
+    pub data_dir: Option<PathBuf>,
+    /// Start on a damaged data file, dropping the lines that cannot be read.
+    pub store_skip_corrupt: bool,
+    /// The names desks reach this relay by, as in the address they dial
+    /// (`relay.example.com`, with the port when it is not the usual one). A
+    /// desk that signed for another name is refused. Empty accepts any.
+    pub public_hosts: Vec<String>,
+    /// How long an ID outlives its last use, once its desk has been here on
+    /// five days.
+    pub id_ttl: Duration,
+    /// Desk IDs kept in total. Past it a new desk takes the place of the
+    /// longest unused one that never got to five days.
+    pub max_ids: usize,
+    /// Desk IDs kept for one client (an IPv4 address or an IPv6 /48); an IPv6
+    /// /40 may have eight times that. Zero means no cap.
+    pub max_ids_per_network: usize,
+    /// New IDs one client (an IPv4 address or an IPv6 /48) may have kept for
+    /// it, per hour, after a burst; an IPv6 /40 may have eight times that. Past it a new desk still gets a number,
+    /// only not one that is kept. Zero disables the limit.
+    pub new_ids_per_hour: f64,
+    pub new_id_burst: u32,
     /// Open connections the relay holds in total. Zero means no cap.
     pub max_connections: usize,
     /// Open connections one client (an IPv4 address or an IPv6 /64) may hold.
@@ -83,6 +107,14 @@ impl Default for RelayConfig {
             message_burst: 200,
             connects_per_minute: 10.0,
             connect_burst: 20,
+            data_dir: None,
+            store_skip_corrupt: false,
+            public_hosts: Vec::new(),
+            id_ttl: Duration::from_secs(180 * 24 * 3600),
+            max_ids: 1_000_000,
+            max_ids_per_network: 500,
+            new_ids_per_hour: 6.0,
+            new_id_burst: 64,
             max_connections: 20_000,
             max_connections_per_ip: 64,
             max_connections_per_ipv6_48: 256,

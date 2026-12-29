@@ -11,6 +11,7 @@
 //! - [`bulk`] — binary framing for file chunks on the second data channel.
 //! - [`input`] — platform-neutral keyboard and pointer events.
 //! - [`auth`] — replay-resistant unattended-access proofs.
+//! - [`identity`] — the key a desk's ID belongs to, and what it signs.
 //! - [`settings`] — persisted settings and the address book.
 
 #![forbid(unsafe_code)]
@@ -19,6 +20,7 @@
 pub mod auth;
 pub mod bulk;
 pub mod control;
+pub mod identity;
 pub mod input;
 pub mod peer;
 pub mod settings;
@@ -29,14 +31,17 @@ pub use control::{
     sanitize_filename, ControlMessage, DisplayInfo, DisplaySwitchError, HostPermissions,
     SessionStats, TransferError, BULK_CHANNEL, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
 };
+pub use identity::{
+    register_message, relay_audience, DeskKey, DeskSecret, IdentityError, RegisterNonce, Sig,
+};
 pub use input::{InputEvent, KeyCode, KeyModifiers, MouseButton};
 pub use peer::{IdError, PeerId, SessionId, PEER_ID_MAX, PEER_ID_MIN};
 pub use settings::{
     migrate, AcceptPolicy, ConnectionRecord, Migration, Quality, Settings, Theme, TurnConfig,
 };
 pub use signaling::{
-    ClientToServer, ErrorCode, IceCandidate, RejectReason, SdpKind, ServerToClient,
-    SessionDescription, TurnServer, MAX_SIGNALING_MESSAGE_BYTES,
+    ClientToServer, ErrorCode, IceCandidate, IdStatus, RejectReason, SdpKind, ServerToClient,
+    SessionDescription, TurnServer, CLOSE_REPLACED, MAX_SIGNALING_MESSAGE_BYTES,
 };
 
 /// Version of the protocol in this crate.

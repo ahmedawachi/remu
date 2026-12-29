@@ -9,9 +9,9 @@ run.
 **No account. No service in the middle. No Electron.**
 
 [![ci](https://github.com/ahmedawachi/remu/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmedawachi/remu/actions/workflows/ci.yml)
-[![tests](https://img.shields.io/badge/tests-465%20passing-34c878)](#tests)
+[![tests](https://img.shields.io/badge/tests-797%20passing-34c878)](#tests)
 [![platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-2f7bff)](#platform-notes)
-[![rust](https://img.shields.io/badge/rust-1.85%2B-2f7bff?logo=rust&logoColor=white)](#requirements)
+[![rust](https://img.shields.io/badge/rust-1.89%2B-2f7bff?logo=rust&logoColor=white)](#requirements)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-2f7bff)](#license)
 [![status](https://img.shields.io/badge/status-alpha-f4b740)](#status)
 
@@ -75,7 +75,7 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 
 | | Component | State |
 |---|---|---|
-| ✅ | **Relay server** | IDs, SDP/ICE forwarding, rate limits that work behind a proxy, connection caps, token auth, TURN credentials, `/healthz`. 34 end-to-end tests over real WebSockets. |
+| ✅ | **Relay server** | IDs, SDP/ICE forwarding, rate limits that work behind a proxy, connection caps, token auth, TURN credentials, IDs bound to desk keys and kept on disk, `/healthz`. 45 end-to-end tests over real WebSockets. |
 | ✅ | **Protocol** | Signalling, control and bulk framing, replay-resistant unattended auth. |
 | ✅ | **Screen capture** | ScreenCaptureKit / WGC / PipeWire. |
 | ✅ | **H.264 codec** | Encode, decode, BT.601 conversion. |
@@ -111,7 +111,7 @@ from keeping that sequence intact. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 
 
 ## Requirements
 
-- [Rust](https://rustup.rs) **1.85+** (`rustup` installs everything else)
+- [Rust](https://rustup.rs) **1.89+** (`rustup` installs everything else)
 - A GPU or software adapter for `wgpu` — anything from the last decade
 - **Linux only:** PipeWire and D-Bus headers, `clang` for the bindings generated from them, and the
   X11 and xkbcommon headers
@@ -152,7 +152,9 @@ Two binaries land in `target/release`:
 
 A fresh install connects through Remu's public relay, `wss://remu.guardyn.dev`, with nothing to
 set up; to use your own, enter its address under **Settings → Connection**. Your desk ID appears
-top-right, click to copy.
+top-right, click to copy. It belongs to a key kept in your system's secret store, so it stays the same
+across restarts and no other desk can take it. On your own relay, give it a `--data-dir` so that holds
+when the relay restarts too.
 Type the other machine's ID into **Remote Desk** and press Connect; a prompt appears on the far
 side unless they have set an unattended password and you supplied it.
 
@@ -162,6 +164,8 @@ side unless they have set an unattended password and you supplied it.
 REMU_CONFIG_DIR=/tmp/remu-a ./target/release/remu &
 REMU_CONFIG_DIR=/tmp/remu-b ./target/release/remu
 ```
+
+Without one of its own, a second copy only brings the first one's window forward and exits.
 
 <table>
 <tr>
@@ -219,6 +223,14 @@ Every flag has an environment variable, so a systemd unit or container needs no 
 | `--turn-url` | `REMU_RELAY_TURN_URLS` | *unset* | TURN server (`turn:`, UDP) offered with a short-lived credential; needs the secret file |
 | `--turn-secret-file` | `REMU_RELAY_TURN_SECRET_FILE` | *unset* | First line is the secret shared with coturn (`use-auth-secret`, `static-auth-secret`); read once at start, never logged |
 | `--turn-ttl-secs` | `REMU_RELAY_TURN_TTL_SECS` | `43200` | How long a minted credential is good for new allocations (600 to 86400) |
+| `--data-dir` | `REMU_RELAY_DATA_DIR` | *unset* | Directory (created `0700`) where the relay keeps which desk owns which ID. Unset keeps it in memory, so a restart forgets it, and the relay says so at start |
+| `--public-host` | `REMU_RELAY_PUBLIC_HOST` | *unset* | The name desks dial, with the port when it is not the usual one; repeat, or comma-separate. Desks with a key that dialled another name are refused, so no other relay can register in their place here |
+| `--id-ttl-days` | `REMU_RELAY_ID_TTL_DAYS` | `180` | How long an ID is kept for a desk that does not connect; 30 days for one that has not been used on five separate days. The number then stays reserved for that desk for another year |
+| `--max-ids` | `REMU_RELAY_MAX_IDS` | `1000000` | IDs kept in total (a full million is about 350 MB on disk and 1.2 GB in memory). Past it a new desk takes the place of the longest unused one not yet used on five days. The relay warns from 80%, and `/stats` says `nearlyFull` |
+| `--max-ids-per-network` | `REMU_RELAY_MAX_IDS_PER_NETWORK` | `500` | IDs kept per client (IPv4, or IPv6 /48), and eight times that per IPv6 /40. Raise it for more desks than that behind one address; past it a new desk gets a number that is not kept; `0` disables |
+| `--new-id-rate` | `REMU_RELAY_NEW_ID_RATE` | `6` | New IDs kept per client (IPv4, or IPv6 /48) per hour, and eight times that per IPv6 /40; past it a new desk still connects, with a number that is not kept; `0` disables |
+| `--new-id-burst` | `REMU_RELAY_NEW_ID_BURST` | `64` | Per-client burst |
+| `--store-skip-corrupt` | | | Start on a damaged data file, dropping the lines that cannot be read and the IDs they held |
 | `--register-rate` | `REMU_RELAY_REGISTER_RATE` | `30` | Registrations per IP per minute; `0` disables |
 | `--register-burst` | `REMU_RELAY_REGISTER_BURST` | `10` | Per-IP burst |
 | `--message-rate` | `REMU_RELAY_MESSAGE_RATE` | `50` | Messages per IP per second; `0` disables |
@@ -299,11 +311,11 @@ head-of-line blocked every mouse move behind it).
 ## Tests
 
 ```bash
-./scripts/check.sh              # format, lints, 465 tests, release build
+./scripts/check.sh              # format, lints, 797 tests, release build
 ./scripts/check.sh --hardware   # also the 10 tests needing a real display, keyboard or clipboard
 ```
 
-465 tests, and the interesting ones are not unit tests of getters:
+797 tests, and the interesting ones are not unit tests of getters:
 
 - **One real session, end to end**, under `--hardware`: two engines, a real relay on an ephemeral
   port, real WebRTC, real capture, real H.264 — asserting a decoded frame arrives, that the stream
@@ -312,8 +324,9 @@ head-of-line blocked every mouse move behind it).
   peer.
   It is the only test that can catch the layers disagreeing.
 
-- **34 relay integration tests** drive a real server on an ephemeral port with real WebSocket
-  clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, token auth,
+- **45 relay integration tests** drive a real server on an ephemeral port with real WebSocket
+  clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, attempts to steal an ID, a relay
+  restart, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
 - **10 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching
   to the window bottom, the ID chip clipped against the frame — passed every assertion we had and

@@ -176,7 +176,7 @@ impl RateLimiter {
     }
 
     /// A non-positive rate or burst is how an operator turns a limiter off.
-    fn quota(per_second: f64, burst: u32) -> Quota {
+    pub fn quota(per_second: f64, burst: u32) -> Quota {
         if per_second > 0.0 && burst > 0 {
             Quota {
                 burst: f64::from(burst),

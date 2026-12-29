@@ -132,6 +132,17 @@ impl Target {
     }
 }
 
+/// The relay a URL names, in the spelling desks sign and the relay checks; see
+/// [`remu_proto::relay_audience`]. `None` for an address that cannot be dialled.
+pub fn audience(url: &str) -> Option<String> {
+    let target = Target::parse(url).ok()?;
+    Some(remu_proto::relay_audience(
+        &target.host,
+        target.port,
+        target.tls,
+    ))
+}
+
 /// Connects to the relay at `url` and completes the WebSocket upgrade.
 pub async fn dial(url: &str, options: &DialOptions) -> Result<RelaySocket, DialError> {
     let target = Target::parse(url)?;
@@ -322,6 +333,19 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::error::UrlError;
     use tokio_tungstenite::tungstenite::http::Response;
+
+    #[test]
+    fn a_relay_has_one_audience_however_its_address_is_written() {
+        for url in [
+            "wss://remu.guardyn.dev",
+            " wss://Remu.Guardyn.dev:443/ ",
+            "WSS://remu.guardyn.dev/path",
+        ] {
+            assert_eq!(audience(url).as_deref(), Some("remu.guardyn.dev"), "{url}");
+        }
+        assert_eq!(audience("ws://[::1]:8765").as_deref(), Some("[::1]:8765"));
+        assert_eq!(audience("https://remu.guardyn.dev"), None);
+    }
 
     fn target(url: &str) -> Target {
         Target::parse(url).expect("a valid test address")

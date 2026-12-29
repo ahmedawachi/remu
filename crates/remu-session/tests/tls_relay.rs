@@ -178,7 +178,7 @@ async fn wait_for<T>(
 
 async fn welcomed(events: &mut UnboundedReceiver<RelayEvent>) -> PeerId {
     wait_for(events, |event| match event {
-        RelayEvent::Welcome { peer_id } => Some(peer_id),
+        RelayEvent::Welcome { peer_id, .. } => Some(peer_id),
         _ => None,
     })
     .await

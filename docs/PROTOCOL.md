@@ -1,6 +1,6 @@
 # The Remu protocol
 
-Version 1. Normative source: [`crates/remu-proto`](../crates/remu-proto). Where this document
+Version 2. Normative source: [`crates/remu-proto`](../crates/remu-proto). Where this document
 and the code disagree, the code is right — but please file that as a bug.
 
 Remu speaks three separate protocols, and it is worth being clear about which is which:
@@ -38,6 +38,37 @@ can type it with spaces, dashes or nothing at all.
 It is serialized as a JSON *string*, not a number. It is an identifier, not a quantity, and keeping
 it a string stops any future JavaScript client from reformatting or rounding it.
 
+### The desk key
+
+A desk ID belongs to a **desk key**: an ed25519 key pair the desk makes once and keeps in the
+operating system's secret store. The relay remembers which key owns which ID, and gives the ID to
+nobody who cannot sign with that key. The public half is serialized as 64 lowercase hex digits, a
+signature as 128.
+
+What a desk signs at `register` is, byte for byte:
+
+```
+"remu/register/v1\0" || nonce (32 bytes) || public key (32 bytes) || audience (UTF-8)
+```
+
+- The **prefix** keeps this signature from ever meaning anything else the key may sign later. Any
+  other use of the key must have a prefix of its own.
+- The **nonce** is 32 random bytes the relay makes for this one connection and accepts one answer to,
+  within 30 seconds, so a recorded signature is worth nothing on another connection.
+- The **audience** is the relay the desk dialled: its host in lower case, with the port when it is not
+  the scheme's usual one (`remu.guardyn.dev`, `192.0.2.7:8765`). A relay told its own name with
+  `--public-host` refuses any other, which stops a second relay that a desk also uses from passing
+  the challenge on and registering here as that desk. A relay without `--public-host` does not have
+  that protection.
+
+Signatures are checked strictly: weak keys and malleable signatures are refused.
+
+A desk **without a key** (every version before 0.3) is lent an ID for as long as it is connected. It
+can ask for a number and gets it if no key owns it and nobody is using it. It can never have a number
+a key owns or lately owned, whether or not that desk is online. The relay remembers which numbers it
+lent and when, and for 30 days after the last use gives none of them to a key, so a desk that is
+asleep does not lose its number for good to whoever asks first.
+
 A **session ID** (`SessionId`, a UUID) identifies one connection *attempt*. It exists so that a stale
 `bye` or `ice` from an abandoned attempt cannot disturb a newer session with the same peer.
 
@@ -46,14 +77,17 @@ A **session ID** (`SessionId`, a UUID) identifies one connection *attempt*. It e
 ## 3. Signalling
 
 The relay is a dumb forwarder. It allocates IDs and copies envelopes between two peers. It holds no
-keys, sees no media, and cannot read the unattended password.
+secret keys, sees no media, and cannot read the unattended password.
 
 ### 3.1 Handshake
 
 ```
 controller                  relay                    host
-    |-- register ----------->|
+    |-- register (key) ----->|
+    |<-- register-challenge -|
+    |-- register-proof ----->|
     |<----------- welcome ---|
+    |                        |       (the host likewise)
     |                        |<------------ register -|
     |                        |-- welcome ------------>|
     |                        |                        |
@@ -69,7 +103,8 @@ controller                  relay                    host
 
 | Type | Meaning |
 |---|---|
-| `register` | First message on every connection. Carries `protocol`, optional `preferredId`, `alias`, `token`. |
+| `register` | First message on every connection. Carries `protocol`, optional `preferredId`, `alias`, `token`, and for a desk with a key `key` and `audience`, which go together, and `yield` (default false), which leaves the ID to another copy that is online. |
+| `register-proof` | Answers `register-challenge`. Carries `signature`; see [the desk key](#the-desk-key). |
 | `lookup` | Is this desk online, and what is it called? |
 | `connect` | Controller asks to start a session. |
 | `challenge` | Host answers with a fresh nonce. |
@@ -84,11 +119,38 @@ controller                  relay                    host
 ### 3.3 Relay → client
 
 The same set, with `to` rewritten to `from` (and `fromAlias` added where the variant carries it),
-plus `welcome`, `lookup-result`, `error` and `pong`.
+plus `register-challenge`, `welcome`, `lookup-result`, `error` and `pong`.
 
-`register` is answered with `welcome { peerId, protocol, server }`. A `preferredId` is honoured only
-if it is currently free — that is how a client keeps its ID across a network blip so saved contacts
-still reach it.
+A `register` without a key is answered with `welcome { peerId, protocol, server }`. One with a key is
+answered with `register-challenge { nonce }`, and with `welcome` once the proof checks out; that
+`welcome` also carries `idStatus`:
+
+| `idStatus` | Meaning |
+|---|---|
+| `kept` | The ID already belonged to this key. |
+| `new` | It belongs to this key from now on: the `preferredId` it asked for, or a fresh one when it asked for none. |
+| `reassigned` | It belongs to this key from now on, but it is not the one asked for, which was someone else's, in use, or held back. |
+| `temporary` | The relay could not keep an ID for this key just now. The number works until the desk disconnects. |
+
+A status the desk does not know decodes as `unknown`. A relay from before keys ignores `key` and sends
+a `welcome` without `idStatus`.
+
+`preferredId` only matters while the desk has no ID of its own at this relay. It is honoured if the
+number is free, was never owned by another key, and was not lent to anyone else in the last 30 days.
+A relay whose `--data-dir` is new grants none to a key for its first month: until then it cannot know
+which numbers desks already use. Once a key owns an ID, it gets that one whatever it asks for.
+
+One key is online once. When a second connection proves the same key, it takes the ID over: the first
+is closed with code **4001**, and whoever was in a session through it gets a `bye`. A desk closed with
+4001 must not simply reconnect, or two copies would evict each other forever. It may come back with
+`yield` set: while another connection holds the ID the relay then refuses it with `in-use` and leaves
+that connection alone, and once the ID is free it registers as usual. Remu asks every two minutes, so a
+machine nobody is sitting at comes back by itself when a second copy is closed.
+
+A relay keeps an ID for 180 days after its desk was last there, by default, and for 30 days until
+the desk has been there on five separate days. After that the number is held back for a year more:
+only the key that owned it gets it, and asking for it gives the same answer as when it was owned. Only
+then can it go to someone else.
 
 | Type | Meaning |
 |---|---|
@@ -115,13 +177,14 @@ A relay message of a type the desk does not know decodes as `unknown` and is ign
 `declined`, `busy`, `peer-offline`, `bad-password`, `capture-failed`, `timeout`, `cancelled`,
 `protocol-mismatch`, `other`, `rate-limited`. An optional free-text `detail` may accompany any of them; the enum is
 what code branches on. `rate-limited` comes from the relay itself, in the target's name, when the
-caller's network has made too many `connect` attempts lately (10 a minute, bursts of 20, by default). A reason the receiver does not know decodes as `unknown` and is shown with its
+caller's network has made too many `connect` attempts lately (10 a minute, bursts of 20, by default), or
+from the host, when there have been too many wrong passwords (§4). A reason the receiver does not know decodes as `unknown` and is shown with its
 `detail`.
 
 ### 3.5 Relay error codes
 
 `malformed-message`, `not-registered`, `already-registered`, `unsupported-protocol`, `unauthorized`,
-`rate-limited`, `message-too-large`, `id-unavailable`, `peer-offline`. A code the desk does not know decodes as
+`rate-limited`, `message-too-large`, `id-unavailable`, `peer-offline`, `in-use`. A code the desk does not know decodes as
 `unknown` and is shown with the relay's `message`.
 
 ### 3.6 Limits
@@ -143,6 +206,15 @@ the defaults:
 | `register` refused as `rate-limited` | the `error`, then close 1013 after 30 s |
 | more than 10 `connect` attempts a minute from one client, after a burst of 20 | a `reject` with `rate-limited` in the target's name |
 
+| `register-proof` with a signature that does not check out, or later than 30 s | `unauthorized`, then close 1008 after 30 s |
+| `register` with a key and an `audience` that is not one of `--public-host` | `unauthorized`, then close 1008 after 30 s |
+| `register` with `yield` while another connection holds the key's ID | `in-use`, then close 1013 after 30 s |
+| another connection proves the same key | close 4001 `replaced by a newer connection of the same desk` |
+| more than 6 new IDs an hour from one client (here an IPv4 address or an IPv6 /48), after a burst of 64, or eight times that from an IPv6 /40 | a `temporary` ID |
+| 500 IDs already kept for one client (again an IPv4 address or an IPv6 /48), or 4000 for an IPv6 /40 | a `temporary` ID to a desk with a new key |
+| 1000000 IDs already kept | the longest unused ID of a desk that is offline and has not been here on five days is let go, and held back for its key; with none like that, a `temporary` ID |
+| the disk cannot be written | a `temporary` ID to a desk with a new key; owned IDs are honoured as before |
+
 1008 means a person has to change something before trying again helps; 1013 means wait and retry.
 A refused connection is held open, and anything sent on it ignored, before the close: a desk
 reconnects soon after a close, so the hold is what keeps a desk that will be refused again from
@@ -160,7 +232,8 @@ host will skip its accept prompt.
 proof = HMAC-SHA256(key = password, message = "remu/unattended/v1" || nonce)
 ```
 
-The nonce is 128 random bits, hex-encoded, **issued by the host**, and single-use.
+The nonce is 128 random bits, hex-encoded, **issued by the host**, single-use, and good for 60
+seconds. The host keeps one for each calling desk, so one caller cannot cancel another's attempt.
 
 Three properties follow, and they are the entire reason this exchange exists:
 
@@ -169,6 +242,31 @@ Three properties follow, and they are the entire reason this exchange exists:
   already spent.
 - Because the *host* issues the nonce rather than the relay, a malicious relay cannot replay a proof
   by re-serving a nonce of its own choosing.
+
+### Wrong passwords
+
+An offer whose proof is wrong is refused with `bad-password`. It is not turned into an accept prompt;
+an offer with no proof is.
+
+The host limits wrong passwords, and is built so that a stranger using the limit up does not shut the
+owner out:
+
+- A desk that has signed in with the password before has a count of its own. After 5 wrong
+  passwords in a row it waits 1 minute, then 2, 4, 8 and at most 15. A right password clears it.
+- Desks that never have get the same count each, and on top of it share one budget: 5 wrong
+  passwords at once, then one more every 30 seconds, or every 2 minutes once 20 have been wrong with
+  no quiet hour in between.
+- While a desk has to wait, a proof from it is refused with `rate-limited` before it is looked at, so
+  the answer says nothing about the guess. The `detail` says how long the wait is.
+- Asking the person at the desk, with no password, is never blocked by any of this.
+
+The list of desks that have signed in survives a restart of the host; the counts do not. What is
+left: while somebody is guessing continuously, a computer the owner has *never* used before competes
+with them for the shared budget. The host goes by the caller ID the relay reports, so a dishonest
+relay can also spend a known desk's tries, or simply not deliver its calls.
+
+An accept prompt is withdrawn after 60 seconds without an answer (`timeout`). A caller who proves the
+password while a prompt is open is let in, and the prompt's caller is told `busy`.
 
 **What this is not.** It is not a PAKE. A host that is successfully impersonated can collect proofs
 and mount an offline dictionary attack against a weak password. Use a strong unattended password, or
@@ -395,6 +493,9 @@ on, a new relay message type, reject reason or error code is a compatible additi
 ignores the message, or shows the reason or code with its free text. `lookup-result`'s `online` is
 optional to a v2 desk for the same reason, so a later relay can report presence in another field
 without breaking it.
+
+Desk keys came in with 0.3 and are such an addition, so the version is still 2. A 0.2 desk ignores
+`idStatus` and is never sent a `register-challenge`; a 0.2 relay ignores `key`.
 
 Adding an optional field is a compatible change. Adding a control message kind is compatible too: a
 receiver drops any control message it cannot decode, an unknown `kind` included, logs it and carries

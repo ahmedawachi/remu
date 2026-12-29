@@ -14,16 +14,17 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Align, Layout, Margin};
 
+use crate::instance::Instance;
 use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
-use crate::runtime::{now_ms, Command, Runtime, Update};
+use crate::runtime::{now_ms, Command, Runtime, Update, Withdrawn};
 use crate::state::{
-    transfer_toast, Action, AppState, Edit, LinkStatus, Route, SessionUi, SidePanel, ToastKind,
-    TransferPhase,
+    transfer_toast, Action, AppState, DeskIdUi, Edit, IdStanding, LinkStatus, Route, SessionUi,
+    SidePanel, ToastKind, TransferPhase,
 };
 use crate::store::Store;
 use crate::theme::{self, space, Palette};
 use crate::views;
-use remu_proto::Migration;
+use remu_proto::{IdStatus, Migration, PeerId};
 
 /// Vertical room reserved at the top of the sidebar for the macOS traffic
 /// lights, which float over the content because the window uses a full-size
@@ -82,10 +83,12 @@ pub struct DeskApp {
     /// When the first frame was drawn, which the launch chain waits on so the
     /// card is on screen before System Settings comes up in front of it.
     first_frame_at: Option<Instant>,
+    /// Held so that no second copy runs beside this one.
+    _instance: Option<Instance>,
 }
 
 impl DeskApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut instance: Option<Instance>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
 
         let store = Store::load();
@@ -96,7 +99,13 @@ impl DeskApp {
         let palette = Palette::for_theme(store.settings().theme, system_dark);
         theme::apply(&cc.egui_ctx, palette);
 
+        let identity = store.identity();
         let state = AppState {
+            desk_id: DeskIdUi {
+                key: identity.status.clone(),
+                fingerprint: identity.public().map(|key| key.fingerprint()),
+                ..DeskIdUi::default()
+            },
             palette,
             settings: store.settings().clone(),
             history: store.history().to_vec(),
@@ -119,9 +128,20 @@ impl DeskApp {
         // The engine runs off the UI thread and wakes it when something
         // arrives, so the app repaints on events rather than spinning.
         let ctx = cc.egui_ctx.clone();
-        let engine = Runtime::start(store.settings().clone(), move || ctx.request_repaint());
+        let engine = Runtime::start(store.settings().clone(), identity.secret, move || {
+            ctx.request_repaint()
+        });
+
+        if let Some(instance) = instance.as_mut() {
+            let ctx = cc.egui_ctx.clone();
+            instance.on_second_start(move || {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            });
+        }
 
         let mut app = Self {
+            _instance: instance,
             state,
             store,
             next_toast: 1,
@@ -160,6 +180,24 @@ impl DeskApp {
             match update {
                 Update::Link(link) => self.state.link = link,
                 Update::MyId(id) => self.state.my_id = Some(id),
+                Update::IdStanding {
+                    relay,
+                    id,
+                    status,
+                    previous,
+                    remember,
+                } => self.on_id_standing(relay, id, status, previous, remember),
+                Update::IdInUseElsewhere => {
+                    self.state.desk_id.standing = IdStanding::InUseElsewhere;
+                }
+                Update::PasswordDesks(desks) => {
+                    // The draft too, or the next Save would put the old list
+                    // back.
+                    self.state.settings.password_desks = desks.clone();
+                    if let Err(err) = self.store.remember_password_desks(desks) {
+                        tracing::warn!(%err, "could not save which desks have signed in");
+                    }
+                }
                 Update::Incoming {
                     from,
                     alias,
@@ -175,9 +213,16 @@ impl DeskApp {
                         needs_password: !authenticated,
                     });
                 }
-                Update::IncomingWithdrawn => {
+                Update::IncomingWithdrawn(why) => {
                     self.state.incoming = None;
-                    self.toast(ToastKind::Info, "The caller hung up");
+                    let text = match why {
+                        Withdrawn::HungUp => "The caller hung up",
+                        Withdrawn::NoAnswer => "A connection request was not answered in time",
+                        Withdrawn::SignedInOver => {
+                            "The request was turned away: another desk signed in with the password"
+                        }
+                    };
+                    self.toast(ToastKind::Info, text);
                 }
                 Update::SessionStarted {
                     remote,
@@ -306,6 +351,36 @@ impl DeskApp {
                          Click Allow screen recording.",
                     );
                 }
+            }
+        }
+    }
+
+    fn on_id_standing(
+        &mut self,
+        relay: String,
+        id: PeerId,
+        status: Option<IdStatus>,
+        previous: Option<PeerId>,
+        remember: bool,
+    ) {
+        let standing = DeskIdUi::standing_of(status, previous);
+        self.state.desk_id.standing = standing;
+        if let IdStanding::Moved { from } = standing {
+            self.toast_lasting(
+                Duration::from_secs(15),
+                ToastKind::Info,
+                format!(
+                    "This desk has a new ID, {}. Its previous one, {}, could not be kept. People \
+                     who saved the old number need the new one.",
+                    id.grouped(),
+                    from.grouped()
+                ),
+            );
+        }
+        if remember {
+            self.state.settings.desk_ids.insert(relay.clone(), id);
+            if let Err(err) = self.store.remember_desk_id(&relay, id) {
+                tracing::warn!(%err, "could not save this desk's ID");
             }
         }
     }
