@@ -2,6 +2,7 @@ pub mod app;
 pub mod clipboard;
 pub mod displays;
 pub mod fonts;
+pub mod keyframes;
 pub mod runtime;
 pub mod state;
 pub mod store;

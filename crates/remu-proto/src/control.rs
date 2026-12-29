@@ -197,6 +197,14 @@ pub enum ControlMessage {
         source_id: String,
         reason: DisplaySwitchError,
     },
+    /// Controller to host: make the next picture on the video track a
+    /// keyframe, because the controller has none it can decode from. Sent
+    /// until the first picture decodes, since the host's opening keyframe can
+    /// be written before the media path is keyed and never leave the host, and
+    /// after loss. A host answers within a frame or two, on a still screen by
+    /// encoding its last picture again, and at most twice a second however
+    /// often it is asked. Hosts that predate it drop it as an unknown kind.
+    RequestKeyframe,
     /// Host to controller, whenever the host's toggles change.
     Permissions(HostPermissions),
     Stats(SessionStats),
@@ -394,6 +402,7 @@ mod tests {
                 source_id: "display:2".into(),
                 reason: DisplaySwitchError::TooLarge,
             },
+            ControlMessage::RequestKeyframe,
             ControlMessage::Permissions(HostPermissions::default()),
             ControlMessage::Permissions(HostPermissions {
                 display_switch: false,
@@ -487,6 +496,31 @@ mod tests {
                 source_id: "display:2".into(),
                 reason: DisplaySwitchError::Other,
             }
+        );
+    }
+
+    #[test]
+    fn a_keyframe_request_is_a_bare_kind_on_the_wire() {
+        // Third-party hosts match on this exact text, and it carries nothing
+        // a peer could use to make the host do more than one keyframe's work.
+        assert_eq!(
+            serde_json::to_string(&ControlMessage::RequestKeyframe).unwrap(),
+            r#"{"kind":"request-keyframe"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(r#"{"kind":"request-keyframe"}"#).unwrap(),
+            ControlMessage::RequestKeyframe
+        );
+    }
+
+    #[test]
+    fn a_keyframe_request_with_fields_from_a_newer_peer_still_decodes() {
+        // A later version may say which stream or why; this build still
+        // answers with a keyframe rather than dropping the request.
+        let json = r#"{"kind":"request-keyframe","reason":"loss","ssrc":1234}"#;
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(json).unwrap(),
+            ControlMessage::RequestKeyframe
         );
     }
 

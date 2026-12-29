@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
 use crate::displays::{self, HostDisplays, InputTarget, SwitchDecision};
+use crate::keyframes::{ForcedKeyframes, KeyframeRequests};
 use crate::state::{LinkStatus, TransferFailure, TransferPhase, TransferRow};
 use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Transfers};
 
@@ -47,6 +48,12 @@ use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Tr
 /// Small on purpose: in a remote session a late frame is worthless, and the
 /// only thing a deep queue buys is latency the user feels as lag.
 const FRAME_QUEUE: usize = 2;
+
+/// How often a controller with no decoded picture yet checks whether to ask
+/// the host for a keyframe again. The asking itself is paced by
+/// [`crate::keyframes::REQUEST_INTERVAL`]; this only bounds how late a request
+/// can be.
+const KEYFRAME_TICK: Duration = Duration::from_millis(250);
 
 /// How many of each kind of droppable update may wait for the UI at once.
 /// See [`Emitter::send`]. Indexed by [`Shed`].
@@ -484,6 +491,10 @@ struct Active {
     host: Option<Hosting>,
     /// Controller side: encoded frames go here to be decoded off-reactor.
     decode_tx: Option<mpsc::Sender<bytes::Bytes>>,
+    /// Controller side: set by the decode thread once a picture has decoded.
+    decoded_any: Arc<AtomicBool>,
+    /// Controller side: when to ask the host for a keyframe.
+    keyframes: KeyframeRequests,
     /// Controller side: what the host last said it allows. Starts from the
     /// protocol default until the host's announcement arrives.
     remote_permissions: HostPermissions,
@@ -515,6 +526,8 @@ impl Active {
             controller,
             host: None,
             decode_tx: None,
+            decoded_any: Arc::new(AtomicBool::new(false)),
+            keyframes: KeyframeRequests::default(),
             remote_permissions: HostPermissions::default(),
             clipboard_guard: EchoGuard::default(),
             clipboard_reported: false,
@@ -608,6 +621,10 @@ impl SwitchFailure {
 /// The engine's end of a capture thread.
 struct CaptureHandle {
     stop: Arc<AtomicBool>,
+    /// Set when the controller asks for a keyframe; the capture thread takes
+    /// it. A flag rather than a queue, so however often a peer asks, there is
+    /// only ever one request waiting.
+    keyframe: Arc<AtomicBool>,
     /// Display ids to switch to, one at a time.
     switch: std::sync::mpsc::Sender<String>,
 }
@@ -690,6 +707,10 @@ async fn drive(
     let mut issued_nonce: Option<(SessionId, String)> = None;
     // Password the controller supplied, held until the challenge arrives.
     let mut outgoing_password: Option<(SessionId, PeerId, String)> = None;
+    // Controller side: paces the keyframe requests made before the first
+    // picture decodes. Polled only while one is wanted.
+    let mut keyframe_tick = tokio::time::interval(KEYFRAME_TICK);
+    keyframe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         if relay_reconnect_pending && active.is_none() && pending.is_none() {
@@ -902,6 +923,13 @@ async fn drive(
                             on_channels_open(a, &settings, &ui).await;
                         }
                     }
+                    SessionEvent::KeyframeWanted => {
+                        if let Some(a) = active.as_mut().filter(|a| a.controller && a.channels_open) {
+                            if a.keyframes.lost(Instant::now()) {
+                                request_keyframe(a).await;
+                            }
+                        }
+                    }
                     SessionEvent::Control(msg) => match active.as_mut() {
                         Some(a) if is_file_message(&msg) => {
                             on_file_control(msg, &settings, a, &ui, &transfer_tx).await;
@@ -941,6 +969,15 @@ async fn drive(
                         // A fresh channel, so a late event from the old session
                         // cannot be mistaken for the next one's.
                         (session_tx, session_rx) = mpsc::channel(64);
+                    }
+                }
+            }
+
+            _ = keyframe_tick.tick(), if active.as_ref().is_some_and(wants_first_keyframe) => {
+                if let Some(a) = active.as_mut() {
+                    let decoded_any = a.decoded_any.load(Ordering::Relaxed);
+                    if a.keyframes.tick(Instant::now(), decoded_any) {
+                        request_keyframe(a).await;
                     }
                 }
             }
@@ -1211,7 +1248,12 @@ async fn handle_relay_message(
                         controller: true,
                     });
                     let mut session = Active::new(peer_session, from, session_id, true);
-                    session.decode_tx = Some(spawn_decoder(ui.clone(), Arc::clone(frames)));
+                    session.decode_tx = Some(spawn_decoder(
+                        ui.clone(),
+                        Arc::clone(frames),
+                        Arc::clone(&session.decoded_any),
+                        session_tx.clone(),
+                    ));
                     *active = Some(session);
                 }
                 Err(err) => {
@@ -1452,7 +1494,18 @@ fn ice_config(settings: &Settings, offered: Option<&IceOffer>) -> IceConfig {
 /// Decoding a 4K frame costs milliseconds; doing it on the reactor would stall
 /// every other socket the runtime owns. Dropping the returned sender ends the
 /// thread, which is how a finished session cleans it up.
-fn spawn_decoder(ui: Emitter, frames: Arc<FrameSlot>) -> mpsc::Sender<bytes::Bytes> {
+///
+/// It sets `decoded_any` at the first picture, and raises a picture that
+/// would not decode on `events` as [`SessionEvent::KeyframeWanted`], the
+/// event the session raises for loss: to the engine they mean the same thing.
+/// That channel is replaced when a session ends, so a late one from this
+/// thread reaches no later session.
+fn spawn_decoder(
+    ui: Emitter,
+    frames: Arc<FrameSlot>,
+    decoded_any: Arc<AtomicBool>,
+    events: mpsc::Sender<SessionEvent>,
+) -> mpsc::Sender<bytes::Bytes> {
     let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(FRAME_QUEUE);
     std::thread::Builder::new()
         .name("remu-decode".into())
@@ -1469,6 +1522,7 @@ fn spawn_decoder(ui: Emitter, frames: Arc<FrameSlot>) -> mpsc::Sender<bytes::Byt
                     // `None` is normal before the first keyframe arrives.
                     Ok(None) => {}
                     Ok(Some(frame)) => {
+                        decoded_any.store(true, Ordering::Relaxed);
                         let (width, height) = (frame.width, frame.height);
                         frames.put(DecodedFrame {
                             width,
@@ -1477,7 +1531,10 @@ fn spawn_decoder(ui: Emitter, frames: Arc<FrameSlot>) -> mpsc::Sender<bytes::Byt
                         });
                         ui.send(Update::FrameReady { width, height });
                     }
-                    Err(err) => tracing::debug!(%err, "decode failed; skipping a frame"),
+                    Err(err) => {
+                        tracing::debug!(%err, "decode failed; skipping a frame");
+                        let _ = events.try_send(SessionEvent::KeyframeWanted);
+                    }
                 }
             }
         })
@@ -1517,8 +1574,10 @@ fn spawn_capture(
     });
 
     let stop = Arc::new(AtomicBool::new(false));
+    let keyframe = Arc::new(AtomicBool::new(false));
     let (switch_tx, switches) = std::sync::mpsc::channel();
     let thread_stop = Arc::clone(&stop);
+    let thread_keyframe = Arc::clone(&keyframe);
     std::thread::Builder::new()
         .name("remu-capture".into())
         .spawn(move || {
@@ -1530,6 +1589,7 @@ fn spawn_capture(
                 quality,
                 &frames_tx,
                 &thread_stop,
+                &thread_keyframe,
                 &switches,
                 report,
             );
@@ -1537,6 +1597,7 @@ fn spawn_capture(
         .map_err(|e| format!("could not start the capture thread: {e}"))?;
     Ok(CaptureHandle {
         stop,
+        keyframe,
         switch: switch_tx,
     })
 }
@@ -1548,11 +1609,16 @@ fn spawn_capture(
 /// switch between two displays of the same size would otherwise never
 /// produce — does it go on the track and the old stream stop. A switch that
 /// fails therefore never costs the session its video.
+///
+/// When `keyframe` is set, the next picture goes out as a keyframe, within
+/// the limit [`ForcedKeyframes`] keeps; on a still screen, which gives the
+/// loop no next picture, the last one is encoded again.
 fn capture_loop(
     mut capturer: Box<dyn remu_capture::ScreenCapturer>,
     quality: remu_proto::Quality,
     frames: &mpsc::Sender<(remu_codec::EncodedFrame, Duration)>,
     stop: &AtomicBool,
+    keyframe: &AtomicBool,
     switches: &std::sync::mpsc::Receiver<String>,
     report: impl Fn(CaptureEvent),
 ) {
@@ -1560,6 +1626,13 @@ fn capture_loop(
     let budget = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
     let started = Instant::now();
     let mut encoder: Option<Box<dyn remu_codec::VideoEncoder>> = None;
+    // The picture last put on the track, kept so a still screen can still
+    // answer a keyframe request. Moved here, not copied: the capturer hands
+    // over a buffer of its own with every frame, so keeping one costs a single
+    // frame's memory and no copying.
+    let mut last: Option<remu_capture::Frame> = None;
+    let mut forced = ForcedKeyframes::default();
+    let track = Track { frames, budget };
     report(CaptureEvent::Showing {
         target: capturer.target().clone(),
         listed: None,
@@ -1567,16 +1640,20 @@ fn capture_loop(
     });
 
     while !stop.load(Ordering::Relaxed) {
+        if keyframe.swap(false, Ordering::Relaxed) {
+            forced.request();
+        }
         match switches.try_recv() {
             Ok(id) => {
                 match open_display(&id, quality, budget, started) {
-                    Ok((next, next_encoder, first)) => {
-                        if frames.blocking_send((first, budget)).is_err() {
+                    Ok((next, next_encoder, first, picture)) => {
+                        if !track.send(first, false, &mut forced) {
                             break;
                         }
                         capturer.stop();
                         capturer = next;
                         encoder = Some(next_encoder);
+                        last = Some(picture);
                         report(CaptureEvent::Showing {
                             target: capturer.target().clone(),
                             listed: remu_capture::list_displays().ok(),
@@ -1596,21 +1673,34 @@ fn capture_loop(
 
         let frame = match capturer.next_frame(budget) {
             Ok(Some(frame)) => frame,
-            // An idle screen produces nothing; that is not an error.
-            Ok(None) => continue,
+            // An idle screen produces nothing; that is not an error. But the
+            // controller may be waiting on a keyframe to show anything at
+            // all, and the screen may not change for minutes.
+            Ok(None) => {
+                if let (true, Some(enc), Some(picture)) =
+                    (forced.due(Instant::now()), encoder.as_mut(), last.as_ref())
+                {
+                    let timestamp_us = started.elapsed().as_micros() as u64;
+                    if !track.encode(enc.as_mut(), picture, timestamp_us, &mut forced) {
+                        break;
+                    }
+                }
+                continue;
+            }
             Err(err) => {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 let lost = capturer.target().id.clone();
                 match recover(&lost, quality, budget, started) {
-                    Some((next, next_encoder, first, list, cause)) => {
-                        if frames.blocking_send((first, budget)).is_err() {
+                    Some(((next, next_encoder, first, picture), list, cause)) => {
+                        if !track.send(first, false, &mut forced) {
                             break;
                         }
                         capturer.stop();
                         capturer = next;
                         encoder = Some(next_encoder);
+                        last = Some(picture);
                         report(CaptureEvent::Showing {
                             target: capturer.target().clone(),
                             listed: Some(list),
@@ -1665,32 +1755,75 @@ fn capture_loop(
             continue;
         };
         let timestamp_us = started.elapsed().as_micros() as u64;
-        match enc.encode(
-            &frame.data,
-            width,
-            height,
-            frame.stride,
-            timestamp_us,
-            false,
-        ) {
-            // `None` is the encoder dropping a frame to hold the bitrate; the
-            // previous picture stands.
-            Ok(None) => {}
-            Ok(Some(encoded)) => {
-                if frames.blocking_send((encoded, budget)).is_err() {
-                    break;
-                }
-            }
-            Err(err) => tracing::debug!(%err, "encode failed; skipping a frame"),
+        if !track.encode(enc.as_mut(), &frame, timestamp_us, &mut forced) {
+            break;
         }
+        last = Some(frame);
     }
     capturer.stop();
 }
 
+/// Where the capture loop's encoded pictures go: the writer on the reactor.
+struct Track<'a> {
+    frames: &'a mpsc::Sender<(remu_codec::EncodedFrame, Duration)>,
+    budget: Duration,
+}
+
+impl Track<'_> {
+    /// Encodes `picture`, as a keyframe when one is due, and sends it. False
+    /// once the writer has gone, which ends the loop.
+    fn encode(
+        &self,
+        encoder: &mut dyn remu_codec::VideoEncoder,
+        picture: &remu_capture::Frame,
+        timestamp_us: u64,
+        forced: &mut ForcedKeyframes,
+    ) -> bool {
+        // Odd dimensions are rejected by the encoder; the loop already
+        // skipped pictures this would leave empty.
+        let (width, height) = (picture.width & !1, picture.height & !1);
+        let force = forced.due(Instant::now());
+        match encoder.encode(
+            &picture.data,
+            width,
+            height,
+            picture.stride,
+            timestamp_us,
+            force,
+        ) {
+            // `None` is the encoder dropping a frame to hold the bitrate; the
+            // previous picture stands, and a keyframe that was due still is.
+            Ok(None) => true,
+            Ok(Some(encoded)) => self.send(encoded, force, forced),
+            Err(err) => {
+                tracing::debug!(%err, "encode failed; skipping a frame");
+                true
+            }
+        }
+    }
+
+    /// Sends a picture already encoded. False once the writer has gone.
+    fn send(
+        &self,
+        encoded: remu_codec::EncodedFrame,
+        force: bool,
+        forced: &mut ForcedKeyframes,
+    ) -> bool {
+        if force && encoded.keyframe {
+            tracing::debug!(bytes = encoded.data.len(), "sending a forced keyframe");
+        }
+        forced.encoded(encoded.keyframe, force, Instant::now());
+        self.frames.blocking_send((encoded, self.budget)).is_ok()
+    }
+}
+
+/// A display just opened: its capturer and encoder, its first picture encoded
+/// as a keyframe, and that picture as captured.
 type Opened = (
     Box<dyn remu_capture::ScreenCapturer>,
     Box<dyn remu_codec::VideoEncoder>,
     remu_codec::EncodedFrame,
+    remu_capture::Frame,
 );
 
 /// Opens `id` and encodes its first picture, ready to go on the track.
@@ -1711,7 +1844,7 @@ fn open_display(
     };
     let (encoder, first) =
         encode_first_frame(&frame, quality, started.elapsed().as_micros() as u64)?;
-    Ok((capturer, encoder, first))
+    Ok((capturer, encoder, first, frame))
 }
 
 /// Builds a fresh encoder for `frame` and encodes it as a keyframe: the first
@@ -1736,16 +1869,9 @@ fn encode_first_frame(
     }
 }
 
-/// What a recovered capture hands back: the capturer and encoder for the
-/// display now shown, its first picture, the displays as listed at the time,
-/// and why it is the one shown.
-type Recovered = (
-    Box<dyn remu_capture::ScreenCapturer>,
-    Box<dyn remu_codec::VideoEncoder>,
-    remu_codec::EncodedFrame,
-    Vec<remu_capture::DisplayTarget>,
-    ShowCause,
-);
+/// What a recovered capture hands back: the display now shown, opened, the
+/// displays as listed at the time, and why it is the one shown.
+type Recovered = (Opened, Vec<remu_capture::DisplayTarget>, ShowCause);
 
 /// After the shared display failed: the same display again if it is still
 /// there — a hiccup should not move the session — otherwise the fallback.
@@ -1758,17 +1884,13 @@ fn recover(
     let list = remu_capture::list_displays().ok()?;
     if list.iter().any(|t| t.id == lost) {
         match open_display(lost, quality, budget, started) {
-            Ok((capturer, encoder, first)) => {
-                return Some((capturer, encoder, first, list, ShowCause::Restarted));
-            }
+            Ok(opened) => return Some((opened, list, ShowCause::Restarted)),
             Err(err) => tracing::debug!(%err, "could not reopen the shared display"),
         }
     }
     let fallback = displays::fallback_display(&list, lost)?.id.clone();
     match open_display(&fallback, quality, budget, started) {
-        Ok((capturer, encoder, first)) => {
-            Some((capturer, encoder, first, list, ShowCause::Fallback))
-        }
+        Ok(opened) => Some((opened, list, ShowCause::Fallback)),
         Err(err) => {
             tracing::debug!(%err, "could not fall back to another display");
             None
@@ -1878,9 +2000,14 @@ fn resolve_geometry(
     }
 }
 
-/// Announces what this host allows and which displays it has.
-async fn on_channels_open(active: &Active, settings: &Settings, ui: &Emitter) {
+/// The host announces what it allows and which displays it has; the
+/// controller asks for a keyframe, unless a picture has already decoded.
+async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter) {
     if active.controller {
+        let decoded_any = active.decoded_any.load(Ordering::Relaxed);
+        if active.keyframes.tick(Instant::now(), decoded_any) {
+            request_keyframe(active).await;
+        }
         return;
     }
     let _ = active
@@ -1888,9 +2015,32 @@ async fn on_channels_open(active: &Active, settings: &Settings, ui: &Emitter) {
         .send_control(&ControlMessage::Permissions(settings.host_permissions()))
         .await;
     if let Some(host) = active.host.as_ref() {
+        // The opening keyframe may have gone out before the media path was
+        // keyed, and been dropped. It is keyed by the time the channels open,
+        // so a host asks itself once here, for a controller too old to ask.
+        host.capture.keyframe.store(true, Ordering::Relaxed);
         announce_displays(&active.peer, &host.displays, ui).await;
     }
     ui.toast(false, "Session connected");
+}
+
+/// Controller side: whether the session still waits on its first picture,
+/// which is when the keyframe timer runs.
+fn wants_first_keyframe(active: &Active) -> bool {
+    active.controller && active.channels_open && !active.decoded_any.load(Ordering::Relaxed)
+}
+
+/// Controller side: asks the host for a keyframe. A host that predates the
+/// request drops it as a kind it does not know, as it always has.
+async fn request_keyframe(active: &Active) {
+    tracing::debug!("asking the host for a keyframe");
+    if let Err(err) = active
+        .peer
+        .send_control(&ControlMessage::RequestKeyframe)
+        .await
+    {
+        tracing::debug!(%err, "could not ask the host for a keyframe");
+    }
 }
 
 /// Tells both the controller and this host's own screen which displays there
@@ -2082,6 +2232,15 @@ async fn handle_control(
             });
         }
         ControlMessage::DisplaySwitchFailed { .. } => {}
+        // A flag the capture thread takes, so a peer asking without pause
+        // gets no more than `ForcedKeyframes` allows.
+        ControlMessage::RequestKeyframe if !active.controller => {
+            tracing::debug!("the controller asked for a keyframe");
+            if let Some(host) = active.host.as_ref() {
+                host.capture.keyframe.store(true, Ordering::Relaxed);
+            }
+        }
+        ControlMessage::RequestKeyframe => {}
         ControlMessage::Stats(stats) => ui.send(Update::Stats(stats)),
         // Only a controller is told what the host allows; a host that received
         // one would be taking orders about its own permissions from the peer.
@@ -3086,6 +3245,7 @@ mod tests {
                 quality,
                 &frames_tx,
                 &thread_stop,
+                &AtomicBool::new(false),
                 &switches,
                 |e| {
                     let _ = events_tx.send(e);
@@ -3116,6 +3276,145 @@ mod tests {
             keyframes.load(Ordering::Acquire) >= 2,
             "the start and the switch both open on a keyframe"
         );
+    }
+
+    /// A screen that changes once and then never again, as a host left at a
+    /// desktop does: one picture, then nothing.
+    #[derive(Debug)]
+    struct StillScreen {
+        target: remu_capture::DisplayTarget,
+        picture: Option<remu_capture::Frame>,
+    }
+
+    impl remu_capture::ScreenCapturer for StillScreen {
+        fn target(&self) -> &remu_capture::DisplayTarget {
+            &self.target
+        }
+
+        fn next_frame(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<remu_capture::Frame>, remu_capture::CaptureError> {
+            if let Some(picture) = self.picture.take() {
+                return Ok(Some(picture));
+            }
+            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            Ok(None)
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    /// Runs the real capture loop over a [`StillScreen`], returning the
+    /// keyframe flag, the pictures as they come out with the time each did,
+    /// and what stops the loop.
+    #[allow(clippy::type_complexity)]
+    fn capture_a_still_screen() -> (
+        Arc<AtomicBool>,
+        std::sync::mpsc::Receiver<(remu_codec::EncodedFrame, Instant)>,
+        impl FnOnce(),
+    ) {
+        let capturer = Box::new(StillScreen {
+            target: remu_capture::DisplayTarget {
+                id: "display:1".into(),
+                name: "Still".into(),
+                width: 160,
+                height: 96,
+                primary: true,
+                desktop_rect: None,
+            },
+            picture: Some(gradient(160, 96, 5)),
+        });
+        let (frames_tx, mut frames) = mpsc::channel::<(remu_codec::EncodedFrame, Duration)>(4);
+        let (out_tx, out) = std::sync::mpsc::channel();
+        let drain = std::thread::spawn(move || {
+            while let Some((encoded, _)) = frames.blocking_recv() {
+                let _ = out_tx.send((encoded, Instant::now()));
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let keyframe = Arc::new(AtomicBool::new(false));
+        let (thread_stop, thread_keyframe) = (Arc::clone(&stop), Arc::clone(&keyframe));
+        let (switch_tx, switches) = std::sync::mpsc::channel::<String>();
+        let worker = std::thread::spawn(move || {
+            capture_loop(
+                capturer,
+                remu_proto::Quality::Balanced,
+                &frames_tx,
+                &thread_stop,
+                &thread_keyframe,
+                &switches,
+                |_| {},
+            );
+            // Held until here: a closed switch channel ends the loop.
+            drop(switch_tx);
+        });
+        let finish = move || {
+            stop.store(true, Ordering::Relaxed);
+            worker.join().expect("the capture loop ends cleanly");
+            drain.join().expect("the drain ends with the loop");
+        };
+        (keyframe, out, finish)
+    }
+
+    #[test]
+    fn a_keyframe_asked_for_on_a_still_screen_is_made_from_the_last_picture() {
+        let (keyframe, out, finish) = capture_a_still_screen();
+        let wait = Duration::from_secs(5);
+        let (first, _) = out.recv_timeout(wait).expect("the opening picture");
+        assert!(first.keyframe);
+        // Nothing changes on screen, so nothing more is sent unasked.
+        assert!(out.recv_timeout(Duration::from_millis(200)).is_err());
+
+        // The opening keyframe never reached the controller, which asks.
+        keyframe.store(true, Ordering::Relaxed);
+        let asked = Instant::now();
+        let (answer, at) = out.recv_timeout(wait).expect("an answer to the request");
+        finish();
+        assert!(answer.keyframe, "the answer is a keyframe");
+        assert!(
+            at.duration_since(asked) < Duration::from_millis(200),
+            "answered after {:?}",
+            at.duration_since(asked)
+        );
+        // On its own, as a controller that has decoded nothing would get it.
+        let decoded = remu_codec::decoder()
+            .expect("a decoder")
+            .decode(&answer.data)
+            .expect("decodes")
+            .expect("with nothing before it");
+        assert_eq!((decoded.width, decoded.height), (160, 96));
+    }
+
+    #[test]
+    fn a_host_asked_without_pause_forces_a_keyframe_at_most_every_half_second() {
+        let (keyframe, out, finish) = capture_a_still_screen();
+        let wait = Duration::from_secs(5);
+        out.recv_timeout(wait).expect("the opening picture");
+
+        let mut answered = Vec::new();
+        let until = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < until {
+            keyframe.store(true, Ordering::Relaxed);
+            if let Ok((encoded, at)) = out.recv_timeout(Duration::from_millis(10)) {
+                assert!(encoded.keyframe, "only keyframes were asked for");
+                answered.push(at);
+            }
+        }
+        finish();
+        assert!(
+            (3..=4).contains(&answered.len()),
+            "{} keyframes in 1.6 s",
+            answered.len()
+        );
+        for pair in answered.windows(2) {
+            let gap = pair[1].duration_since(pair[0]);
+            // Measured where they come out, a little after they were made.
+            assert!(
+                gap >= crate::keyframes::MIN_FORCED_INTERVAL - Duration::from_millis(20),
+                "two forced keyframes {gap:?} apart"
+            );
+        }
     }
 
     #[test]

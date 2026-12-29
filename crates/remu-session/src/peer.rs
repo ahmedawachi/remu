@@ -202,6 +202,13 @@ pub enum SessionEvent {
         data: Bytes,
         timestamp_us: u64,
     },
+    /// Video arrived with packets missing, so what the controller shows is
+    /// damaged until the next keyframe. Controller side only, raised beside
+    /// the RTCP picture-loss report and as often: webrtc-rs never hands that
+    /// report to the application on the host, so the controller asks again on
+    /// the control channel. Dropped when the queue is full; the next loss
+    /// raises it again.
+    KeyframeWanted,
     /// Terminal. Emitted exactly once.
     Closed {
         reason: String,
@@ -329,6 +336,11 @@ impl Shared {
                     tracing::debug!("session event receiver is gone; dropping event");
                 }
             },
+            SessionEvent::KeyframeWanted => {
+                if self.events.try_send(event).is_err() {
+                    tracing::debug!("event queue full or gone; dropping a keyframe request");
+                }
+            }
             // Raised only from a data channel's pump task, never from a webrtc
             // callback, so awaiting room back-pressures that one channel and
             // nothing else. And they must not take the overflow path below:
@@ -473,6 +485,7 @@ impl Shared {
             }
             last_pli = Some(now);
             assembler.clear_loss();
+            self.emit(SessionEvent::KeyframeWanted).await;
             // The packet's own SSRC, not the track's: it is the stream that
             // actually lost data, and it is correct even mid-SSRC-change.
             let pli = PictureLossIndication {
