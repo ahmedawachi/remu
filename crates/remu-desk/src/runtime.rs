@@ -1225,7 +1225,7 @@ async fn drive(
                     SessionEvent::ConnectionState(state) => match state {
                         ConnState::Connected => ui.send(Update::Link(LinkStatus::Connected)),
                         ConnState::Failed => {
-                            ui.toast(true, "The peer connection failed — a TURN relay may be needed");
+                            ui.toast(true, "The desks could not connect directly. A TURN server may be needed: Settings, Network.");
                         }
                         // New, Connecting, Disconnected and Closed are all
                         // normal points in the handshake; `Closed` below is the
@@ -3165,7 +3165,7 @@ async fn send_files(active: Option<&mut Active>, paths: Vec<PathBuf>, ui: &Emitt
     if !active.channels_open {
         ui.toast(
             true,
-            "The session is still connecting — try again in a moment",
+            "The session is still connecting. Try again in a moment.",
         );
         return;
     }

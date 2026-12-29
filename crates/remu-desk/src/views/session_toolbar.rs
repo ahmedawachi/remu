@@ -976,6 +976,8 @@ fn clipboard_state(state: &AppState, session: &SessionUi) -> Result<&'static str
         Err("Off on the other desk")
     } else if !session.channels_open {
         Err("Available once connected")
+    } else if session.view_only {
+        Err("Nothing is sent while View only is on")
     } else {
         Ok("Text is shared both ways")
     }
@@ -1299,6 +1301,8 @@ mod tests {
         assert!(pressed(controlling(|_| {}), labels).contains(&Action::SendMyClipboard));
         let refused = controlling(|s| s.permissions.clipboard = false);
         assert!(!pressed(refused, labels).contains(&Action::SendMyClipboard));
+        let watching = controlling(|s| s.view_only = true);
+        assert!(!pressed(watching, labels).contains(&Action::SendMyClipboard));
         let mut mine = controlling(|_| {});
         mine.saved.allow_clipboard = false;
         assert!(!pressed(mine, labels).contains(&Action::SendMyClipboard));

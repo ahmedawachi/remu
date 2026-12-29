@@ -27,7 +27,7 @@ use crate::reconnect::Reconnect;
 use crate::runtime::{EndedBy, SessionEnd};
 use crate::special_keys;
 use crate::stage_view::ViewMode;
-use crate::theme::{Palette, StatusTone};
+use crate::theme::Palette;
 use crate::vault::KeyStatus;
 
 /// Which screen is showing.
@@ -205,7 +205,7 @@ impl DeskIdUi {
                 short: "Desk in use elsewhere",
                 detail: "Another running copy of Remu has this desk's identity and took its ID \
                          over. This one gets the ID back within a few minutes of that copy closing. To \
-                         take it back now, use Reconnect relay in Settings."
+                         take it back now, use Reconnect in Settings, under Network."
                     .into(),
             });
         }
@@ -271,19 +271,6 @@ impl LinkStatus {
             LinkStatus::Failed(reason) => reason,
         }
     }
-
-    pub fn tone(&self) -> StatusTone {
-        match self {
-            LinkStatus::Offline => StatusTone::Idle,
-            LinkStatus::Connecting
-            | LinkStatus::Calling
-            | LinkStatus::Asking
-            | LinkStatus::Negotiating => StatusTone::Working,
-            LinkStatus::Ready | LinkStatus::Connected => StatusTone::Good,
-            LinkStatus::Incoming => StatusTone::Warn,
-            LinkStatus::Failed(_) => StatusTone::Bad,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,16 +278,6 @@ pub enum ToastKind {
     Ok,
     Info,
     Error,
-}
-
-impl ToastKind {
-    pub fn tone(self) -> StatusTone {
-        match self {
-            ToastKind::Ok => StatusTone::Good,
-            ToastKind::Info => StatusTone::Working,
-            ToastKind::Error => StatusTone::Bad,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -492,7 +469,7 @@ pub fn transfer_toast(row: &TransferRow, new: bool, remote: &str) -> Option<(Toa
         TransferPhase::Offered if !row.outgoing => Some((
             ToastKind::Info,
             format!(
-                "{remote} wants to send you {name} ({}) — accept it under Files",
+                "{remote} wants to send you {name} ({}). Accept it under Files.",
                 crate::widgets::format_bytes(row.size)
             ),
         )),
@@ -1208,11 +1185,13 @@ mod tests {
 
     #[test]
     fn a_refused_call_is_answered_where_it_was_placed_and_not_as_a_session() {
-        let mut state = AppState::default();
-        state.calling = Some(CallingUi {
-            peer: peer(DESK),
-            with_password: true,
-        });
+        let mut state = AppState {
+            calling: Some(CallingUi {
+                peer: peer(DESK),
+                with_password: true,
+            }),
+            ..AppState::default()
+        };
         state.begin_session(SessionUi::new(peer(DESK), true));
         assert_eq!(state.route, Route::Home, "nobody has let it in yet");
 
@@ -1333,24 +1312,22 @@ mod tests {
     }
 
     #[test]
-    fn every_link_status_has_a_label_and_a_tone() {
+    fn every_link_status_has_a_label() {
         let cases = [
-            (LinkStatus::Offline, "Disconnected", StatusTone::Idle),
-            (LinkStatus::Connecting, "Connecting…", StatusTone::Working),
-            (LinkStatus::Ready, "Ready", StatusTone::Good),
-            (LinkStatus::Calling, "Calling…", StatusTone::Working),
-            (LinkStatus::Incoming, "Incoming…", StatusTone::Warn),
-            (LinkStatus::Negotiating, "Negotiating…", StatusTone::Working),
-            (LinkStatus::Connected, "Connected", StatusTone::Good),
+            (LinkStatus::Offline, "Disconnected"),
+            (LinkStatus::Connecting, "Connecting…"),
+            (LinkStatus::Ready, "Ready"),
+            (LinkStatus::Calling, "Calling…"),
+            (LinkStatus::Incoming, "Incoming…"),
+            (LinkStatus::Negotiating, "Negotiating…"),
+            (LinkStatus::Connected, "Connected"),
             (
                 LinkStatus::Failed("relay refused the token".into()),
                 "relay refused the token",
-                StatusTone::Bad,
             ),
         ];
-        for (status, label, tone) in cases {
+        for (status, label) in cases {
             assert_eq!(status.label(), label, "label for {status:?}");
-            assert_eq!(status.tone(), tone, "tone for {status:?}");
         }
     }
 

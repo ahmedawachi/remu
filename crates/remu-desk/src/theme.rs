@@ -214,37 +214,8 @@ pub mod radius {
     pub const CONTROL: u8 = 8;
     pub const LARGE: u8 = 10;
     pub const CARD: u8 = 12;
-    pub const SM: u8 = 8;
-    pub const MD: u8 = 12;
-    pub const PILL: u8 = 255;
     pub const TOOLBAR: u8 = 16;
     pub const DIALOG: u8 = 18;
-}
-
-/// Sizes and tones the screens that keep their earlier layout still use.
-pub mod text {
-    pub const MONO_LARGE: f32 = 34.0;
-    pub const MONO_BODY: f32 = 13.0;
-    pub const SECTION: f32 = 12.5;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusTone {
-    Good,
-    Working,
-    Warn,
-    Bad,
-    Idle,
-}
-
-pub fn status_color(palette: &Palette, status: StatusTone) -> Color32 {
-    match status {
-        StatusTone::Good => palette.ok,
-        StatusTone::Working => palette.blue,
-        StatusTone::Warn => palette.warn,
-        StatusTone::Bad => palette.bad,
-        StatusTone::Idle => palette.text_3,
-    }
 }
 
 /// Seconds. Nothing here loops; the one thing that does is the calling

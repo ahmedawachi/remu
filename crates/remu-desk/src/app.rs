@@ -163,8 +163,8 @@ impl DeskApp {
                     std::time::Duration::from_secs(15),
                     ToastKind::Info,
                     "Remu now connects through the public server remu.guardyn.dev. \
-                     Your relay address was the old built-in ws://localhost:8765; \
-                     change it under Settings if you run your own relay.",
+                     Your server address was the old built-in ws://localhost:8765; \
+                     change it in Settings, under Network, if you run your own.",
                 ),
             }
         }

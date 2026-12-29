@@ -188,8 +188,8 @@ fn banner() {
             p.text_3,
         );
 
-        // A hairline of accent along the bottom edge, the same device the
-        // sidebar uses to mark the active row.
+        // A hairline of accent along the bottom edge, to
+        // close the banner off from the page.
         painter.rect_filled(
             Rect::from_min_size(
                 pos2(rect.left(), rect.bottom() - 4.0),
@@ -210,12 +210,13 @@ fn screenshots() {
     let dir = media_dir();
     std::fs::create_dir_all(&dir).expect("create docs/media");
     for name in [
-        "new_connection",
-        "new_connection_light",
-        "settings",
-        "recent",
-        "address_book",
-        "incoming_request",
+        "home",
+        "home_light",
+        "session",
+        "session_files",
+        "settings_access",
+        "desks",
+        "incoming",
     ] {
         let from = snapshots.join(format!("{name}.png"));
         let to = dir.join(format!("screenshot-{name}.png"));

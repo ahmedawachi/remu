@@ -21,7 +21,7 @@ run.
 
 <div align="center">
 
-<img src="docs/media/screenshot-new_connection.png" alt="The Remu desk app: your desk ID, the desk you want, and recent connections" width="100%">
+<img src="docs/media/screenshot-home.png" alt="Home: your desk ID, the desk you want to reach, and the desks you use" width="100%">
 
 </div>
 
@@ -88,7 +88,7 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 | ✅ | **Multi-monitor** | The controller picks which of the host's displays it sees, when the host allows it; a display the host cannot place input on is view only. |
 | ✅ | **Shortcuts for the other system** | A Keys menu sends what the controller's own system would act on: Alt+Tab, the Windows key, Cmd+Space, Print Screen, locking the screen. It lists the host's shortcuts, and every key is released again. |
 | ✅ | **View only** | One click stops the keyboard, mouse and clipboard going out and releases what is held. |
-| ✅ | **View sizes** | Fitted, original size with panning, or fullscreen with the toolbar on the top edge. |
+| ✅ | **View sizes** | Fitted, actual size with panning, or full screen. The toolbar slides down from the top edge. |
 | ✅ | **Reconnecting** | A lost session says why and offers a way back; an unattended desk is called again by itself for a few minutes. A session someone ended is left alone. |
 | ✅ | **Starting with the computer** | A per-user setting: LaunchAgent, `Run` key or XDG autostart. |
 | 🚧 | **Session recording** | Protocol support exists; the UI does not drive it yet. |
@@ -152,15 +152,15 @@ Two binaries land in `target/release`:
 ```
 
 <div align="center">
-<img src="docs/media/screenshot-settings.png" alt="Settings: identity, relay and TURN, security policy, and live system permission status" width="100%">
+<img src="docs/media/screenshot-session.png" alt="A session: the other desk's screen, with the toolbar hanging from the top edge" width="100%">
 </div>
 
 A fresh install connects through Remu's public relay, `wss://remu.guardyn.dev`, with nothing to
-set up; to use your own, enter its address under **Settings → Connection**. Your desk ID appears
-top-right, click to copy. It belongs to a key kept in your system's secret store, so it stays the same
+set up; to use your own, enter its address under **Settings → Network**. Your desk ID is the
+big number on Home, with a button to copy it. It belongs to a key kept in your system's secret store, so it stays the same
 across restarts and no other desk can take it. On your own relay, give it a `--data-dir` so that holds
 when the relay restarts too.
-Type the other machine's ID into **Remote Desk** and press Connect; a prompt appears on the far
+Type the other machine's ID under **Connect to a desk** and press Connect; a prompt appears on the far
 side unless they have set an unattended password and you supplied it.
 
 **Running two copies on one machine** — each needs its own config, or they share an identity:
@@ -174,8 +174,8 @@ Without one of its own, a second copy only brings the first one's window forward
 
 <table>
 <tr>
-<td width="50%"><img src="docs/media/screenshot-incoming_request.png" alt="An incoming session request, with the caller's ID and whether they proved the password"></td>
-<td width="50%"><img src="docs/media/screenshot-new_connection_light.png" alt="The same screen in the light theme"></td>
+<td width="50%"><img src="docs/media/screenshot-incoming.png" alt="An incoming request: who is asking, and what accepting lets them do"></td>
+<td width="50%"><img src="docs/media/screenshot-home_light.png" alt="Home in the light theme"></td>
 </tr>
 <tr>
 <td align="center"><em>Nobody gets in without this, unless you said otherwise</em></td>
@@ -269,7 +269,7 @@ The full treatment is [docs/PROTOCOL.md](docs/PROTOCOL.md) §4. The short versio
   controller returns `HMAC-SHA256(password, nonce)`. A proof captured off the wire authenticates
   nothing else.
 - **Secrets are not in the config file.** Your unattended password and relay token live in the OS
-  keychain. Where no keychain is reachable they fall back to a `0600` file and the status bar says
+  keychain. Where no keychain is reachable they fall back to a `0600` file and Settings says
   so, in amber, rather than downgrading quietly.
 - **Peer-supplied filenames are hostile input.** Path components stripped, reserved device names
   defused, nothing written outside the download directory or over an existing file.
@@ -337,7 +337,7 @@ head-of-line blocked every mouse move behind it).
   clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, attempts to steal an ID, a relay
   restart, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
-- **16 rendered UI snapshots** through wgpu, committed as PNGs. Two layout bugs — cards stretching
+- **62 rendered UI snapshots** through wgpu, dark, light and narrow, committed as PNGs. Two layout bugs — cards stretching
   to the window bottom, the ID chip clipped against the frame — passed every assertion we had and
   were only visible in a picture. `UPDATE_SNAPSHOTS=1` to re-baseline.
 - **Codec tests assert exact BT.601 values** against an independent float reference, so the
@@ -390,7 +390,7 @@ Linux — so the app looks native and no proprietary font ships in the binary.
 macOS records a Screen Recording grant against the app's code signature, and a build without a
 Developer ID signature is a new app to it every time — so an update or a rebuild silently loses the
 grant while System Settings still shows it switched on. In System Settings → Privacy & Security →
-Screen Recording, remove Remu with the minus button, then click **Request screen recording** in
+Screen Recording, remove Remu with the minus button, then click **Allow screen recording** in
 Remu's Settings and quit and reopen Remu.
 </details>
 
@@ -405,7 +405,7 @@ open an issue with your display's resolution and scale factor.
 <details>
 <summary><strong>"No usable OS keychain"</strong></summary>
 
-The status bar shows this in amber on a headless Linux box with no Secret Service running. Secrets
+Settings, under Who can connect, says this in amber on a headless Linux box with no Secret Service running. Secrets
 fall back to a `0600` file beside the config. Install `gnome-keyring` or `kwallet`, or accept the
 file — but know that it is a file.
 </details>
