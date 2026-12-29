@@ -774,5 +774,6 @@ fn being_controlled_with_the_files_open() {
     shots([
         shoot("sharing_files", state()),
         shoot_light("sharing_files", state()),
+        shoot_narrow("sharing_files", state()),
     ]);
 }
