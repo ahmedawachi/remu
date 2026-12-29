@@ -25,6 +25,17 @@ const PRUNE_THRESHOLD: usize = 4096;
 /// information, so it is forgotten.
 const IDLE_BEFORE_PRUNE: Duration = Duration::from_secs(300);
 
+/// The most clients the limiter keeps buckets for. Past it, a client with no
+/// buckets yet is treated as limited rather than given some: the table stays
+/// bounded under a spray of fresh addresses, and clients already tracked are
+/// unaffected. About 120 bytes a client, so this is a few tens of megabytes.
+const MAX_TRACKED_KEYS: usize = 200_000;
+
+/// The least time between two prunes. A prune walks the whole table under the
+/// lock every message takes; when every client in it is busy and none can be
+/// dropped, pruning for each new client would be a full scan per connection.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy)]
 pub struct Quota {
     /// Tokens the bucket holds when full; the size of an allowed burst.
@@ -117,12 +128,20 @@ enum Kind {
     Connect,
 }
 
+#[derive(Debug, Default)]
+struct Table {
+    clients: HashMap<LimitKey, IpState>,
+    /// When the next prune may run; `None` until the first.
+    next_prune: Option<Instant>,
+}
+
 #[derive(Debug)]
 pub struct RateLimiter {
     registrations: Quota,
     messages: Quota,
     connects: Quota,
-    state: Mutex<HashMap<LimitKey, IpState>>,
+    max_clients: usize,
+    state: Mutex<Table>,
 }
 
 impl RateLimiter {
@@ -131,7 +150,8 @@ impl RateLimiter {
             registrations,
             messages,
             connects: Quota::unlimited(),
-            state: Mutex::new(HashMap::new()),
+            max_clients: MAX_TRACKED_KEYS,
+            state: Mutex::new(Table::default()),
         }
     }
 
@@ -193,24 +213,19 @@ impl RateLimiter {
             return true;
         }
 
-        let mut state = self.state.lock();
-        if !state.contains_key(&key) && state.len() >= PRUNE_THRESHOLD {
-            let (regs, msgs, conns) = (&self.registrations, &self.messages, &self.connects);
-            state.retain(|_, s| {
-                let last = s
-                    .registrations
-                    .last
-                    .max(s.messages.last)
-                    .max(s.connects.last);
-                let idle = now.saturating_duration_since(last);
-                let rested = s.registrations.is_full(regs, now)
-                    && s.messages.is_full(msgs, now)
-                    && s.connects.is_full(conns, now);
-                !(rested && idle >= IDLE_BEFORE_PRUNE)
-            });
+        let mut table = self.state.lock();
+        if !table.clients.contains_key(&key) {
+            let due = table.next_prune.is_none_or(|at| now >= at);
+            if table.clients.len() >= PRUNE_THRESHOLD && due {
+                self.prune(&mut table.clients, now);
+                table.next_prune = Some(now + PRUNE_INTERVAL);
+            }
+            if table.clients.len() >= self.max_clients {
+                return false;
+            }
         }
 
-        let entry = state.entry(key).or_insert_with(|| IpState {
+        let entry = table.clients.entry(key).or_insert_with(|| IpState {
             registrations: TokenBucket::new(&self.registrations, now),
             messages: TokenBucket::new(&self.messages, now),
             connects: TokenBucket::new(&self.connects, now),
@@ -223,9 +238,33 @@ impl RateLimiter {
         bucket.try_take(quota, now)
     }
 
+    /// Forgets every client whose buckets have refilled and that has been
+    /// silent for [`IDLE_BEFORE_PRUNE`].
+    fn prune(&self, clients: &mut HashMap<LimitKey, IpState>, now: Instant) {
+        let (regs, msgs, conns) = (&self.registrations, &self.messages, &self.connects);
+        clients.retain(|_, s| {
+            let last = s
+                .registrations
+                .last
+                .max(s.messages.last)
+                .max(s.connects.last);
+            let idle = now.saturating_duration_since(last);
+            let rested = s.registrations.is_full(regs, now)
+                && s.messages.is_full(msgs, now)
+                && s.connects.is_full(conns, now);
+            !(rested && idle >= IDLE_BEFORE_PRUNE)
+        });
+    }
+
     /// Addresses the limiter currently holds buckets for.
     pub fn tracked_addresses(&self) -> usize {
-        self.state.lock().len()
+        self.state.lock().clients.len()
+    }
+
+    #[cfg(test)]
+    fn with_max_clients(mut self, max_clients: usize) -> Self {
+        self.max_clients = max_clients;
+        self
     }
 }
 
@@ -350,6 +389,66 @@ mod tests {
         let much_later = t0 + IDLE_BEFORE_PRUNE + Duration::from_secs(1);
         assert!(limiter.allow_message(ip(200), much_later));
         assert_eq!(limiter.tracked_addresses(), 1);
+    }
+
+    fn quick() -> Quota {
+        Quota {
+            burst: 1.0,
+            per_second: 1_000.0,
+        }
+    }
+
+    #[test]
+    fn treats_a_new_client_as_limited_once_the_table_is_full_but_not_one_it_tracks() {
+        let limiter = RateLimiter::new(quick(), quick()).with_max_clients(2);
+        let t0 = Instant::now();
+        assert!(limiter.allow_message(ip(1), t0));
+        assert!(limiter.allow_message(ip(2), t0));
+
+        let later = t0 + Duration::from_secs(1);
+        assert!(!limiter.allow_message(ip(3), later));
+        assert!(!limiter.allow_registration(ip(3), later));
+        assert!(
+            limiter.allow_message(ip(1), later),
+            "a tracked client is unaffected"
+        );
+        assert_eq!(limiter.tracked_addresses(), 2);
+    }
+
+    #[test]
+    fn a_full_table_makes_room_once_its_clients_go_idle() {
+        let limiter = RateLimiter::new(quick(), quick()).with_max_clients(PRUNE_THRESHOLD);
+        let t0 = Instant::now();
+        for n in 0..PRUNE_THRESHOLD {
+            assert!(limiter.allow_message(LimitKey::V4(Ipv4Addr::from((n as u32) + 1)), t0));
+        }
+        assert!(!limiter.allow_message(ip(200), t0 + Duration::from_secs(2)));
+
+        let much_later = t0 + IDLE_BEFORE_PRUNE + Duration::from_secs(1);
+        assert!(limiter.allow_message(ip(200), much_later));
+    }
+
+    #[test]
+    fn prunes_at_most_once_a_second_while_new_clients_keep_arriving() {
+        let limiter = RateLimiter::new(quick(), quick());
+        let t0 = Instant::now();
+        for n in 0..PRUNE_THRESHOLD {
+            assert!(limiter.allow_message(LimitKey::V4(Ipv4Addr::from((n as u32) + 1)), t0));
+        }
+
+        // Nothing is idle long enough yet, so this prune drops nothing.
+        let first = t0 + IDLE_BEFORE_PRUNE - Duration::from_millis(500);
+        assert!(limiter.allow_message(ip(201), first));
+        assert_eq!(limiter.tracked_addresses(), PRUNE_THRESHOLD + 1);
+
+        // Everything from t0 could go now, but a prune ran under a second ago.
+        let soon = first + Duration::from_millis(700);
+        assert!(limiter.allow_message(ip(202), soon));
+        assert_eq!(limiter.tracked_addresses(), PRUNE_THRESHOLD + 2);
+
+        let after = first + PRUNE_INTERVAL + Duration::from_millis(1);
+        assert!(limiter.allow_message(ip(203), after));
+        assert_eq!(limiter.tracked_addresses(), 3);
     }
 
     #[test]
