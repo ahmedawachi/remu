@@ -53,13 +53,17 @@ pub struct RelayConfig {
     /// (`relay.example.com`, with the port when it is not the usual one). A
     /// desk that signed for another name is refused. Empty accepts any.
     pub public_hosts: Vec<String>,
-    /// How long an ID outlives its last use, once its desk has come back at
-    /// least once.
+    /// How long an ID outlives its last use, once its desk has been here on
+    /// five days.
     pub id_ttl: Duration,
-    /// Desk IDs kept in total.
+    /// Desk IDs kept in total. Past it a new desk takes the place of the
+    /// longest unused one that never got to five days.
     pub max_ids: usize,
+    /// Desk IDs kept for one client (an IPv4 address or an IPv6 /48); an IPv6
+    /// /40 may have eight times that. Zero means no cap.
+    pub max_ids_per_network: usize,
     /// New IDs one client (an IPv4 address or an IPv6 /48) may have kept for
-    /// it, per hour, after a burst. Past it a new desk still gets a number,
+    /// it, per hour, after a burst; an IPv6 /40 may have eight times that. Past it a new desk still gets a number,
     /// only not one that is kept. Zero disables the limit.
     pub new_ids_per_hour: f64,
     pub new_id_burst: u32,
@@ -107,7 +111,8 @@ impl Default for RelayConfig {
             store_skip_corrupt: false,
             public_hosts: Vec::new(),
             id_ttl: Duration::from_secs(180 * 24 * 3600),
-            max_ids: 100_000,
+            max_ids: 1_000_000,
+            max_ids_per_network: 500,
             new_ids_per_hour: 6.0,
             new_id_burst: 64,
             max_connections: 20_000,

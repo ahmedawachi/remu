@@ -66,6 +66,15 @@ impl LimitKey {
             LimitKey::V6Prefix64(prefix) => LimitKey::V6Prefix64(prefix & !0xffff),
         }
     }
+
+    /// The IPv6 /40 around this key, for a looser limit of its own: whoever has
+    /// one has 256 /48s, each of which would otherwise count as a stranger.
+    pub fn region(self) -> Option<Self> {
+        match self {
+            LimitKey::V4(_) => None,
+            LimitKey::V6Prefix64(prefix) => Some(LimitKey::V6Prefix64(prefix & !0xff_ffff)),
+        }
+    }
 }
 
 impl ClientAddr {

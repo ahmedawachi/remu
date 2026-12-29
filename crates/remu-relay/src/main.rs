@@ -92,18 +92,27 @@ struct Cli {
     )]
     public_hosts: Vec<String>,
 
-    /// Days a desk keeps its ID without connecting. An ID used only once is
-    /// let go after 30 days, or this if shorter. A number let go is held back
+    /// Days a desk keeps its ID without connecting. One not yet used on
+    /// five days is let go after 30, or this if shorter. A number let go is held back
     /// for its old desk for another year.
     #[arg(long, env = "REMU_RELAY_ID_TTL_DAYS", default_value_t = 180,
           value_parser = clap::value_parser!(u32).range(1..))]
     id_ttl_days: u32,
 
-    /// Desk IDs kept in total; past it new desks get numbers that are not kept.
-    #[arg(long, env = "REMU_RELAY_MAX_IDS", default_value_t = 100_000)]
+    /// Desk IDs kept in total; past it a new desk takes the place of the
+    /// longest unused one not yet used on five days. If there is none, it gets
+    /// a number that is not kept.
+    #[arg(long, env = "REMU_RELAY_MAX_IDS", default_value_t = 1_000_000)]
     max_ids: usize,
 
-    /// New desk IDs kept per source address, per hour. Past it a new desk
+    /// Desk IDs kept per source (IPv4 address or IPv6 /48), and eight times
+    /// that per IPv6 /40. Past it a new desk still connects, with a number that
+    /// is not kept. 0 disables the limit.
+    #[arg(long, env = "REMU_RELAY_MAX_IDS_PER_NETWORK", default_value_t = 500)]
+    max_ids_per_network: usize,
+
+    /// New desk IDs kept per source (IPv4 address or IPv6 /48), per hour, and
+    /// eight times that per IPv6 /40. Past it a new desk
     /// still connects, with a number that is not kept. 0 disables the limit.
     #[arg(long, env = "REMU_RELAY_NEW_ID_RATE", default_value_t = 6.0)]
     new_id_rate: f64,
@@ -210,6 +219,7 @@ impl Cli {
             public_hosts: self.public_hosts,
             id_ttl: Duration::from_secs(u64::from(self.id_ttl_days) * 24 * 3600),
             max_ids: self.max_ids,
+            max_ids_per_network: self.max_ids_per_network,
             new_ids_per_hour: self.new_id_rate,
             new_id_burst: self.new_id_burst,
             registrations_per_minute: self.register_rate,

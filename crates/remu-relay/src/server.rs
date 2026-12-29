@@ -38,6 +38,10 @@ pub struct AppState {
     ///
     /// [`LimitKey::site`]: crate::client_addr::LimitKey::site
     pub new_ids: RateLimiter,
+    /// The same, counted per [`LimitKey::region`].
+    ///
+    /// [`LimitKey::region`]: crate::client_addr::LimitKey::region
+    pub new_ids_wide: RateLimiter,
     pub bindings: Bindings,
     pub connections: Arc<Connections>,
 }
@@ -86,10 +90,12 @@ impl Relay {
         // After the port: a second relay started on the same directory by
         // mistake fails above, before it touches the file.
         let bindings = open_bindings(&config)?;
-        let new_ids = RateLimiter::new(
-            RateLimiter::quota(config.new_ids_per_hour / 3600.0, config.new_id_burst),
-            Quota::unlimited(),
-        );
+        let new_ids = |share: u32| {
+            let per_second = config.new_ids_per_hour / 3600.0 * f64::from(share);
+            let burst = config.new_id_burst.saturating_mul(share);
+            RateLimiter::new(RateLimiter::quota(per_second, burst), Quota::unlimited())
+        };
+        let (new_ids, new_ids_wide) = (new_ids(1), new_ids(bindings::WIDE_SHARE));
         let limiter = RateLimiter::from_config(&config);
         let connections = Connections::new(Caps {
             total: config.max_connections,
@@ -104,6 +110,7 @@ impl Relay {
                 registry: Registry::new(),
                 limiter,
                 new_ids,
+                new_ids_wide,
                 bindings,
                 connections,
             }),
@@ -148,7 +155,12 @@ fn open_bindings(config: &RelayConfig) -> Result<Bindings, RelayError> {
         Some(dir) => Store::open(dir, bindings::NAMESPACES, config.store_skip_corrupt)?,
         None => Store::in_memory(bindings::NAMESPACES),
     };
-    let bindings = Bindings::load(store, config.max_ids, config.id_ttl.as_secs(), unix_now())?;
+    let limits = bindings::Limits {
+        max_ids: config.max_ids,
+        per_network: config.max_ids_per_network,
+        ttl: config.id_ttl.as_secs(),
+    };
+    let bindings = Bindings::load(store, limits, unix_now())?;
     match &config.data_dir {
         Some(dir) => info!(path = %dir.display(), ids = bindings.counts().owned, "desk IDs loaded"),
         None => warn!(
@@ -214,6 +226,8 @@ async fn stats(
         "sessions": state.registry.session_count(),
         "ids": {
             "kept": ids.owned,
+            "max": state.config.max_ids,
+            "nearlyFull": state.bindings.is_nearly_full(),
             "heldBack": ids.kept_back,
             "lent": ids.lent,
             "persistent": state.bindings.is_persistent(),

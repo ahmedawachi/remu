@@ -876,6 +876,8 @@ async fn stats_answer_a_direct_request_from_this_machine_with_the_counters() {
     assert_eq!(json["status"], "ok");
     assert_eq!(json["registered"], 2);
     assert_eq!(json["sessions"], 1);
+    assert_eq!(json["ids"]["lent"], 2);
+    assert_eq!(json["ids"]["nearlyFull"], false);
     assert_eq!(json["turn"]["configured"], false);
     assert!(json["uptimeSeconds"].is_u64(), "{json}");
     assert!(json["limiterKeys"].is_u64(), "{json}");
@@ -1933,6 +1935,32 @@ async fn past_the_budget_for_new_ids_a_desk_still_connects_with_a_number_that_is
 }
 
 #[tokio::test]
+async fn a_full_relay_still_keeps_an_id_for_a_new_desk() {
+    let relay = TestRelay::start_with(RelayConfig {
+        max_ids: 2,
+        ..RelayConfig::default()
+    })
+    .await;
+    let mut gone = Vec::new();
+    for _ in 0..2 {
+        let desk = DeskSecret::generate();
+        let (client, id, status) = relay.keyed(&desk, None).await;
+        assert_eq!(status, IdStatus::New);
+        drop(client);
+        relay.wait_until_offline(id).await;
+        gone.push((desk, id));
+    }
+    let (_new, _, status) = relay.keyed(&DeskSecret::generate(), None).await;
+    assert_eq!(status, IdStatus::New);
+    for (desk, id) in &gone {
+        let (client, again, status) = relay.keyed(desk, None).await;
+        assert_eq!((again, status), (*id, IdStatus::Kept));
+        drop(client);
+        relay.wait_until_offline(*id).await;
+    }
+}
+
+#[tokio::test]
 async fn a_damaged_data_file_stops_the_relay_instead_of_freeing_every_id() {
     let dir = tempfile::tempdir().unwrap();
     let relay = TestRelay::start_with(kept_in(dir.path())).await;
@@ -1942,11 +1970,7 @@ async fn a_damaged_data_file_stops_the_relay_instead_of_freeing_every_id() {
     drop(relay);
     let path = dir.path().join("relay-store.log");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(
-        text.lines().count(),
-        4,
-        "a header, the start date and two desks"
-    );
+    assert_eq!(text.lines().count(), 5, "a header, two notes and two desks");
     std::fs::write(&path, text.replacen("\"e\":", "\"e\":1", 1)).unwrap();
 
     let refused = Relay::bind(RelayConfig {

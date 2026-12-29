@@ -64,7 +64,8 @@ Give it a `--data-dir` on a disk that survives restarts. That is where it keeps 
 which ID; without it every restart forgets them, and a number can then go to whoever asks first. If the
 directory is lost, its desks get new numbers: a relay with a new one grants no number for the asking
 for a month, because it cannot tell an owner from a thief. The
-directory holds public keys, IDs and the dates they were used, and no secret, but whoever can write to
+directory holds public keys, IDs, the dates they were used, and a shortened hash of the network each ID
+was made from, which some four thousand IPv4 addresses share. It holds no secret, but whoever can write to
 it can give one desk's ID to another, so keep it readable and writable by the relay alone, and back it
 up. Run one relay per directory: two on the same one are not detected and can damage it. A relay
 that finds the file damaged refuses to start instead of handing out IDs it is unsure of.

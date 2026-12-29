@@ -144,9 +144,8 @@ One key is online once. When a second connection proves the same key, it takes t
 is closed with code **4001**, whoever was in a session through it gets a `bye`, and a desk closed
 with 4001 does not reconnect by itself, or two copies would evict each other forever.
 
-A relay keeps an ID for 180 days after its desk was last there, by default, and for 30 days when the
-desk has not come back at least 20 hours after its first visit. After that the number is held back
-for a year more: only the key that owned it gets it, and asking for it gives the same answer as when
+A relay keeps an ID for 180 days after its desk was last there, by default, and for 30 days until
+the desk has been there on five separate days. After that the number is held back for a year more: only the key that owned it gets it, and asking for it gives the same answer as when
 it was owned. Only then can it go to someone else.
 
 | Type | Meaning |
@@ -206,8 +205,10 @@ the defaults:
 | `register-proof` with a signature that does not check out, or later than 30 s | `unauthorized`, then close 1008 after 30 s |
 | `register` with a key and an `audience` that is not one of `--public-host` | `unauthorized`, then close 1008 after 30 s |
 | another connection proves the same key | close 4001 `replaced by a newer connection of the same desk` |
-| more than 6 new IDs an hour from one client (here an IPv4 address or an IPv6 /48), after a burst of 64 | a `temporary` ID |
-| 100000 IDs already kept, or the disk cannot be written | a `temporary` ID to a desk with a new key; owned IDs are honoured as before |
+| more than 6 new IDs an hour from one client (here an IPv4 address or an IPv6 /48), after a burst of 64, or eight times that from an IPv6 /40 | a `temporary` ID |
+| 500 IDs already kept for one client (again an IPv4 address or an IPv6 /48), or 4000 for an IPv6 /40 | a `temporary` ID to a desk with a new key |
+| 1000000 IDs already kept | the longest unused ID of a desk that is offline and has not been here on five days is let go, and held back for its key; with none like that, a `temporary` ID |
+| the disk cannot be written | a `temporary` ID to a desk with a new key; owned IDs are honoured as before |
 
 1008 means a person has to change something before trying again helps; 1013 means wait and retry.
 A refused connection is held open, and anything sent on it ignored, before the close: a desk

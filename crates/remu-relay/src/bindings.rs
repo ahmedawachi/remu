@@ -22,21 +22,37 @@ use rand::Rng;
 use remu_proto::{DeskKey, IdStatus, PeerId, PEER_ID_MAX, PEER_ID_MIN};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
+use crate::client_addr::LimitKey;
 use crate::config::ID_ALLOCATION_ATTEMPTS;
 use crate::store::{Commit, Namespace, Store, StoreError};
 
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
 
-/// How long an ID outlives its last use while its key has only been seen once.
-/// Keys cost nothing to make, so one that never comes back gives its number up
-/// sooner.
+/// How long an ID outlives its last use until its key is confirmed. Keys cost
+/// nothing to make, so one that never comes back gives its number up sooner.
 const UNCONFIRMED_TTL: u64 = 30 * DAY;
 
-/// A key seen this long after it first registered is a desk somebody uses.
-const CONFIRM_AFTER: u64 = 20 * HOUR;
+/// A key used on this many days is a desk somebody uses. Several, because one
+/// more visit is all it would take to hold a number for months otherwise.
+const CONFIRM_DAYS: u8 = 5;
+
+/// How long after one counted use the next one counts. Under a day, so a desk
+/// switched on at nine every morning counts every morning.
+const NEXT_DAY: u64 = 20 * HOUR;
+
+/// How many times the share of one network an IPv6 /40 may hold.
+pub const WIDE_SHARE: u32 = 8;
+
+/// Unconfirmed bindings lined up to be let go at once, so a full store is not
+/// searched for every new desk.
+const EVICTION_BATCH: usize = 1000;
+
+/// How soon a full store with nothing to let go is searched again.
+const EVICTION_RETRY: u64 = 60;
 
 /// How long an ID nobody owns any more is kept for the key that did.
 const QUARANTINE: u64 = 365 * DAY;
@@ -67,6 +83,9 @@ const META: Namespace = Namespace {
 /// The record holding [`Index::asked_from`].
 const ASKED_FROM: &[u8] = b"asked-from";
 
+/// The record holding [`Bindings::salt`].
+const SALT: &[u8] = b"salt";
+
 /// The namespace bindings live in, with the operator's cap.
 const fn owned(max_ids: usize) -> Namespace {
     Namespace {
@@ -95,9 +114,31 @@ struct Binding {
     /// Last use, as of the last write.
     #[serde(rename = "s")]
     seen: u64,
-    #[serde(rename = "f")]
-    confirmed: bool,
+    /// Days it has been used on, up to [`CONFIRM_DAYS`].
+    #[serde(rename = "d")]
+    days: u8,
+    /// The use that last counted as one of those days.
+    #[serde(rename = "l")]
+    counted: u64,
+    #[serde(rename = "n")]
+    network: Network,
 }
+
+impl Binding {
+    fn confirmed(&self) -> bool {
+        self.days >= CONFIRM_DAYS
+    }
+}
+
+/// Where a binding was made, only so that one network cannot make them all.
+///
+/// Salted hashes cut to 20 bits: enough to count by, and shared by some four
+/// thousand IPv4 addresses each, so the data file does not say which address a
+/// desk is at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Network(u32, #[serde(default)] Option<u32>);
+
+const NETWORK_BITS: u32 = 20;
 
 /// A binding and the use since it was last written.
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +183,58 @@ struct Index {
     /// Until then no key is given an ID because it asked for it: there may be
     /// numbers in use that this relay has no record of.
     asked_from: u64,
+    /// Bindings per network, by the two halves of [`Network`].
+    per_site: HashMap<u32, usize>,
+    per_region: HashMap<u32, usize>,
+    /// The next bindings to let go when the store is full, with their last use
+    /// when they were picked; the longest unused is last.
+    evictable: Vec<(u64, PeerId)>,
+    next_search: u64,
+    warned_nearly_full: bool,
+}
+
+impl Index {
+    fn insert(&mut self, id: PeerId, held: Held) {
+        let Network(site, region) = held.stored.network;
+        *self.per_site.entry(site).or_default() += 1;
+        if let Some(region) = region {
+            *self.per_region.entry(region).or_default() += 1;
+        }
+        self.by_key.insert(held.stored.key, id);
+        self.by_id.insert(id, held);
+    }
+
+    fn remove(&mut self, id: PeerId) -> Option<Held> {
+        let held = self.by_id.remove(&id)?;
+        self.by_key.remove(&held.stored.key);
+        let Network(site, region) = held.stored.network;
+        one_less(&mut self.per_site, site);
+        if let Some(region) = region {
+            one_less(&mut self.per_region, region);
+        }
+        Some(held)
+    }
+}
+
+fn one_less(counts: &mut HashMap<u32, usize>, network: u32) {
+    if let Some(count) = counts.get_mut(&network) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&network);
+        }
+    }
+}
+
+/// What the operator allows.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// IDs kept in total.
+    pub max_ids: usize,
+    /// IDs kept for one IPv4 address or IPv6 /48; an IPv6 /40 may have
+    /// [`WIDE_SHARE`] times that. Zero means no cap.
+    pub per_network: usize,
+    /// Seconds a confirmed ID outlives its last use.
+    pub ttl: u64,
 }
 
 /// An ID given to a key.
@@ -172,14 +265,15 @@ pub struct Counts {
 #[derive(Debug)]
 pub struct Bindings {
     store: Store,
-    max_ids: usize,
-    /// Seconds a confirmed ID outlives its last use.
-    ttl: u64,
+    limits: Limits,
+    /// Keeps [`Network`] from being looked up in a table made in advance.
+    salt: [u8; 32],
     index: Mutex<Index>,
 }
 
 impl Bindings {
-    pub fn load(store: Store, max_ids: usize, ttl: u64, now: u64) -> Result<Self, StoreError> {
+    pub fn load(store: Store, limits: Limits, now: u64) -> Result<Self, StoreError> {
+        let max_ids = limits.max_ids;
         let mut index = Index::default();
         let mut stale = Vec::new();
         for (id, stored) in read::<Binding>(&store, owned(max_ids), now)? {
@@ -193,10 +287,9 @@ impl Bindings {
                 if !newer {
                     continue;
                 }
-                index.by_id.remove(&other);
+                index.remove(other);
             }
-            index.by_key.insert(stored.key, id);
-            index.by_id.insert(
+            index.insert(
                 id,
                 Held {
                     stored,
@@ -225,9 +318,9 @@ impl Bindings {
             }
         }
         let bindings = Self {
+            salt: salt(&store, now)?,
             store,
-            max_ids,
-            ttl,
+            limits,
             index: Mutex::new(index),
         };
         bindings.load_asked_from(now)?;
@@ -266,6 +359,16 @@ impl Bindings {
         }
     }
 
+    /// Whether so many IDs are kept that the operator should look into it.
+    pub fn is_nearly_full(&self) -> bool {
+        self.nearly_full(&self.index.lock())
+    }
+
+    fn nearly_full(&self, index: &Index) -> bool {
+        // 80%, without a product that could overflow.
+        index.by_id.len() >= self.limits.max_ids - self.limits.max_ids / 5
+    }
+
     pub fn is_persistent(&self) -> bool {
         self.store.is_persistent()
     }
@@ -274,16 +377,17 @@ impl Bindings {
         self.store.is_healthy()
     }
 
-    /// The ID of a key that has proved itself.
+    /// The ID of a key that has proved itself, connecting `from` there.
     ///
-    /// `None` when a new binding cannot be made: `may_bind` said no, the store
-    /// is full or failing, or no number was free. The caller then lends an ID
-    /// like to any desk without a key. `online` says whether somebody is
-    /// connected under an ID.
+    /// `None` when a new binding cannot be made: `may_bind` said no, the network
+    /// has its share, the store is failing or full of desks in use, or no number
+    /// was free. The caller then lends an ID like to any desk without a key.
+    /// `online` says whether somebody is connected under an ID.
     pub fn claim(
         &self,
         key: DeskKey,
         preferred: Option<PeerId>,
+        from: LimitKey,
         now: u64,
         may_bind: impl FnOnce() -> bool,
         online: impl Fn(PeerId) -> bool,
@@ -298,8 +402,15 @@ impl Bindings {
                 commit: None,
             });
         }
+        let network = self.network(from);
+        if !self.has_share_left(&index, network) {
+            return None;
+        }
         if let Some(id) = index.gone_by_key.get(&key).copied() {
-            self.bind(&mut index, id, key, now)?;
+            if !self.make_room(&mut index, now, &online) {
+                return None;
+            }
+            self.bind(&mut index, id, key, network, now)?;
             // Nobody waits for this one: until it is on disk, the record that
             // keeps the ID back for this key is.
             return Some(Claim {
@@ -310,7 +421,7 @@ impl Bindings {
         }
         // Asked before the budget is spent: with the disk failing nothing is
         // bound, and that must not use up a network's allowance.
-        if !self.store.is_healthy() || !may_bind() {
+        if !self.store.is_healthy() || !may_bind() || !self.make_room(&mut index, now, &online) {
             return None;
         }
 
@@ -328,7 +439,7 @@ impl Bindings {
             Some(wanted) if may_ask(wanted) && free(wanted) => wanted,
             _ => random_id(|id| free(id) && !index.lent.contains_key(&id))?,
         };
-        let commit = self.bind(&mut index, id, key, now)?;
+        let commit = self.bind(&mut index, id, key, network, now)?;
         Some(Claim {
             id,
             status: if preferred.is_some_and(|wanted| wanted != id) {
@@ -340,14 +451,76 @@ impl Bindings {
         })
     }
 
+    fn network(&self, from: LimitKey) -> Network {
+        let hashed = |key: LimitKey, what: u8| {
+            let mut hash = Sha256::new();
+            hash.update(self.salt);
+            hash.update([what]);
+            match key {
+                LimitKey::V4(address) => hash.update(address.octets()),
+                LimitKey::V6Prefix64(prefix) => hash.update(prefix.to_be_bytes()),
+            }
+            let hash = hash.finalize();
+            u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) >> (32 - NETWORK_BITS)
+        };
+        Network(
+            hashed(from.site(), b's'),
+            from.region().map(|region| hashed(region, b'r')),
+        )
+    }
+
+    fn has_share_left(&self, index: &Index, Network(site, region): Network) -> bool {
+        let share = self.limits.per_network;
+        let of = |counts: &HashMap<u32, usize>, network| counts.get(&network).copied().unwrap_or(0);
+        share == 0
+            || (of(&index.per_site, site) < share
+                && region.is_none_or(|region| {
+                    of(&index.per_region, region) < share.saturating_mul(WIDE_SHARE as usize)
+                }))
+    }
+
+    /// Whether there is room for one more binding, after letting go of the
+    /// longest unused one that is unconfirmed and offline if need be. Its
+    /// number stays reserved for its key, so a real desk that lost its place
+    /// this way gets the same one when it comes back.
+    fn make_room(&self, index: &mut Index, now: u64, online: impl Fn(PeerId) -> bool) -> bool {
+        if index.by_id.len() < self.limits.max_ids {
+            return true;
+        }
+        if index.evictable.is_empty() && now >= index.next_search {
+            index.evictable = longest_unused(&index.by_id);
+        }
+        while let Some((seen, id)) = index.evictable.pop() {
+            let still = index
+                .by_id
+                .get(&id)
+                .is_some_and(|held| !held.stored.confirmed() && held.seen == seen);
+            if still && !online(id) {
+                self.keep_back(index, id, now, now);
+                return true;
+            }
+        }
+        index.next_search = now.saturating_add(EVICTION_RETRY);
+        false
+    }
+
     /// Makes `id` the key's own. Whether it may be is the caller's question.
-    fn bind(&self, index: &mut Index, id: PeerId, key: DeskKey, now: u64) -> Option<Commit> {
+    fn bind(
+        &self,
+        index: &mut Index,
+        id: PeerId,
+        key: DeskKey,
+        network: Network,
+        now: u64,
+    ) -> Option<Commit> {
         let held = Held {
             stored: Binding {
                 key,
                 created: now,
                 seen: now,
-                confirmed: false,
+                days: 1,
+                counted: now,
+                network,
             },
             seen: now,
         };
@@ -358,12 +531,11 @@ impl Bindings {
                 return None;
             }
         };
-        index.by_key.insert(key, id);
-        index.by_id.insert(id, held);
+        index.insert(id, held);
         // After the binding, so a crash in between leaves both, never neither.
         if index.gone.remove(&id).is_some() {
             index.gone_by_key.remove(&key);
-            self.store.delete(gone(self.max_ids), &bytes(id));
+            self.store.delete(gone(self.limits.max_ids), &bytes(id));
         }
         if index.lent.remove(&id).is_some() {
             self.store.delete(LENT, &bytes(id));
@@ -376,9 +548,8 @@ impl Bindings {
     pub fn withdraw(&self, key: DeskKey, id: PeerId) {
         let mut index = self.index.lock();
         if index.by_key.get(&key) == Some(&id) {
-            index.by_key.remove(&key);
-            index.by_id.remove(&id);
-            self.store.delete(owned(self.max_ids), &bytes(id));
+            index.remove(id);
+            self.store.delete(owned(self.limits.max_ids), &bytes(id));
         }
     }
 
@@ -482,6 +653,16 @@ impl Bindings {
         });
         lent.retain(|_, record| record.holds(now));
         self.store.sweep(now);
+        let nearly_full = self.nearly_full(&index);
+        if nearly_full && !index.warned_nearly_full {
+            warn!(
+                kept = index.by_id.len(),
+                max = self.limits.max_ids,
+                "nearly as many desk IDs are kept as allowed; past that, unused new ones are let \
+                 go early (--max-ids)"
+            );
+        }
+        index.warned_nearly_full = nearly_full;
     }
 
     fn refresh(&self, index: &mut Index, id: PeerId, now: u64) {
@@ -490,13 +671,16 @@ impl Bindings {
         };
         // `max`: a clock set back must not age a binding.
         held.seen = held.seen.max(now);
-        let confirms =
-            !held.stored.confirmed && now.saturating_sub(held.stored.created) >= CONFIRM_AFTER;
-        if !confirms && held.seen.saturating_sub(held.stored.seen) < WRITE_EVERY {
+        let counts =
+            !held.stored.confirmed() && held.seen.saturating_sub(held.stored.counted) >= NEXT_DAY;
+        if !counts && held.seen.saturating_sub(held.stored.seen) < WRITE_EVERY {
             return;
         }
         held.stored.seen = held.seen;
-        held.stored.confirmed |= confirms;
+        if counts {
+            held.stored.days += 1;
+            held.stored.counted = held.seen;
+        }
         // Not waited for: losing it costs the binding a day of its life, and
         // the store writes everything again once the disk recovers.
         if let Err(err) = self.write(id, held) {
@@ -506,17 +690,16 @@ impl Bindings {
 
     /// Ends the ownership of `id` as of `ended`, and keeps it for its old key.
     fn keep_back(&self, index: &mut Index, id: PeerId, ended: u64, now: u64) {
-        let Some(held) = index.by_id.remove(&id) else {
+        let Some(held) = index.remove(id) else {
             return;
         };
         let key = held.stored.key;
-        index.by_key.remove(&key);
         let record = Gone {
             key,
             until: ended.saturating_add(QUARANTINE),
         };
         if record.until > now {
-            match self.put(gone(self.max_ids), id, &record, record.until) {
+            match self.put(gone(self.limits.max_ids), id, &record, record.until) {
                 Ok(_) => {
                     index.gone.insert(id, record);
                     index.gone_by_key.insert(key, id);
@@ -528,14 +711,14 @@ impl Bindings {
             }
         }
         // After the record above, so a crash in between leaves both.
-        self.store.delete(owned(self.max_ids), &bytes(id));
+        self.store.delete(owned(self.limits.max_ids), &bytes(id));
     }
 
     fn write(&self, id: PeerId, held: &Held) -> Result<Commit, StoreError> {
         // Outlives the binding: a relay that was off when the ID expired still
         // has to read whom to keep it back for.
         let expires = self.expires(held).saturating_add(QUARANTINE);
-        self.put(owned(self.max_ids), id, &held.stored, expires)
+        self.put(owned(self.limits.max_ids), id, &held.stored, expires)
     }
 
     fn put(
@@ -545,7 +728,7 @@ impl Bindings {
         record: &impl Serialize,
         expires: u64,
     ) -> Result<Commit, StoreError> {
-        // Plain numbers, a bool and a hex string: this cannot fail, and an
+        // Plain numbers and a hex string: this cannot fail, and an
         // empty value would be refused at the next start, not misread.
         let value = serde_json::to_vec(record).unwrap_or_default();
         // The stored last use can be a day behind the real one.
@@ -554,10 +737,10 @@ impl Bindings {
     }
 
     fn expires(&self, held: &Held) -> u64 {
-        let ttl = if held.stored.confirmed {
-            self.ttl
+        let ttl = if held.stored.confirmed() {
+            self.limits.ttl
         } else {
-            self.ttl.min(UNCONFIRMED_TTL)
+            self.limits.ttl.min(UNCONFIRMED_TTL)
         };
         held.seen.saturating_add(ttl)
     }
@@ -581,6 +764,38 @@ fn read<T: DeserializeOwned>(
         .ok_or(StoreError::BadRecord {
             namespace: namespace.name,
         })
+}
+
+/// The store's salt, made the first time.
+fn salt(store: &Store, now: u64) -> Result<[u8; 32], StoreError> {
+    let stored = store.scan(META, now);
+    if let Some(entry) = stored.iter().find(|entry| entry.key == SALT) {
+        return entry
+            .value
+            .as_slice()
+            .try_into()
+            .map_err(|_| StoreError::BadRecord {
+                namespace: META.name,
+            });
+    }
+    let salt: [u8; 32] = rand::random();
+    store.put(META, SALT, &salt, u64::MAX)?;
+    Ok(salt)
+}
+
+/// The unconfirmed bindings that have gone unused longest, that one last.
+fn longest_unused(by_id: &HashMap<PeerId, Held>) -> Vec<(u64, PeerId)> {
+    let mut all: Vec<_> = by_id
+        .iter()
+        .filter(|(_, held)| !held.stored.confirmed())
+        .map(|(id, held)| (held.seen, *id))
+        .collect();
+    if all.len() > EVICTION_BATCH {
+        all.select_nth_unstable(EVICTION_BATCH);
+        all.truncate(EVICTION_BATCH);
+    }
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all
 }
 
 fn bytes(id: PeerId) -> [u8; 4] {
@@ -614,13 +829,41 @@ mod tests {
         PeerId::new(n).unwrap()
     }
 
+    const LIMITS: Limits = Limits {
+        max_ids: 100,
+        per_network: 0,
+        ttl: 180 * DAY,
+    };
+
+    fn v4(last: u8) -> LimitKey {
+        LimitKey::of(std::net::Ipv4Addr::new(192, 0, 2, last).into())
+    }
+
+    fn holding(max_ids: usize, per_network: usize) -> Bindings {
+        let limits = Limits {
+            max_ids,
+            per_network,
+            ..LIMITS
+        };
+        Bindings::load(Store::in_memory(NAMESPACES), limits, T0).unwrap()
+    }
+
+    /// Uses a key's ID on enough days to confirm it. Returns the last one.
+    fn confirm(b: &Bindings, key: DeskKey, from: u64) -> u64 {
+        let days = u64::from(CONFIRM_DAYS) - 1;
+        for day in 1..=days {
+            claim(b, key, None, from + day * NEXT_DAY);
+        }
+        from + days * NEXT_DAY
+    }
+
     fn fresh() -> Bindings {
-        Bindings::load(Store::in_memory(NAMESPACES), 100, 180 * DAY, T0).unwrap()
+        Bindings::load(Store::in_memory(NAMESPACES), LIMITS, T0).unwrap()
     }
 
     fn at(dir: &std::path::Path, now: u64) -> Bindings {
         let store = Store::open(dir, NAMESPACES, false).unwrap();
-        Bindings::load(store, 100, 180 * DAY, now).unwrap()
+        Bindings::load(store, LIMITS, now).unwrap()
     }
 
     /// A relay whose store is old enough to know which numbers are in use.
@@ -643,7 +886,8 @@ mod tests {
     }
 
     fn claim(b: &Bindings, key: DeskKey, preferred: Option<PeerId>, now: u64) -> Claim {
-        b.claim(key, preferred, now, || true, |_| false).unwrap()
+        b.claim(key, preferred, v4(1), now, || true, |_| false)
+            .unwrap()
     }
 
     #[test]
@@ -674,7 +918,7 @@ mod tests {
         let b = fresh();
         let busy = peer(123_456_789);
         let got = b
-            .claim(key(1), Some(busy), T0, || true, |id| id == busy)
+            .claim(key(1), Some(busy), v4(1), T0, || true, |id| id == busy)
             .unwrap();
         assert_ne!(got.id, busy);
         assert_eq!(got.status, IdStatus::Reassigned);
@@ -699,7 +943,8 @@ mod tests {
         let b = fresh();
         let once = claim(&b, key(1), None, T0).id;
         let twice = claim(&b, key(2), None, T0).id;
-        claim(&b, key(2), None, T0 + CONFIRM_AFTER);
+        let last = confirm(&b, key(2), T0);
+        assert!(last < T0 + UNCONFIRMED_TTL);
 
         let month = T0 + UNCONFIRMED_TTL;
         b.maintain(month - 1, &[]);
@@ -850,20 +1095,118 @@ mod tests {
     }
 
     #[test]
-    fn at_the_cap_a_new_key_gets_nothing_and_a_known_one_keeps_its_id() {
-        let b = Bindings::load(Store::in_memory(NAMESPACES), 1, 180 * DAY, T0).unwrap();
+    fn a_full_store_lets_the_longest_unused_newcomer_go_and_never_a_desk_in_use() {
+        let b = holding(3, 0);
+        let regular = claim(&b, key(1), None, T0).id;
+        let day = confirm(&b, key(1), T0);
+        let online = claim(&b, key(2), None, day).id;
+        let once = claim(&b, key(3), None, day + 1).id;
+        let connected = |id: PeerId| id == online;
+
+        let newcomer = b.claim(key(4), None, v4(1), day + 2, || true, connected);
+        assert!(newcomer.is_some());
+        assert_eq!((b.counts().owned, b.counts().kept_back), (3, 1));
+        // Nobody else can have the number it lost, and it can have it back.
+        assert_ne!(borrow(&b, Some(once), day + 2), once);
+        let back = b.claim(key(3), None, v4(1), day + 3, || true, connected);
+        let back = back.unwrap();
+        assert_eq!((back.id, back.status), (once, IdStatus::Kept));
+        for (n, id) in [(1, regular), (2, online)] {
+            assert_eq!(claim(&b, key(n), None, day + 3).id, id);
+        }
+    }
+
+    #[test]
+    fn a_store_full_of_desks_in_use_gives_a_new_key_nothing_and_a_known_one_its_id() {
+        let b = holding(1, 0);
         let id = claim(&b, key(1), None, T0).id;
-        assert!(b.claim(key(2), None, T0, || true, |_| false).is_none());
-        assert_eq!(claim(&b, key(1), None, T0).id, id);
+        let day = confirm(&b, key(1), T0);
+        let new = |now| b.claim(key(2), None, v4(1), now, || true, |_| false);
+        assert!(new(day).is_none());
+        assert!(new(day + EVICTION_RETRY).is_none());
+        assert_eq!(claim(&b, key(1), None, day).id, id);
+    }
+
+    #[test]
+    fn coming_back_once_does_not_hold_a_number_for_months() {
+        let b = fresh();
+        claim(&b, key(1), None, T0);
+        let back = T0 + NEXT_DAY;
+        // Over and over on the same day is still one day.
+        for minute in 0..10 {
+            claim(&b, key(1), None, back + minute * 60);
+        }
+        b.maintain(back + UNCONFIRMED_TTL + HOUR, &[]);
+        assert_eq!(b.counts().owned, 0);
+    }
+
+    #[test]
+    fn one_network_gets_its_share_of_ids_and_no_more_until_some_expire() {
+        let b = holding(100, 2);
+        let from = |key, from, now| b.claim(key, None, from, now, || true, |_| false);
+        assert!(from(key(1), v4(1), T0).is_some());
+        assert!(from(key(2), v4(1), T0).is_some());
+        let refused = b.claim(key(3), None, v4(1), T0, || panic!("not asked"), |_| false);
+        assert!(refused.is_none());
+        assert!(from(key(1), v4(1), T0).is_some(), "it has one already");
+        assert!(from(key(3), v4(2), T0).is_some(), "someone else's share");
+        b.maintain(T0 + UNCONFIRMED_TTL, &[]);
+        assert!(from(key(4), v4(1), T0 + UNCONFIRMED_TTL).is_some());
+    }
+
+    #[test]
+    fn a_network_keeps_its_share_through_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            per_network: 1,
+            ..LIMITS
+        };
+        let open = || {
+            let store = Store::open(dir.path(), NAMESPACES, false).unwrap();
+            Bindings::load(store, limits, T0).unwrap()
+        };
+        claim(&open(), key(1), None, T0);
+        let again = open().claim(key(2), None, v4(1), T0, || true, |_| false);
+        assert!(again.is_none());
+    }
+
+    #[test]
+    fn an_ipv6_40_cannot_get_round_its_share_by_using_its_48s() {
+        let b = holding(1000, 1);
+        let site = |n: u16| {
+            let address = std::net::Ipv6Addr::new(0x2001, 0xdb8, n, 0, 0, 0, 0, 1);
+            LimitKey::of(address.into())
+        };
+        let from = |n: u16, from| {
+            b.claim(key(n as u8), None, from, T0, || true, |_| false)
+                .is_some()
+        };
+        for n in 0..WIDE_SHARE as u16 {
+            assert!(from(n, site(n)));
+        }
+        assert!(!from(100, site(100)), "another /48 of the same /40");
+        assert!(from(100, site(0x100)), "the next /40");
+    }
+
+    #[test]
+    fn says_when_it_is_nearly_full() {
+        let b = holding(10, 0);
+        for n in 0..8 {
+            assert!(!b.is_nearly_full(), "{n}");
+            claim(&b, key(n), None, T0);
+        }
+        assert!(b.is_nearly_full());
     }
 
     #[test]
     fn a_spent_budget_stops_new_bindings_only() {
         let b = fresh();
         let id = claim(&b, key(1), None, T0).id;
-        assert!(b.claim(key(2), None, T0, || false, |_| false).is_none());
+        assert!(b
+            .claim(key(2), None, v4(1), T0, || false, |_| false)
+            .is_none());
         let known = b
-            .claim(key(1), None, T0, || panic!("not asked"), |_| false)
+            .claim(key(1), None, v4(1), T0, || panic!("not asked"), |_| false)
             .unwrap();
         assert_eq!(known.id, id);
     }
@@ -898,7 +1241,7 @@ mod tests {
         drop(store);
         let store = Store::open(dir.path(), NAMESPACES, false).unwrap();
         assert!(matches!(
-            Bindings::load(store, 100, 180 * DAY, T0),
+            Bindings::load(store, LIMITS, T0),
             Err(StoreError::BadRecord { .. })
         ));
     }
@@ -913,14 +1256,16 @@ mod tests {
                 key: key(1),
                 created: T0,
                 seen,
-                confirmed: false,
+                days: 1,
+                counted: T0,
+                network: Network(0, None),
             })
             .unwrap();
             store
                 .put(NAMESPACES[0], &id.to_be_bytes(), &value, T0 + DAY)
                 .unwrap();
         }
-        let b = Bindings::load(store, 100, 180 * DAY, T0 + 5).unwrap();
+        let b = Bindings::load(store, LIMITS, T0 + 5).unwrap();
         assert_eq!(b.counts().owned, 1);
         assert_eq!(claim(&b, key(1), None, T0 + 5).id, peer(222_222_222));
         assert_eq!(

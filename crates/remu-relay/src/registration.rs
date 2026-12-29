@@ -119,11 +119,13 @@ pub(crate) async fn prove(
     let claim = state.bindings.claim(
         key,
         preferred,
+        ctx.client.key,
         unix_now(),
         || {
-            let allowed = state
-                .new_ids
-                .allow_registration(ctx.client.key.site(), Instant::now());
+            let now = Instant::now();
+            let wide = |region| state.new_ids_wide.allow_registration(region, now);
+            let allowed = state.new_ids.allow_registration(ctx.client.key.site(), now)
+                && ctx.client.key.region().is_none_or(wide);
             if !allowed {
                 warn!(ip = %ctx.client.ip, "too many new desk IDs from this network; lending one");
             }

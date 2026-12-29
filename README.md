@@ -223,9 +223,10 @@ Every flag has an environment variable, so a systemd unit or container needs no 
 | `--turn-ttl-secs` | `REMU_RELAY_TURN_TTL_SECS` | `43200` | How long a minted credential is good for new allocations (600 to 86400) |
 | `--data-dir` | `REMU_RELAY_DATA_DIR` | *unset* | Directory (created `0700`) where the relay keeps which desk owns which ID. Unset keeps it in memory, so a restart forgets it, and the relay says so at start |
 | `--public-host` | `REMU_RELAY_PUBLIC_HOST` | *unset* | The name desks dial, with the port when it is not the usual one; repeat, or comma-separate. Desks with a key that dialled another name are refused, so no other relay can register in their place here |
-| `--id-ttl-days` | `REMU_RELAY_ID_TTL_DAYS` | `180` | How long an ID is kept for a desk that does not connect; 30 days for one that connected only once. The number then stays reserved for that desk for another year |
-| `--max-ids` | `REMU_RELAY_MAX_IDS` | `100000` | IDs kept in total; past it new desks get numbers that are not kept |
-| `--new-id-rate` | `REMU_RELAY_NEW_ID_RATE` | `6` | New IDs kept per client (IPv4, or IPv6 /48) per hour; past it a new desk still connects, with a number that is not kept; `0` disables |
+| `--id-ttl-days` | `REMU_RELAY_ID_TTL_DAYS` | `180` | How long an ID is kept for a desk that does not connect; 30 days for one that has not been used on five separate days. The number then stays reserved for that desk for another year |
+| `--max-ids` | `REMU_RELAY_MAX_IDS` | `1000000` | IDs kept in total (a full million is about 350 MB on disk and 1.2 GB in memory). Past it a new desk takes the place of the longest unused one not yet used on five days. The relay warns from 80%, and `/stats` says `nearlyFull` |
+| `--max-ids-per-network` | `REMU_RELAY_MAX_IDS_PER_NETWORK` | `500` | IDs kept per client (IPv4, or IPv6 /48), and eight times that per IPv6 /40. Raise it for more desks than that behind one address; past it a new desk gets a number that is not kept; `0` disables |
+| `--new-id-rate` | `REMU_RELAY_NEW_ID_RATE` | `6` | New IDs kept per client (IPv4, or IPv6 /48) per hour, and eight times that per IPv6 /40; past it a new desk still connects, with a number that is not kept; `0` disables |
 | `--new-id-burst` | `REMU_RELAY_NEW_ID_BURST` | `64` | Per-client burst |
 | `--store-skip-corrupt` | | | Start on a damaged data file, dropping the lines that cannot be read and the IDs they held |
 | `--register-rate` | `REMU_RELAY_REGISTER_RATE` | `30` | Registrations per IP per minute; `0` disables |
