@@ -26,6 +26,8 @@ anyhow = { workspace = true }
 subtle = { workspace = true }
 hmac = { workspace = true }
 hex = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
 # coturn's REST credentials are HMAC-SHA1 in standard base64; both pure Rust,
 # so the static musl build is unaffected.
 sha1 = "0.10"
@@ -40,3 +42,5 @@ tokio = { workspace = true }
 futures-util = { workspace = true }
 serde_json = { workspace = true }
 remu-proto = { workspace = true }
+# The data file is tested as a file: torn, damaged, unwritable.
+tempfile = "3"

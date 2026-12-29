@@ -17,6 +17,8 @@ pub enum RelayError {
     },
     #[error("could not read the listening address of the bound socket: {0}")]
     LocalAddr(#[source] std::io::Error),
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
     #[error("the accept loop stopped: {0}")]
     Serve(#[source] std::io::Error),
 }

@@ -21,7 +21,8 @@ use tracing::{debug, error, warn};
 
 use crate::client_addr::ClientAddr;
 use crate::config::sanitize_alias;
-use crate::registry::{ConnId, DeliveryError, IdUnavailable, Outbound, PeerHandle};
+use crate::registration::{self, Proving};
+use crate::registry::{ConnId, DeliveryError, Outbound, PeerHandle};
 use crate::server::Shared;
 use crate::turn::unix_now;
 
@@ -32,7 +33,7 @@ const FLUSH_GRACE: Duration = Duration::from_secs(2);
 
 /// WebSocket close code for a policy refusal: a person has to change
 /// something (the token, the version) before trying again helps.
-const CLOSE_POLICY: u16 = 1008;
+pub(crate) const CLOSE_POLICY: u16 = 1008;
 
 /// WebSocket close code for "try again later".
 const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
@@ -52,7 +53,7 @@ const MIN_HEARTBEAT: Duration = Duration::from_millis(10);
 
 /// How a refused `register` is to be closed once its linger is over.
 #[derive(Debug, Clone, Copy)]
-struct Refusal {
+pub(crate) struct Refusal {
     code: u16,
     reason: &'static str,
 }
@@ -60,23 +61,23 @@ struct Refusal {
 /// What the relay knows about the client on this connection once it has
 /// registered.
 #[derive(Debug, Clone)]
-struct Identity {
-    id: PeerId,
-    alias: Option<String>,
+pub(crate) struct Identity {
+    pub(crate) id: PeerId,
+    pub(crate) alias: Option<String>,
 }
 
 /// Everything the read loop needs that outlives a single message.
 #[derive(Debug)]
-struct Conn {
-    state: Shared,
-    conn: ConnId,
-    client: ClientAddr,
+pub(crate) struct Conn {
+    pub(crate) state: Shared,
+    pub(crate) conn: ConnId,
+    pub(crate) client: ClientAddr,
     outbox: mpsc::Sender<Outbound>,
-    handle: PeerHandle,
+    pub(crate) handle: PeerHandle,
     last_seen: Arc<Mutex<Instant>>,
     /// Shared with [`run`] so teardown can free the ID even when the writer,
     /// not the reader, is what ended the connection.
-    identity: Arc<Mutex<Option<PeerId>>>,
+    pub(crate) identity: Arc<Mutex<Option<PeerId>>>,
 }
 
 pub async fn run(socket: WebSocket, client: ClientAddr, state: Shared) {
@@ -208,6 +209,7 @@ async fn write_loop(
 async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
     let mut me: Option<Identity> = None;
     let mut refused: Option<Refusal> = None;
+    let mut proving: Option<Proving> = None;
     let register_timeout = ctx.state.config.register_timeout;
     let register_by = tokio::time::Instant::now() + register_timeout;
 
@@ -312,7 +314,14 @@ async fn read_loop(mut stream: SplitStream<WebSocket>, ctx: Conn) {
             }
         };
 
-        if handle(&ctx, &mut me, &mut refused, msg).is_break() {
+        let next = match msg {
+            // The one message whose answer may wait for the disk.
+            ClientToServer::RegisterProof { signature } => {
+                registration::prove(&ctx, &mut me, &mut refused, proving.take(), &signature).await
+            }
+            msg => handle(&ctx, &mut me, &mut refused, &mut proving, msg),
+        };
+        if next.is_break() {
             return;
         }
         if let Some(refusal) = refused {
@@ -352,6 +361,7 @@ fn handle(
     ctx: &Conn,
     me: &mut Option<Identity>,
     refused: &mut Option<Refusal>,
+    proving: &mut Option<Proving>,
     msg: ClientToServer,
 ) -> ControlFlow<()> {
     if let ClientToServer::Register {
@@ -359,18 +369,31 @@ fn handle(
         preferred_id,
         alias,
         token,
-        ..
-    } = &msg
+        key,
+        audience,
+    } = msg
     {
-        return register(
-            ctx,
-            me,
-            refused,
-            *protocol,
-            *preferred_id,
-            alias.as_deref(),
-            token.as_deref(),
-        );
+        if me.is_some() || proving.is_some() {
+            return push(
+                ctx,
+                protocol_error(
+                    ErrorCode::AlreadyRegistered,
+                    "this connection is already registered or registering",
+                ),
+            );
+        }
+        admit(ctx, refused, protocol, token.as_deref())?;
+        if refused.is_some() {
+            return ControlFlow::Continue(());
+        }
+        let alias = alias.as_deref().and_then(sanitize_alias);
+        return match key {
+            None => registration::lend(ctx, me, preferred_id, alias, None),
+            Some(key) => {
+                let audience = audience.unwrap_or_default();
+                registration::challenge(ctx, refused, proving, key, audience, preferred_id, alias)
+            }
+        };
     }
 
     let Some(identity) = me.as_ref() else {
@@ -480,24 +503,14 @@ fn handle(
     }
 }
 
-fn register(
+/// Whether this client may register at all: its version, its budget and the
+/// operator's token. A refusal is left in `refused`.
+fn admit(
     ctx: &Conn,
-    me: &mut Option<Identity>,
     refused: &mut Option<Refusal>,
     protocol: u16,
-    preferred: Option<PeerId>,
-    alias: Option<&str>,
     token: Option<&str>,
 ) -> ControlFlow<()> {
-    if me.is_some() {
-        return push(
-            ctx,
-            protocol_error(
-                ErrorCode::AlreadyRegistered,
-                "this connection already holds a peer id",
-            ),
-        );
-    }
     // Before the budget: an outdated desk is refused whatever it spends, and
     // it must not use up the registrations of current desks on its network.
     if protocol != PROTOCOL_VERSION {
@@ -542,44 +555,7 @@ fn register(
             "unauthorized",
         );
     }
-
-    let alias = alias.and_then(sanitize_alias);
-    let id =
-        match ctx
-            .state
-            .registry
-            .register(ctx.conn, preferred, alias.clone(), ctx.handle.clone())
-        {
-            Ok(id) => id,
-            Err(IdUnavailable) => {
-                error!("peer id space exhausted");
-                return push(
-                    ctx,
-                    protocol_error(ErrorCode::IdUnavailable, "no peer id is free; try again"),
-                );
-            }
-        };
-
-    *ctx.identity.lock() = Some(id);
-    *me = Some(Identity { id, alias });
-    debug!(
-        peer = %id,
-        clients = ctx.state.registry.client_count(),
-        kept_id = preferred == Some(id),
-        "peer registered"
-    );
-    push(
-        ctx,
-        ServerToClient::Welcome {
-            peer_id: id,
-            protocol: PROTOCOL_VERSION,
-            server: remu_proto::server_banner(),
-            id_status: None,
-        },
-    )?;
-    // Unasked, so a desk has servers before its first session; empty lists
-    // when none are configured, so it can tell "none" from "not yet".
-    push(ctx, ctx.state.config.ice.offer(id, unix_now()))
+    ControlFlow::Continue(())
 }
 
 /// Rewrites a client's routed message into what its destination receives:
@@ -668,7 +644,7 @@ fn kind(msg: &ClientToServer) -> &'static str {
     }
 }
 
-fn protocol_error(code: ErrorCode, message: impl Into<String>) -> ServerToClient {
+pub(crate) fn protocol_error(code: ErrorCode, message: impl Into<String>) -> ServerToClient {
     ServerToClient::Error {
         code,
         message: message.into(),
@@ -681,7 +657,7 @@ fn protocol_error(code: ErrorCode, message: impl Into<String>) -> ServerToClient
 /// Nothing a client can send next on this socket changes the answer. The close
 /// code says whether waiting will help (1013) or a person has to fix
 /// something (1008).
-fn refuse(
+pub(crate) fn refuse(
     ctx: &Conn,
     refused: &mut Option<Refusal>,
     msg: ServerToClient,
@@ -697,7 +673,7 @@ fn refuse(
 ///
 /// A full queue means the client is not reading, so the connection ends rather
 /// than the relay growing a buffer for it.
-fn push(ctx: &Conn, msg: ServerToClient) -> ControlFlow<()> {
+pub(crate) fn push(ctx: &Conn, msg: ServerToClient) -> ControlFlow<()> {
     match ctx.outbox.try_send(Outbound::Message(msg)) {
         Ok(()) => ControlFlow::Continue(()),
         Err(mpsc::error::TrySendError::Full(_)) => {

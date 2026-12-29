@@ -75,6 +75,47 @@ struct Cli {
     #[arg(long, env = "REMU_RELAY_TURN_TTL_SECS", default_value_t = DEFAULT_TURN_TTL_SECS)]
     turn_ttl_secs: u32,
 
+    /// Directory where desk IDs and the keys that own them are kept. Unset
+    /// keeps them in memory: a restart forgets them.
+    #[arg(long, env = "REMU_RELAY_DATA_DIR", value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+
+    /// Name desks reach this relay by, as in the address they dial, with the
+    /// port when it is not the usual one. Repeat, or comma-separate the
+    /// variable, for more than one. Desks that dialled another name are
+    /// refused. Unset accepts any name.
+    #[arg(
+        long = "public-host",
+        env = "REMU_RELAY_PUBLIC_HOST",
+        value_delimiter = ',',
+        value_name = "HOST[:PORT]"
+    )]
+    public_hosts: Vec<String>,
+
+    /// Days a desk keeps its ID without connecting. An ID used only once is
+    /// let go after 7 days, or this if shorter.
+    #[arg(long, env = "REMU_RELAY_ID_TTL_DAYS", default_value_t = 180,
+          value_parser = clap::value_parser!(u32).range(1..))]
+    id_ttl_days: u32,
+
+    /// Desk IDs kept in total; past it new desks get numbers that are not kept.
+    #[arg(long, env = "REMU_RELAY_MAX_IDS", default_value_t = 100_000)]
+    max_ids: usize,
+
+    /// New desk IDs kept per source address, per hour. Past it a new desk
+    /// still connects, with a number that is not kept. 0 disables the limit.
+    #[arg(long, env = "REMU_RELAY_NEW_ID_RATE", default_value_t = 6.0)]
+    new_id_rate: f64,
+
+    /// New desk IDs a source address may have kept back to back.
+    #[arg(long, env = "REMU_RELAY_NEW_ID_BURST", default_value_t = 64)]
+    new_id_burst: u32,
+
+    /// Start on a damaged data file, dropping the lines that cannot be read
+    /// and the desk IDs they held.
+    #[arg(long)]
+    store_skip_corrupt: bool,
+
     /// Sustained registrations allowed per source address, per minute. 0
     /// disables the limit.
     #[arg(long, env = "REMU_RELAY_REGISTER_RATE", default_value_t = 30.0)]
@@ -163,6 +204,13 @@ impl Cli {
             port: self.port,
             token: self.token,
             trusted_proxies: self.trusted_proxies,
+            data_dir: self.data_dir,
+            store_skip_corrupt: self.store_skip_corrupt,
+            public_hosts: self.public_hosts,
+            id_ttl: Duration::from_secs(u64::from(self.id_ttl_days) * 24 * 3600),
+            max_ids: self.max_ids,
+            new_ids_per_hour: self.new_id_rate,
+            new_id_burst: self.new_id_burst,
             registrations_per_minute: self.register_rate,
             registration_burst: self.register_burst,
             messages_per_second: self.message_rate,
@@ -242,7 +290,7 @@ mod tests {
     /// every test here holds this while it parses.
     static ENV: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-    const RELAY_ENV: [&str; 8] = [
+    const RELAY_ENV: [&str; 10] = [
         "REMU_RELAY_HOST",
         "REMU_RELAY_PORT",
         "REMU_RELAY_TRUSTED_PROXIES",
@@ -251,6 +299,8 @@ mod tests {
         "REMU_RELAY_TURN_URLS",
         "REMU_RELAY_TURN_SECRET_FILE",
         "REMU_RELAY_TURN_TTL_SECS",
+        "REMU_RELAY_DATA_DIR",
+        "REMU_RELAY_PUBLIC_HOST",
     ];
 
     #[test]
@@ -264,7 +314,7 @@ mod tests {
             .write_all(b"pS3kQ0r7m2Vb1xYc9dLzT4wN8hJf6aGe5uKiOlRqWsE")
             .unwrap();
 
-        // Exactly what /etc/remu/relay.env holds on remu.guardyn.dev.
+        // What /etc/remu/relay.env holds on remu.guardyn.dev.
         let rendered = [
             ("REMU_RELAY_HOST", "127.0.0.1"),
             ("REMU_RELAY_PORT", "8797"),
@@ -272,6 +322,8 @@ mod tests {
             ("REMU_RELAY_LOG_LEVEL", "info"),
             ("REMU_RELAY_STUN_URLS", "stun:remu.guardyn.dev:3478"),
             ("REMU_RELAY_TURN_URLS", "turn:remu.guardyn.dev:3478"),
+            ("REMU_RELAY_DATA_DIR", "/var/lib/remu-relay"),
+            ("REMU_RELAY_PUBLIC_HOST", "remu.guardyn.dev"),
         ];
         for (name, value) in rendered {
             std::env::set_var(name, value);
@@ -287,6 +339,12 @@ mod tests {
 
         assert_eq!(config.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(config.port, 8797);
+        assert_eq!(
+            config.data_dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/remu-relay"))
+        );
+        assert_eq!(config.public_hosts, vec!["remu.guardyn.dev"]);
+        assert_eq!(config.id_ttl, Duration::from_secs(180 * 24 * 3600));
         assert_eq!(
             config.trusted_proxies,
             vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]

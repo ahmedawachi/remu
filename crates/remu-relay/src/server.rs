@@ -14,19 +14,31 @@ use remu_proto::{PeerId, MAX_SIGNALING_MESSAGE_BYTES};
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
+use crate::bindings::{self, Bindings};
 use crate::client_addr;
 use crate::config::RelayConfig;
 use crate::connection;
 use crate::error::RelayError;
 use crate::limits::{Caps, Connections, Refused};
-use crate::rate::RateLimiter;
+use crate::rate::{Quota, RateLimiter};
 use crate::registry::Registry;
+use crate::store::Store;
+use crate::turn::unix_now;
+
+/// How often connected desks are marked as using their IDs and expired IDs are
+/// let go.
+const MAINTENANCE: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
 pub struct AppState {
     pub config: RelayConfig,
     pub registry: Registry,
     pub limiter: RateLimiter,
+    /// Budget for new bindings, counted per [`LimitKey::site`].
+    ///
+    /// [`LimitKey::site`]: crate::client_addr::LimitKey::site
+    pub new_ids: RateLimiter,
+    pub bindings: Bindings,
     pub connections: Arc<Connections>,
 }
 
@@ -71,6 +83,13 @@ impl Relay {
             .await
             .map_err(|source| RelayError::Bind { addr, source })?;
         let local_addr = listener.local_addr().map_err(RelayError::LocalAddr)?;
+        // After the port: a second relay started on the same directory by
+        // mistake fails above, before it touches the file.
+        let bindings = open_bindings(&config)?;
+        let new_ids = RateLimiter::new(
+            RateLimiter::quota(config.new_ids_per_hour / 3600.0, config.new_id_burst),
+            Quota::unlimited(),
+        );
         let limiter = RateLimiter::from_config(&config);
         let connections = Connections::new(Caps {
             total: config.max_connections,
@@ -84,6 +103,8 @@ impl Relay {
                 config,
                 registry: Registry::new(),
                 limiter,
+                new_ids,
+                bindings,
                 connections,
             }),
         })
@@ -106,7 +127,7 @@ impl Relay {
         F: Future<Output = ()> + Send + 'static,
     {
         let app = router(Arc::clone(&self.state));
-        axum::serve(
+        let serve = axum::serve(
             self.listener,
             // Connection info, not `X-Forwarded-For`: the rate limiter must
             // key on an address the client cannot choose for itself. The
@@ -114,9 +135,44 @@ impl Relay {
             // proxy; see `client_addr`.
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(RelayError::Serve)
+        .with_graceful_shutdown(shutdown);
+        tokio::select! {
+            served = serve => served.map_err(RelayError::Serve),
+            () = maintain(&self.state) => Ok(()),
+        }
+    }
+}
+
+fn open_bindings(config: &RelayConfig) -> Result<Bindings, RelayError> {
+    let store = match &config.data_dir {
+        Some(dir) => Store::open(dir, bindings::NAMESPACES, config.store_skip_corrupt)?,
+        None => Store::in_memory(bindings::NAMESPACES),
+    };
+    let bindings = Bindings::load(store, config.max_ids, config.id_ttl.as_secs(), unix_now())?;
+    match &config.data_dir {
+        Some(dir) => info!(path = %dir.display(), ids = bindings.count(), "desk IDs loaded"),
+        None => warn!(
+            "no data directory (--data-dir): this relay forgets which desk owns which ID when \
+             it restarts, and until its owner is back anyone can ask for it"
+        ),
+    }
+    if config.data_dir.is_some() && config.public_hosts.is_empty() {
+        warn!(
+            "no public name (--public-host): another relay could pass this one's challenge on \
+             to a desk and register as it"
+        );
+    }
+    Ok(bindings)
+}
+
+/// Never returns.
+async fn maintain(state: &AppState) {
+    let mut every = tokio::time::interval(MAINTENANCE);
+    loop {
+        every.tick().await;
+        state
+            .bindings
+            .maintain(unix_now(), &state.registry.online());
     }
 }
 
@@ -155,6 +211,11 @@ async fn stats(
         "connections": state.connections.total(),
         "registered": state.registry.client_count(),
         "sessions": state.registry.session_count(),
+        "ids": {
+            "kept": state.bindings.count(),
+            "persistent": state.bindings.is_persistent(),
+            "healthy": state.bindings.is_healthy(),
+        },
         "limiterKeys": state.limiter.tracked_addresses(),
         "turn": { "configured": state.config.ice.has_turn() },
     }))
