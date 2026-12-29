@@ -6,32 +6,55 @@
 //! against a hand-built [`AppState`].
 
 pub mod about;
-pub mod address_book;
+pub mod desk_card;
+pub mod desks;
 pub mod ended;
+pub mod home;
 pub mod incoming_dialog;
 pub mod mac_setup;
-pub mod new_connection;
-pub mod recent;
+pub mod rail;
 pub mod session;
 pub mod session_menus;
 pub mod settings;
-pub mod sidebar;
-pub mod statusbar;
 pub mod toasts;
-pub mod topbar;
 
 use crate::state::{Action, AppState, Route};
 
-/// Draws whichever screen the current route names.
-pub fn show_route(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
-    match state.route {
-        Route::NewConnection => new_connection::show(ui, state, out),
-        Route::Recent => recent::show(ui, state, out),
-        Route::AddressBook => address_book::show(ui, state, out),
-        Route::Settings => settings::show(ui, state, out),
-        Route::About => about::show(ui, state, out),
-        Route::Session => session::show(ui, state, out),
+/// The whole window: the rail, the screen the route names, and what floats
+/// over it.
+pub fn window(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    if !state.in_session() {
+        egui::Panel::left("rail")
+            .exact_size(rail::width(ui.available_width()))
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.rail))
+            .show(ui, |ui| rail::show(ui, state, out));
     }
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(p.bg))
+        .show(ui, |ui| match state.route {
+            Route::Home => home::show(ui, state, out),
+            Route::Desks => desks::show(ui, state, out),
+            Route::Settings => settings::show(ui, state, out),
+            Route::About => about::show(ui, state, out),
+            Route::Session => session::show(ui, state, out),
+        });
+    if state.incoming.is_some() {
+        incoming_dialog::show(ui, state, out);
+    }
+    toasts::show(ui, state, out);
+}
+
+/// Whether whatever `id` names was not on the screen a moment ago. For giving
+/// the keyboard to something once, as it comes up.
+pub(crate) fn appeared(ctx: &egui::Context, id: egui::Id) -> bool {
+    let id = id.with("shown");
+    let pass = ctx.cumulative_pass_nr();
+    let before: Option<u64> = ctx.data(|d| d.get_temp(id));
+    ctx.data_mut(|d| d.insert_temp(id, pass));
+    before.is_none_or(|before| before + 1 < pass)
 }
 
 /// Unix milliseconds, for the "last connected" column.
@@ -58,10 +81,32 @@ pub(crate) mod test_support {
     use uuid::Uuid;
 
     use crate::state::{
-        AppState, ChatLine, IncomingRequest, LinkStatus, PermissionsUi, SessionUi, SidePanel,
-        Toast, ToastKind, TransferFailure, TransferPhase, TransferRow,
+        Action, AppState, ChatLine, IncomingRequest, LinkStatus, PermissionsUi, SessionUi,
+        SidePanel, Toast, ToastKind, TransferFailure, TransferPhase, TransferRow,
     };
     use crate::theme::Palette;
+
+    /// Draws `view`, lets `press` do something to it, and returns what came
+    /// out of that.
+    pub fn click_in(
+        size: egui::Vec2,
+        state: AppState,
+        view: impl Fn(&mut egui::Ui, &AppState, &mut Vec<Action>) + 'static,
+        press: impl FnOnce(&mut egui_kittest::Harness<'static, Vec<Action>>),
+    ) -> Vec<Action> {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(size)
+            .build_ui_state(
+                move |ui, out: &mut Vec<Action>| view(ui, &state, out),
+                Vec::new(),
+            );
+        // Steps, not `run`: a call on the screen keeps asking for frames.
+        harness.run_steps(3);
+        harness.state_mut().clear();
+        press(&mut harness);
+        harness.run_steps(2);
+        harness.state().clone()
+    }
 
     pub fn peer(n: u32) -> PeerId {
         PeerId::new(n).expect("test peer id is in range")
@@ -154,18 +199,21 @@ pub(crate) mod test_support {
                     id: 1,
                     kind: ToastKind::Ok,
                     text: "Saved".into(),
+                    action: None,
                     expires_at: Instant::now() + Duration::from_secs(30),
                 },
                 Toast {
                     id: 2,
                     kind: ToastKind::Error,
                     text: "Connection rejected: busy".into(),
+                    action: None,
                     expires_at: Instant::now() + Duration::from_secs(30),
                 },
                 Toast {
                     id: 3,
                     kind: ToastKind::Info,
                     text: "expired, must not be drawn".into(),
+                    action: None,
                     expires_at: Instant::now() - Duration::from_secs(1),
                 },
             ],

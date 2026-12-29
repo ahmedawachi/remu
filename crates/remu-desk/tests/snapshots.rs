@@ -7,7 +7,7 @@
 //!   the desk cards to the bottom of the window, and the one that clipped the
 //!   ID chip against the window edge, both passed every assertion we had.
 //! - Reviewing the UI should not require a human to build and click through
-//!   five screens.
+//!   every screen, in both themes, at two window sizes.
 //!
 //! Update the committed images deliberately, after looking at the diff:
 //!
@@ -18,167 +18,193 @@
 //! Rendering needs a GPU adapter, so the whole file is skipped where none is
 //! available rather than failing a CI box that has no display.
 
-use egui_kittest::Harness;
+use egui_kittest::{Harness, SnapshotResults};
 use remu_desk::autostart::Autostart;
 use remu_desk::mac_setup::AppLocation;
-use remu_desk::state::{Action, AppState, Route};
+use remu_desk::reconnect::Reconnect;
+use remu_desk::runtime::EndedBy;
+use remu_desk::state::{
+    Action, AppState, CallingUi, ChatLine, DeskForm, EndedUi, IdStanding, IncomingRequest,
+    LinkStatus, RefusedField, RefusedUi, Route, Section, SessionUi, SidePanel, Toast, ToastKind,
+    TransferFailure, TransferPhase, TransferRow,
+};
 use remu_desk::theme::Palette;
-use remu_desk::{app, theme, views};
+use remu_desk::{theme, views};
 use remu_input::permissions::PermissionState;
+use remu_proto::{AcceptPolicy, ConnectionRecord, DisplayInfo, PeerId, SessionId};
+use std::time::{Duration, Instant};
 
 /// Matches the default window, so the snapshots show what a user opening the
 /// app actually sees rather than some convenient smaller frame.
 const SIZE: egui::Vec2 = egui::vec2(1180.0, 760.0);
 
-/// Renders one route inside the real application chrome.
-fn shoot(name: &str, state: AppState) {
-    shoot_at(name, SIZE, state);
+/// Beside another window on a laptop.
+const NARROW: egui::Vec2 = egui::vec2(700.0, 760.0);
+
+type Shot = Harness<'static, AppState>;
+
+/// The whole window, as the app draws it.
+fn window(size: egui::Vec2, state: AppState) -> Shot {
+    let ready = std::cell::Cell::new(false);
+    let mut harness = Harness::builder().with_size(size).build_ui_state(
+        move |ui, state: &mut AppState| {
+            if !ready.replace(true) {
+                // Snapshots must show the fonts the app really uses, or they
+                // review a layout nobody will ever see.
+                remu_desk::fonts::install(ui.ctx());
+                theme::apply(ui.ctx(), state.palette);
+                let picture = || remote_picture(ui.ctx());
+                if let Some(session) = state.session.as_mut().filter(|s| s.role_is_controller) {
+                    if session.channels_open {
+                        session.frame.get_or_insert_with(picture);
+                    }
+                }
+                if let Some(ended) = state.ended.as_mut().filter(|e| e.returning()) {
+                    ended.frame.get_or_insert_with(|| remote_picture(ui.ctx()));
+                }
+            }
+            let mut out: Vec<Action> = Vec::new();
+            // The harness keeps a margin around what it draws; a window has
+            // none.
+            let whole = ui.ctx().content_rect();
+            let mut window = ui.new_child(egui::UiBuilder::new().max_rect(whole));
+            window.set_clip_rect(whole);
+            views::window(&mut window, state, &mut out);
+        },
+        state,
+    );
+    // Steps rather than `run`: a call that rings never stops asking for
+    // frames. Enough of them for every movement to have finished.
+    harness.run_steps(6);
+    harness
 }
 
-/// [`shoot`] in a window of another size, for a screen whose subject sits
-/// below the fold of the default one.
-fn shoot_at(name: &str, size: egui::Vec2, mut state: AppState) {
-    let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
-        // Snapshots must show the fonts the app really uses, or they
-        // review a layout nobody will ever see.
-        remu_desk::fonts::install(ui.ctx());
-        theme::apply(ui.ctx(), state.palette);
-        let p = state.palette;
-        let mut out: Vec<Action> = Vec::new();
-        if let Some(session) = state.session.as_mut().filter(|s| s.role_is_controller) {
-            session
-                .frame
-                .get_or_insert_with(|| remote_picture(ui.ctx()));
-        }
-        let immersive = state.immersive();
-        if !immersive {
-            chrome(ui, &state, &mut out);
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(if immersive {
-                egui::Margin::ZERO
-            } else if state.route == Route::Session {
-                egui::Margin::same(theme::space::SM as i8)
-            } else {
-                egui::Margin::symmetric(theme::space::XL as i8, theme::space::LG as i8)
-            }))
-            .show(ui, |ui| views::show_route(ui, &state, &mut out));
-
-        if state.incoming.is_some() {
-            views::incoming_dialog::show(ui, &state, &mut out);
-        }
-        views::toasts::show(ui, &state, &mut out);
-    });
-
-    // Two passes: egui is immediate-mode and several widgets size themselves
-    // from the previous frame, so a single pass captures a half-settled layout.
-    harness.run();
-    harness.run();
+fn shoot(name: &str, state: AppState) -> SnapshotResults {
+    let mut harness = window(SIZE, state);
     harness.snapshot(name);
+    harness.take_snapshot_results()
 }
 
-fn chrome(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
-    let p = state.palette;
-    egui::Panel::left("sidebar")
-        .exact_size(app::SIDEBAR_WIDTH)
-        .resizable(false)
-        .frame(
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(egui::Stroke::new(1.0, p.line))
-                .inner_margin(egui::Margin {
-                    left: theme::space::MD as i8,
-                    right: theme::space::MD as i8,
-                    top: (theme::space::MD + app::TITLEBAR_INSET) as i8,
-                    bottom: theme::space::MD as i8,
-                }),
-        )
-        .show(ui, |ui| views::sidebar::show(ui, state, out));
-
-    egui::Panel::top("topbar")
-        .exact_size(app::TOPBAR_HEIGHT)
-        .resizable(false)
-        .frame(
-            egui::Frame::new()
-                .fill(p.surface)
-                .inner_margin(egui::Margin::symmetric(
-                    theme::space::LG as i8,
-                    theme::space::SM as i8,
-                )),
-        )
-        .show(ui, |ui| views::topbar::show(ui, state, out));
-
-    egui::Panel::bottom("statusbar")
-        .exact_size(app::STATUSBAR_HEIGHT)
-        .resizable(false)
-        .frame(
-            egui::Frame::new()
-                .fill(p.surface)
-                .inner_margin(egui::Margin::symmetric(
-                    theme::space::LG as i8,
-                    theme::space::XS as i8,
-                )),
-        )
-        .show(ui, |ui| views::statusbar::show(ui, state, out));
+/// The same screen in the light theme.
+fn shoot_light(name: &str, mut state: AppState) -> SnapshotResults {
+    state.palette = Palette::LIGHT;
+    state.settings.theme = remu_proto::Theme::Light;
+    state.saved.theme = remu_proto::Theme::Light;
+    shoot(&format!("{name}_light"), state)
 }
 
-/// A stand-in for the other computer's screen: bands of colour, so a picture
-/// drawn in the wrong place or at the wrong size shows.
+fn shoot_narrow(name: &str, state: AppState) -> SnapshotResults {
+    let mut harness = window(NARROW, state);
+    harness.snapshot(format!("{name}_narrow"));
+    harness.take_snapshot_results()
+}
+
+/// One result for a test that takes several.
+fn shots(all: impl IntoIterator<Item = SnapshotResults>) {
+    let mut merged = SnapshotResults::new();
+    all.into_iter().for_each(|one| merged.extend(one));
+}
+
+/// Dark, light, and beside another window.
+fn shoot_all(name: &str, state: impl Fn() -> AppState) {
+    shots([
+        shoot(name, state()),
+        shoot_light(name, state()),
+        shoot_narrow(name, state()),
+    ]);
+}
+
+/// A stand-in for the other computer's screen: a desktop with a window open
+/// on it, so a picture drawn in the wrong place or at the wrong size shows.
 fn remote_picture(ctx: &egui::Context) -> (egui::TextureHandle, [u32; 2]) {
-    let pixels = (0..108u8)
-        .flat_map(|y| (0..192u8).map(move |x| egui::Color32::from_rgb(x, y * 2, 120)))
-        .collect();
-    let image = egui::ColorImage::new([192, 108], pixels);
+    const W: usize = 960;
+    const H: usize = 540;
+    let mut image = egui::ColorImage::filled([W, H], egui::Color32::BLACK);
+    for y in 0..H {
+        for x in 0..W {
+            let (u, v) = (x as f32 / W as f32, y as f32 / H as f32);
+            let glow =
+                (1.0 - ((u - 0.78).powi(2) * 1.2 + (v - 0.12).powi(2) * 2.0).sqrt()).max(0.0);
+            let mix = |dark: f32, light: f32| (dark + (light - dark) * glow) as u8;
+            image[(x, y)] =
+                egui::Color32::from_rgb(mix(17.0, 79.0), mix(39.0, 143.0), mix(54.0, 140.0));
+        }
+    }
+    let mut fill = |x: usize, y: usize, w: usize, h: usize, hex: u32| {
+        let color = egui::Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+        for row in y..(y + h).min(H) {
+            for col in x..(x + w).min(W) {
+                image[(col, row)] = color;
+            }
+        }
+    };
+    for n in 0..3 {
+        fill(24, 26 + n * 64, 34, 28, 0xd9e6e8);
+        fill(18, 60 + n * 64, 46, 5, 0xbdd0d3);
+    }
+    fill(190, 90, 590, 330, 0xfbfbfc);
+    fill(190, 90, 590, 28, 0xe9ecf0);
+    fill(204, 101, 170, 6, 0x5c6675);
+    fill(752, 101, 14, 6, 0x5c6675);
+    for (n, width) in [150, 96, 124, 170, 88, 140].into_iter().enumerate() {
+        let y = 160 + n * 38;
+        if n == 1 {
+            fill(190, y - 14, 590, 34, 0xd6e6fb);
+        }
+        fill(204, y, width, 6, 0x4a5362);
+        fill(430, y, 70, 6, 0x8a93a1);
+        fill(560, y, 90, 6, 0x8a93a1);
+        fill(712, y, 44, 6, 0x8a93a1);
+        fill(190, y + 20, 590, 1, 0xe6e9ee);
+    }
+    fill(0, H - 30, W, 30, 0x0f1d28);
+    for n in 0..4 {
+        fill(14 + n * 30, H - 22, 16, 14, 0x8fb3b8);
+    }
     let texture = ctx.load_texture("remote", image, egui::TextureOptions::LINEAR);
     (texture, [1920, 1080])
+}
+
+fn peer(id: u32) -> PeerId {
+    PeerId::new(id).expect("valid id")
 }
 
 fn base(route: Route) -> AppState {
     AppState {
         route,
         palette: Palette::DARK,
-        version: "0.1.0".to_owned(),
+        version: "0.3.0".to_owned(),
         platform: "macos".to_owned(),
         ..AppState::default()
     }
 }
 
-/// A desk that has been used: an ID issued, contacts saved, relay connected.
+/// A desk that has been used: an ID issued, desks known, relay connected.
 fn lived_in(route: Route) -> AppState {
     let mut state = base(route);
-    state.my_id = Some(remu_proto::PeerId::new(482_100_337).expect("valid id"));
-    state.link = remu_desk::state::LinkStatus::Ready;
-    state.settings.alias = "Ahmed — MacBook Pro".to_owned();
-    // Ages, not instants. The Recent list renders this column through
-    // `format_ago`, which subtracts from the clock — so a fixed timestamp makes
-    // the committed image drift by a day every day, and the snapshot was
-    // failing on nothing but the calendar.
-    //
-    // One age each for the minutes, hours and days branches of `format_ago`
-    // ("never" and "just now" are its unit tests' business, not a lived-in
-    // list's). `format_ago` floors, so each age sits half a unit above a whole
-    // one: a render seconds slower than this line still floors to the same
-    // label, and could only reach the next one after half a unit.
+    state.my_id = Some(peer(482_100_337));
+    state.link = LinkStatus::Ready;
+    state.desk_id.standing = IdStanding::Own;
+    state.settings.alias = "Front office Mac".to_owned();
+    state.saved = state.settings.clone();
+    // Ages, not instants. The list says how long ago each was, so a fixed
+    // timestamp would make the committed image drift by a day every day. Each
+    // sits half a unit above a whole one: a render seconds slower than this
+    // line still reads the same.
     state.history = [
-        (
-            987_654_321u32,
-            "Reception PC",
-            true,
-            12 * MINUTE + 30 * SECOND,
-        ),
-        (
-            903_771_204,
-            "Warehouse terminal",
-            true,
-            3 * HOUR + 30 * MINUTE,
-        ),
-        (115_640_982, "Site office", false, 5 * DAY + 12 * HOUR),
+        (987_654_321, "Reception PC", true, 2 * HOUR + HOUR / 2),
+        (903_771_204, "Warehouse terminal", true, DAY + DAY / 2),
+        (268_140_775, "Accounts laptop", true, 3 * DAY + DAY / 2),
+        (741_902_338, "File server", true, 8 * DAY + DAY / 2),
+        (115_640_982, "Site office", false, DAY + DAY / 3),
+        (330_918_456, "Meeting room", false, 4 * DAY + DAY / 2),
+        (652_207_419, "Front desk Mac", false, 15 * DAY),
+        (428_516_093, "", false, 22 * DAY),
     ]
     .into_iter()
-    .map(|(id, alias, favorite, age)| remu_proto::ConnectionRecord {
-        peer_id: remu_proto::PeerId::new(id).expect("valid id"),
-        alias: Some(alias.to_owned()),
+    .map(|(id, alias, favorite, age)| ConnectionRecord {
+        peer_id: peer(id),
+        alias: (!alias.is_empty()).then(|| alias.to_owned()),
         last_connected_at: now_ms() - age,
         favorite,
     })
@@ -186,9 +212,7 @@ fn lived_in(route: Route) -> AppState {
     state
 }
 
-const SECOND: u64 = 1_000;
-const MINUTE: u64 = 60 * SECOND;
-const HOUR: u64 = 60 * MINUTE;
+const HOUR: u64 = 60 * 60 * 1_000;
 const DAY: u64 = 24 * HOUR;
 
 /// The same clock the views read, so an age computed here and rendered there
@@ -200,24 +224,73 @@ fn now_ms() -> u64 {
         .expect("a clock at or after the epoch")
 }
 
+// --- home --------------------------------------------------------------------
+
 #[test]
-fn new_connection_empty() {
-    shoot("new_connection_empty", base(Route::NewConnection));
+fn home() {
+    shoot_all("home", || lived_in(Route::Home));
 }
 
 #[test]
-fn new_connection_lived_in() {
-    shoot("new_connection", lived_in(Route::NewConnection));
+fn home_on_the_first_launch() {
+    let mut state = base(Route::Home);
+    state.link = LinkStatus::Connecting;
+    shoot("home_empty", state);
 }
 
 #[test]
-fn recent_sessions() {
-    shoot("recent", lived_in(Route::Recent));
+fn home_with_the_pointer_on_a_desk() {
+    let mut harness = window(SIZE, lived_in(Route::Home));
+    harness.hover_at(egui::pos2(260.0, 590.0));
+    harness.run_steps(4);
+    harness.snapshot("home_hover");
+}
+
+fn calling() -> AppState {
+    let mut state = lived_in(Route::Home);
+    state.calling = Some(CallingUi {
+        peer: peer(987_654_321),
+        with_password: false,
+    });
+    state.link = LinkStatus::Asking;
+    state
 }
 
 #[test]
-fn address_book() {
-    shoot("address_book", lived_in(Route::AddressBook));
+fn home_while_a_call_rings() {
+    shots([
+        shoot("home_calling", calling()),
+        shoot_narrow("home_calling", calling()),
+    ]);
+}
+
+#[test]
+fn home_after_a_password_was_refused() {
+    let state = || {
+        let mut state = lived_in(Route::Home);
+        state.connect_id = "987 654 321".into();
+        state.connect_password = "hunter2222".into();
+        state.refused = Some(RefusedUi {
+            text: "The password is not right. Clear the password to ask someone there instead."
+                .into(),
+            field: RefusedField::Password,
+        });
+        state
+    };
+    shots([
+        shoot("home_wrong_password", state()),
+        shoot_light("home_wrong_password", state()),
+    ]);
+}
+
+#[test]
+fn home_offline_with_an_id_that_was_replaced() {
+    let mut state = lived_in(Route::Home);
+    state.link = LinkStatus::Failed("Could not reach remu.guardyn.dev. Trying again.".into());
+    state.desk_id.standing = IdStanding::Moved {
+        from: peer(111_222_333),
+    };
+    shoot("home_new_id", state);
 }
 
 /// A Mac that has asked for screen recording and not yet reopened, so the
@@ -231,94 +304,229 @@ fn needs_screen_recording(mut state: AppState) -> AppState {
     state
 }
 
-#[test]
-fn settings() {
-    shoot(
-        "settings",
-        needs_screen_recording(lived_in(Route::Settings)),
-    );
-}
-
-/// The permission rows at the foot of Settings, which the default window
-/// leaves below the fold.
-#[test]
-fn settings_permissions() {
-    shoot_at(
-        "settings_permissions",
-        egui::vec2(1180.0, 1180.0),
-        needs_screen_recording(lived_in(Route::Settings)),
-    );
-}
-
 /// The card a Mac shows on the home screen until it can be controlled.
 #[test]
 fn mac_setup_card() {
-    let mut state = needs_screen_recording(lived_in(Route::NewConnection));
-    state.permissions.accessibility = PermissionState::Denied;
-    shoot("mac_setup", state);
+    shoot_all("mac_setup", || {
+        let mut state = needs_screen_recording(lived_in(Route::Home));
+        state.permissions.accessibility = PermissionState::Denied;
+        state
+    });
 }
 
 /// Run from the disk image: the card asks for the move before anything else.
 #[test]
 fn mac_setup_from_the_disk_image() {
-    let mut state = lived_in(Route::NewConnection);
+    let mut state = lived_in(Route::Home);
     state.permissions.screen_recording = PermissionState::Denied;
     state.permissions.accessibility = PermissionState::Denied;
     state.mac_setup.location = AppLocation::Transient("/Volumes/Remu/Remu.app".into());
     // After "Not now" on an earlier launch, so the line saying so is shown.
+    state.saved.mac_setup_auto_open = false;
     state.settings.mac_setup_auto_open = false;
     shoot("mac_setup_disk_image", state);
 }
 
+// --- desks and about -----------------------------------------------------------
+
+#[test]
+fn desks() {
+    shoot_all("desks", || {
+        let mut state = lived_in(Route::Desks);
+        state.toasts = vec![Toast {
+            id: 1,
+            kind: ToastKind::Ok,
+            text: "Removed Stock room".into(),
+            expires_at: Instant::now() + Duration::from_secs(600),
+            action: Some(("Undo", Box::new(Action::CloseDeskForm))),
+        }];
+        state
+    });
+}
+
+#[test]
+fn desks_while_adding_one() {
+    let mut state = lived_in(Route::Desks);
+    state.desk_form = Some(DeskForm::Add);
+    state.new_contact_id = "115 640 982".into();
+    let mut harness = window(SIZE, state);
+    harness.hover_at(egui::pos2(400.0, 360.0));
+    harness.run_steps(4);
+    harness.snapshot("desks_add");
+}
+
+#[test]
+fn desks_with_none_yet() {
+    shoot("desks_empty", base(Route::Desks));
+}
+
 #[test]
 fn about() {
-    shoot("about", lived_in(Route::About));
+    shots([
+        shoot("about", lived_in(Route::About)),
+        shoot_light("about", lived_in(Route::About)),
+    ]);
 }
 
 #[test]
-fn light_theme() {
-    let mut state = lived_in(Route::NewConnection);
-    state.palette = Palette::LIGHT;
-    state.settings.theme = remu_proto::Theme::Light;
-    shoot("new_connection_light", state);
+fn toasts_of_every_kind() {
+    let mut state = lived_in(Route::Home);
+    let toast = |id, kind, text: &str| Toast {
+        id,
+        kind,
+        text: text.into(),
+        expires_at: Instant::now() + Duration::from_secs(600),
+        action: None,
+    };
+    state.toasts = vec![
+        toast(1, ToastKind::Info, "The caller hung up"),
+        toast(2, ToastKind::Ok, "ID copied"),
+        toast(
+            3,
+            ToastKind::Error,
+            "Could not reopen Remu (no such file). Quit it and open it again.",
+        ),
+    ];
+    shoot("toasts", state);
+}
+
+// --- settings ------------------------------------------------------------------
+
+fn settings_section(section: Section) -> AppState {
+    let mut state = needs_screen_recording(lived_in(Route::Settings));
+    state.section = section;
+    state
 }
 
 #[test]
-fn incoming_request_prompt() {
-    let mut state = lived_in(Route::NewConnection);
-    state.incoming = Some(remu_desk::state::IncomingRequest {
-        from: remu_proto::PeerId::new(555_666_777).expect("valid id"),
-        from_alias: Some("Warehouse terminal".to_owned()),
-        session_id: remu_proto::SessionId::random(),
+fn settings_general() {
+    shoot_all("settings", || {
+        let mut state = settings_section(Section::General);
+        state.settings.alias = "Front office".into();
+        state
+    });
+}
+
+#[test]
+fn settings_who_can_connect() {
+    shoot_all("settings_access", || {
+        let mut state = settings_section(Section::Access);
+        state.settings.accept_policy = AcceptPolicy::PasswordOrPrompt;
+        state.settings.unattended_password = "correct horse".into();
+        state.saved = state.settings.clone();
+        state
+    });
+}
+
+#[test]
+fn settings_picture() {
+    shoot("settings_picture", settings_section(Section::Picture));
+}
+
+#[test]
+fn settings_files() {
+    shoot("settings_files", settings_section(Section::Files));
+}
+
+#[test]
+fn settings_network() {
+    shots([
+        shoot("settings_network", settings_section(Section::Network)),
+        shoot_narrow("settings_network", settings_section(Section::Network)),
+    ]);
+}
+
+#[test]
+fn settings_permissions() {
+    shoot(
+        "settings_permissions",
+        settings_section(Section::Permissions),
+    );
+}
+
+// --- the question ----------------------------------------------------------------
+
+fn asked_by(id: u32, claims: Option<&str>) -> AppState {
+    let mut state = lived_in(Route::Home);
+    state.saved.allow_files = false;
+    state.incoming = Some(IncomingRequest {
+        from: peer(id),
+        from_alias: claims.map(str::to_owned),
+        session_id: SessionId::random(),
         needs_password: false,
     });
-    shoot("incoming_request", state);
+    state
 }
 
-/// The host's side of a session with the files panel open: one row for each
-/// state a row is usually seen in. The host draws a still card where the
-/// controller would draw the remote screen, so there is no spinner to catch
-/// mid-turn.
 #[test]
-fn session_with_the_files_panel_open() {
-    use remu_desk::state::{SessionUi, SidePanel, TransferFailure, TransferPhase, TransferRow};
+fn asked_by_a_desk_that_is_saved() {
+    shoot_all("incoming", || asked_by(115_640_982, Some("SITE-PC-2")));
+}
 
+#[test]
+fn asked_by_a_stranger_with_a_name() {
+    let state = || {
+        let mut state = asked_by(555_666_777, Some("Reception PC"));
+        state.saved.accept_policy = AcceptPolicy::PasswordOrPrompt;
+        state.saved.unattended_password = "correct horse".into();
+        if let Some(incoming) = state.incoming.as_mut() {
+            incoming.needs_password = true;
+        }
+        state
+    };
+    shots([
+        shoot("incoming_stranger", state()),
+        shoot_light("incoming_stranger", state()),
+    ]);
+}
+
+// --- sessions --------------------------------------------------------------------
+
+fn display(n: u32, name: &str, accepts_input: bool) -> DisplayInfo {
+    DisplayInfo {
+        id: format!("display:{n}"),
+        name: name.to_owned(),
+        width: 1920,
+        height: 1080,
+        primary: n == 1,
+        accepts_input,
+    }
+}
+
+fn controlling() -> AppState {
     let mut state = lived_in(Route::Session);
-    let mut session = SessionUi::new(
-        remu_proto::PeerId::new(987_654_321).expect("valid id"),
-        false,
-    );
+    let mut session = SessionUi::new(peer(987_654_321), true);
     session.remote_alias = Some("Reception PC".to_owned());
     session.channels_open = true;
-    session.panel = SidePanel::Files;
-    session.permissions = state.settings.host_permissions();
-    let rows = [
+    session.pinned = true;
+    session.host_os = Some(remu_proto::DeskOs::Windows);
+    session.stats = Some(remu_proto::SessionStats {
+        fps: 58.0,
+        bitrate_kbps: 4200,
+        rtt_ms: 18,
+        dropped_frames: 0,
+    });
+    session.apply_display_list(
+        vec![
+            display(1, "Dell U2720Q", true),
+            display(2, "HP E24", true),
+            display(3, "Projector", false),
+        ],
+        "display:1".into(),
+    );
+    state.session = Some(session);
+    state.link = LinkStatus::Connected;
+    state
+}
+
+fn files() -> Vec<TransferRow> {
+    [
         (
             "quarterly-report.pdf",
             2_400_000,
             2_400_000,
             false,
-            TransferPhase::Saved("/Users/ahmed/Downloads/quarterly-report (2).pdf".into()),
+            TransferPhase::Saved("/Users/sam/Downloads/quarterly-report (2).pdf".into()),
         ),
         (
             "screenshot.png",
@@ -335,105 +543,202 @@ fn session_with_the_files_panel_open() {
             TransferPhase::Cancelled { by_peer: true },
         ),
         (
-            "site-survey.mov",
+            "site-survey-second-floor-with-measurements.mov",
             184_000_000,
             61_500_000,
             true,
             TransferPhase::Active,
         ),
         ("invoice-0419.pdf", 91_233, 0, false, TransferPhase::Offered),
-    ];
-    session.transfers = rows
-        .into_iter()
-        .enumerate()
-        .map(
-            |(n, (name, size, transferred, outgoing, phase))| TransferRow {
-                transfer_id: uuid::Uuid::from_u128(n as u128 + 1),
-                name: name.to_owned(),
-                size,
-                transferred,
-                outgoing,
-                phase,
-            },
-        )
-        .collect();
-    state.session = Some(session);
-    state.link = remu_desk::state::LinkStatus::Connected;
-    shoot("session_files", state);
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(n, (name, size, transferred, outgoing, phase))| TransferRow {
+            transfer_id: uuid::Uuid::from_u128(n as u128 + 1),
+            name: name.to_owned(),
+            size,
+            transferred,
+            outgoing,
+            phase,
+        },
+    )
+    .collect()
 }
 
-fn controlling() -> AppState {
-    use remu_desk::state::SessionUi;
+fn chat() -> Vec<ChatLine> {
+    [
+        (false, "The printer says it is out of paper but it is not"),
+        (false, "Can you look?"),
+        (true, "Yes, give me a minute"),
+        (
+            true,
+            "It was the second tray. I have set it to use the first one, try it now.",
+        ),
+        (false, "Printing. Thank you!"),
+    ]
+    .into_iter()
+    .map(|(mine, text)| ChatLine {
+        mine,
+        text: text.to_owned(),
+        at: 1_700_000_000_000,
+    })
+    .collect()
+}
 
-    let mut state = lived_in(Route::Session);
-    let mut session = SessionUi::new(
-        remu_proto::PeerId::new(987_654_321).expect("valid id"),
-        true,
-    );
-    session.remote_alias = Some("Reception PC".to_owned());
-    session.channels_open = true;
-    session.host_os = Some(remu_proto::DeskOs::Windows);
-    session.stats = Some(remu_proto::SessionStats {
-        fps: 58.0,
-        bitrate_kbps: 4200,
-        rtt_ms: 18,
-        dropped_frames: 0,
-    });
-    state.session = Some(session);
-    state.link = remu_desk::state::LinkStatus::Connected;
+fn with_session(mut state: AppState, change: impl FnOnce(&mut SessionUi)) -> AppState {
+    change(state.session.as_mut().expect("a session"));
     state
 }
 
 #[test]
-fn controlling_another_computer() {
-    shoot("session_controlling", controlling());
+fn session() {
+    shots([
+        shoot("session", controlling()),
+        shoot_narrow("session", controlling()),
+    ]);
 }
 
-/// The same in fullscreen, on entering it, while its toolbar is still out.
-/// The toolbar sits lower on macOS, under the menu bar, and the baseline is
-/// the macOS one.
+/// The toolbar is away, and what must not be missed is on the handle.
 #[test]
-#[cfg(target_os = "macos")]
-fn controlling_another_computer_in_fullscreen() {
-    let mut state = controlling();
-    state.fullscreen = true;
-    if let Some(session) = state.session.as_mut() {
-        session.view_only = true;
+fn session_with_the_toolbar_away() {
+    let state = with_session(controlling(), |s| {
+        s.pinned = false;
+        s.view_only = true;
+    });
+    let mut harness = window(SIZE, state);
+    // It stays for a few seconds after the first picture.
+    harness.run_steps(24);
+    harness.snapshot("session_hidden");
+}
+
+#[test]
+fn session_menus() {
+    use egui_kittest::kittest::Queryable;
+    let results = [
+        ("Keys", "session_keys"),
+        ("Fit", "session_view"),
+        ("Clipboard", "session_clipboard"),
+    ]
+    .map(|(tool, name)| {
+        let mut harness = window(SIZE, controlling());
+        harness.get_by_label(tool).click();
+        harness.run_steps(4);
+        harness.snapshot(name);
+        harness.take_snapshot_results()
+    });
+    shots(results);
+}
+
+#[test]
+fn session_with_the_files_open() {
+    let state = || {
+        with_session(controlling(), |s| {
+            s.transfers = files();
+            s.panel = SidePanel::Files;
+        })
+    };
+    shots([
+        shoot("session_files", state()),
+        shoot_narrow("session_files", state()),
+    ]);
+}
+
+#[test]
+fn session_with_the_chat_open() {
+    let state = with_session(controlling(), |s| {
+        s.chat = chat();
+        s.panel = SidePanel::Chat;
+    });
+    shoot("session_chat", state);
+}
+
+#[test]
+fn session_before_its_first_picture() {
+    let mut harness = window(SIZE, controlling());
+    if let Some(session) = harness.state_mut().session.as_mut() {
+        session.frame = None;
     }
-    shoot("session_fullscreen", state);
+    harness.run_steps(6);
+    harness.snapshot("session_starting");
 }
 
-#[test]
-fn a_session_that_was_lost() {
+fn over(by: EndedBy, reconnect: Option<Reconnect>) -> AppState {
     let mut state = lived_in(Route::Session);
-    state.ended = Some(remu_desk::state::EndedUi {
-        remote: remu_proto::PeerId::new(987_654_321).expect("valid id"),
+    state.ended = Some(EndedUi {
+        remote: peer(987_654_321),
         alias: Some("Reception PC".to_owned()),
+        controller: true,
+        by,
         why: "The other desk went offline.".to_owned(),
-        reconnect: remu_desk::reconnect::Reconnect::Offered {
-            note: Some("The other desk is in another session.".to_owned()),
-            password_gone: false,
-        },
+        lasted: Duration::from_secs(12 * 60),
+        reconnect,
         view_only: false,
         view_mode: remu_desk::stage_view::ViewMode::Fit,
+        pinned: false,
+        frame: None,
     });
-    shoot("session_lost", state);
+    state
 }
 
-/// The narrowest supported window. Catches the negative-width panics and the
-/// squeezed two-column layouts that only appear when the user drags the frame in.
 #[test]
-fn narrow_window_does_not_panic_or_overflow() {
-    let state = lived_in(Route::NewConnection);
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(880.0, 560.0))
-        .build_ui(move |ui| {
-            remu_desk::fonts::install(ui.ctx());
-            theme::apply(ui.ctx(), state.palette);
-            let mut out: Vec<Action> = Vec::new();
-            egui::CentralPanel::default().show(ui, |ui| views::show_route(ui, &state, &mut out));
+fn session_being_got_back() {
+    shoot(
+        "session_reconnecting",
+        over(EndedBy::Nobody, Some(Reconnect::Calling)),
+    );
+}
+
+#[test]
+fn session_that_ended() {
+    shoot_all("session_ended", || over(EndedBy::You, None));
+}
+
+#[test]
+fn session_that_was_lost() {
+    let offered = Reconnect::Offered {
+        note: Some("That desk is already in a session.".to_owned()),
+        password_gone: true,
+    };
+    shoot("session_lost", over(EndedBy::Nobody, Some(offered)));
+}
+
+fn being_controlled() -> AppState {
+    let mut state = lived_in(Route::Session);
+    let mut session = SessionUi::new(peer(115_640_982), false);
+    session.remote_alias = Some("Site office".to_owned());
+    session.channels_open = true;
+    session.permissions = state.saved.host_permissions();
+    session.apply_display_list(
+        vec![display(1, "Built-in display", true)],
+        "display:1".into(),
+    );
+    state.session = Some(session);
+    state.link = LinkStatus::Connected;
+    state
+}
+
+#[test]
+fn being_controlled_by_another_desk() {
+    shoot_all("sharing", being_controlled);
+}
+
+/// A stranger, on a Mac that cannot be typed on yet, with the files open.
+#[test]
+fn being_controlled_with_the_files_open() {
+    let state = || {
+        let mut state = with_session(being_controlled(), |s| {
+            s.remote = peer(555_666_777);
+            s.remote_alias = None;
+            s.claims = Some("Reception PC".into());
+            s.transfers = files();
+            s.panel = SidePanel::Files;
         });
-    harness.run();
-    harness.run();
-    harness.snapshot("narrow_new_connection");
+        state.permissions.accessibility = PermissionState::Denied;
+        state
+    };
+    shots([
+        shoot("sharing_files", state()),
+        shoot_light("sharing_files", state()),
+    ]);
 }

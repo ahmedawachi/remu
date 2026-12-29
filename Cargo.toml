@@ -7,7 +7,7 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/remu-app/remu"
+repository = "https://github.com/ahmedawachi/remu"
 authors = ["The Remu contributors"]
 
 [workspace.dependencies]

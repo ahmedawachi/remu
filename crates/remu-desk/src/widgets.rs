@@ -261,26 +261,30 @@ pub fn format_bytes(n: u64) -> String {
     }
 }
 
-/// "just now" / "12m ago" / "3h ago" / "5d ago", as the Recent list shows it.
+/// How long ago a desk was last reached, in words.
 ///
 /// A timestamp in the future (a clock that moved backwards, or a file synced
-/// from another machine) reads as "just now" rather than a negative age.
+/// from another machine) reads as "Just now" rather than a negative age.
 pub fn format_ago(now_ms: u64, then_ms: u64) -> String {
     if then_ms == 0 {
-        return "never".to_owned();
+        return "Not connected yet".to_owned();
     }
+    let count = |n: u64, unit: &str| {
+        let s = if n == 1 { "" } else { "s" };
+        format!("{n} {unit}{s} ago")
+    };
     let minutes = now_ms.saturating_sub(then_ms) / 60_000;
-    if minutes < 1 {
-        return "just now".to_owned();
+    let (hours, days) = (minutes / 60, minutes / (60 * 24));
+    match (days, hours, minutes) {
+        (0, 0, 0) => "Just now".to_owned(),
+        (0, 0, m) => count(m, "minute"),
+        (0, h, _) => count(h, "hour"),
+        (1, ..) => "Yesterday".to_owned(),
+        (d @ 2..=6, ..) => count(d, "day"),
+        (d @ 7..=59, ..) => count(d / 7, "week"),
+        (d @ 60..=729, ..) => count(d / 30, "month"),
+        (d, ..) => count(d / 365, "year"),
     }
-    if minutes < 60 {
-        return format!("{minutes}m ago");
-    }
-    let hours = minutes / 60;
-    if hours < 24 {
-        return format!("{hours}h ago");
-    }
-    format!("{}d ago", hours / 24)
 }
 
 // --- the letterbox maths -------------------------------------------------
@@ -1882,17 +1886,20 @@ mod tests {
     #[test]
     fn formats_how_long_ago_a_contact_was_reached() {
         let now = 1_700_000_000_000u64;
-        assert_eq!(format_ago(now, 0), "never");
-        assert_eq!(format_ago(now, now), "just now");
-        assert_eq!(format_ago(now, now - 5 * 60_000), "5m ago");
-        assert_eq!(format_ago(now, now - 3 * 3_600_000), "3h ago");
-        assert_eq!(format_ago(now, now - 2 * 86_400_000), "2d ago");
+        assert_eq!(format_ago(now, 0), "Not connected yet");
+        assert_eq!(format_ago(now, now), "Just now");
+        assert_eq!(format_ago(now, now - 5 * 60_000), "5 minutes ago");
+        assert_eq!(format_ago(now, now - 3 * 3_600_000), "3 hours ago");
+        assert_eq!(format_ago(now, now - 86_400_000), "Yesterday");
+        assert_eq!(format_ago(now, now - 2 * 86_400_000), "2 days ago");
+        assert_eq!(format_ago(now, now - 7 * 86_400_000), "1 week ago");
+        assert_eq!(format_ago(now, now - 90 * 86_400_000), "3 months ago");
     }
 
     #[test]
     fn a_timestamp_from_the_future_reads_as_just_now() {
         // A clock that moved backwards must not print a wrapped u64 age.
         let now = 1_700_000_000_000u64;
-        assert_eq!(format_ago(now, now + 86_400_000), "just now");
+        assert_eq!(format_ago(now, now + 86_400_000), "Just now");
     }
 }

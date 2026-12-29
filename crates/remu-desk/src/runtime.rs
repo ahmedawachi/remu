@@ -104,6 +104,8 @@ pub enum Command {
     /// Controller side: text to put on the host's clipboard ahead of the paste
     /// keystroke that follows it.
     ShareClipboard(String),
+    /// Controller side: read this computer's clipboard and share its text.
+    SendMyClipboard,
     /// Files to send, from the picker or dropped on the window.
     SendFiles(Vec<PathBuf>),
     AcceptFile(Uuid),
@@ -215,14 +217,26 @@ pub enum Withdrawn {
     SignedInOver,
 }
 
-/// How a session ended.
+/// Who ended a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndedBy {
+    You,
+    Them,
+    /// The connection, or the other computer, went away.
+    Nobody,
+}
+
+/// How a session ended, or a call for one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEnd {
     pub remote: PeerId,
     pub controller: bool,
-    /// In words, for the user.
+    pub by: EndedBy,
+    /// In words, for the user. Empty when `by` says it all.
     pub why: String,
-    /// The call was refused or lost before there was a session to end.
+    /// Set when the other desk, or the relay in its name, turned it away.
+    pub refused: Option<RejectReason>,
+    /// The call was given up, refused or lost before there was a session.
     pub never_opened: bool,
     /// Set when nobody ended it and this desk was controlling: the way back.
     pub reconnect: Option<Reconnect>,
@@ -258,7 +272,11 @@ impl std::fmt::Debug for Update {
                 )
             }
             Update::SessionEnded(end) => {
-                write!(f, "SessionEnded({}, {:?})", end.why, end.reconnect)
+                write!(
+                    f,
+                    "SessionEnded({:?}, {}, {:?})",
+                    end.by, end.why, end.reconnect
+                )
             }
             Update::Reconnect(state) => write!(f, "Reconnect({state:?})"),
             Update::FrameReady { width, height } => write!(f, "FrameReady({width}x{height})"),
@@ -635,6 +653,8 @@ struct Active {
     clipboard_reported: bool,
     /// Both data channels are up.
     channels_open: bool,
+    /// Controller side: the host has let the session in.
+    answered: bool,
     /// Host side: this session began without asking this desk's user — an
     /// unattended password, or "accept everything" — so incoming files are
     /// taken without asking either. There may be nobody there to answer.
@@ -663,6 +683,7 @@ impl Active {
             clipboard_guard: EchoGuard::default(),
             clipboard_reported: false,
             channels_open: false,
+            answered: false,
             auto_accept_files: false,
             transfers: Transfers::new(),
         }
@@ -971,6 +992,12 @@ async fn drive(
                             ui.toast(true, "Already in a session");
                             continue;
                         }
+                        if !relay_ready {
+                            let why = "Not connected to the server. Try again in a moment.";
+                            ui.send(failed_call(peer, EndedBy::Nobody, why.into(), None));
+                            continue;
+                        }
+                        hang_up(&relay, &ui, &mut outgoing_password);
                         let password = Zeroizing::new(password);
                         redial.first_call(peer, &password);
                         outgoing_password = Some(call(&relay, &ui, peer, password));
@@ -986,7 +1013,15 @@ async fn drive(
                     Command::StopReconnecting => {
                         if let Some(shown) = redial.stop() {
                             hang_up(&relay, &ui, &mut outgoing_password);
-                            ui.send(Update::Reconnect(shown));
+                            // The attempt may already have an offer out.
+                            match active.take_if(|a| a.controller && !a.channels_open) {
+                                Some(a) => {
+                                    let remote = a.remote;
+                                    drop(say_goodbye(a, &relay));
+                                    report_end(&ui, remote, true, EndedBy::You, String::new(), Some(shown));
+                                }
+                                None => ui.send(Update::Reconnect(shown)),
+                            }
                         }
                     }
                     Command::ForgetSession => {
@@ -1036,10 +1071,19 @@ async fn drive(
                     Command::EndSession => {
                         if let Some(a) = active.take() {
                             let (remote, controller) = (a.remote, a.controller);
+                            let opened = a.channels_open || !controller;
                             // Not awaited: the user should not wait on it.
                             drop(say_goodbye(a, &relay));
                             redial.forget();
-                            report_end(&ui, remote, controller, "you ended it".into(), None);
+                            if opened {
+                                report_end(&ui, remote, controller, EndedBy::You, String::new(), None);
+                            } else {
+                                report_failed_call(&ui, remote, EndedBy::You, String::new(), None);
+                            }
+                        } else if let Some(remote) = outgoing_password.as_ref().map(|(_, to, _)| *to) {
+                            hang_up(&relay, &ui, &mut outgoing_password);
+                            redial.forget();
+                            report_failed_call(&ui, remote, EndedBy::You, String::new(), None);
                         }
                     }
                     Command::RemoteInput(event) => {
@@ -1068,6 +1112,17 @@ async fn drive(
                     Command::ShareClipboard(text) => {
                         if let Some(a) = active.as_mut().filter(|a| a.controller) {
                             share_clipboard(a, &settings, text, &ui).await;
+                        }
+                    }
+                    Command::SendMyClipboard => {
+                        if let Some(a) = active.as_ref().filter(|a| a.controller) {
+                            // Off this loop: another program can keep a read
+                            // waiting for seconds.
+                            let (session_id, clipboard, tx) =
+                                (a.session_id, clipboard.clone(), copied_tx.clone());
+                            tokio::spawn(async move {
+                                let _ = tx.send((session_id, clipboard.read().await));
+                            });
                         }
                     }
                     Command::SwitchDisplay(source_id) => {
@@ -1125,6 +1180,7 @@ async fn drive(
                     }
                     RelayEvent::Unreachable(err) => {
                         relay_ready = false;
+                        drop_unanswered_call(&ui, &mut outgoing_password, &mut active, &mut redial).await;
                         let sentence = err.to_string();
                         ui.send(Update::Link(LinkStatus::Failed(sentence.clone())));
                         if is_new_relay_problem(&mut relay_problem, err) {
@@ -1133,10 +1189,12 @@ async fn drive(
                     }
                     RelayEvent::Disconnected { reason } => {
                         relay_ready = false;
+                        drop_unanswered_call(&ui, &mut outgoing_password, &mut active, &mut redial).await;
                         ui.send(Update::Link(LinkStatus::Failed(reason)));
                     }
                     RelayEvent::Replaced => {
                         relay_ready = false;
+                        drop_unanswered_call(&ui, &mut outgoing_password, &mut active, &mut redial).await;
                         ui.send(Update::IdInUseElsewhere);
                         ui.send(Update::Link(LinkStatus::Failed(
                             "This desk is in use by another running copy of Remu".into(),
@@ -1195,7 +1253,7 @@ async fn drive(
                         if let Some(a) = active.take() {
                             stop_session(&a).await;
                             redial.forget();
-                            report_end(&ui, a.remote, a.controller, ENDED_THERE.into(), None);
+                            report_end(&ui, a.remote, a.controller, EndedBy::Them, String::new(), None);
                         }
                     }
                     SessionEvent::Control(msg) => match active.as_mut() {
@@ -1250,9 +1308,9 @@ async fn drive(
                                 .then(|| redial.lost(Instant::now(), &why))
                                 .flatten();
                             if a.controller && !a.channels_open && back.is_none() {
-                                report_failed_call(&ui, a.remote, why);
+                                report_failed_call(&ui, a.remote, EndedBy::Nobody, why, None);
                             } else {
-                                report_end(&ui, a.remote, a.controller, why, back);
+                                report_end(&ui, a.remote, a.controller, EndedBy::Nobody, why, back);
                             }
                         }
                     }
@@ -1297,7 +1355,7 @@ async fn drive(
                                 });
                                 stop_session(&a).await;
                                 let why = "The other desk did not answer.".to_owned();
-                                report_end(&ui, a.remote, a.controller, why, Some(shown));
+                                report_end(&ui, a.remote, a.controller, EndedBy::Nobody, why, Some(shown));
                             }
                             None => ui.send(Update::Reconnect(shown)),
                         }
@@ -1320,8 +1378,10 @@ async fn drive(
             }
 
             Some((session_id, read)) = copied_rx.recv() => {
-                if let Some(a) = active.as_mut().filter(|a| a.session_id == session_id && !a.controller) {
-                    send_copied_text(a, &settings, read, &ui).await;
+                match active.as_mut().filter(|a| a.session_id == session_id) {
+                    Some(a) if a.controller => send_my_clipboard(a, &settings, read, &ui).await,
+                    Some(a) => send_copied_text(a, &settings, read, &ui).await,
+                    None => {}
                 }
             }
 
@@ -1329,9 +1389,6 @@ async fn drive(
         }
     }
 }
-
-/// What the user reads when the other desk ends a session.
-const ENDED_THERE: &str = "the other desk ended it";
 
 /// Controller side: places a call. The caller keeps what it returns until the
 /// host's challenge arrives.
@@ -1362,17 +1419,43 @@ fn hang_up(
     }
 }
 
+/// The relay is gone, and with it any answer to a call still waiting for one.
+/// Attempts to get a session back are left alone: they have their own clock.
+async fn drop_unanswered_call(
+    ui: &Emitter,
+    outgoing: &mut Option<(SessionId, PeerId, Zeroizing<String>)>,
+    active: &mut Option<Active>,
+    redial: &mut Redial,
+) {
+    if redial.calling() {
+        return;
+    }
+    let called = outgoing.take().map(|(_, peer, _)| peer);
+    let offered = active.take_if(|a| a.controller && !a.answered);
+    if let Some(a) = offered.as_ref() {
+        stop_session(a).await;
+    }
+    if let Some(peer) = called.or(offered.map(|a| a.remote)) {
+        redial.forget();
+        let why = "The connection to the server was lost. Try again in a moment.";
+        report_failed_call(ui, peer, EndedBy::Nobody, why.into(), None);
+    }
+}
+
 fn report_end(
     ui: &Emitter,
     remote: PeerId,
     controller: bool,
+    by: EndedBy,
     why: String,
     reconnect: Option<Reconnect>,
 ) {
     ui.send(Update::SessionEnded(SessionEnd {
         remote,
         controller,
+        by,
         why,
+        refused: None,
         never_opened: false,
         reconnect,
     }));
@@ -1380,15 +1463,27 @@ fn report_end(
 }
 
 /// The controller's call ended before the session opened, and is not retried.
-fn report_failed_call(ui: &Emitter, remote: PeerId, why: String) {
-    ui.send(Update::SessionEnded(SessionEnd {
+fn report_failed_call(
+    ui: &Emitter,
+    remote: PeerId,
+    by: EndedBy,
+    why: String,
+    refused: Option<RejectReason>,
+) {
+    ui.send(failed_call(remote, by, why, refused));
+    ui.send(Update::Link(LinkStatus::Ready));
+}
+
+fn failed_call(remote: PeerId, by: EndedBy, why: String, refused: Option<RejectReason>) -> Update {
+    Update::SessionEnded(SessionEnd {
         remote,
         controller: true,
+        by,
         why,
+        refused,
         never_opened: true,
         reconnect: None,
-    }));
-    ui.send(Update::Link(LinkStatus::Ready));
+    })
 }
 
 /// Ends a session on purpose, and says so.
@@ -1501,6 +1596,28 @@ async fn share_clipboard(active: &mut Active, settings: &Settings, text: String,
     {
         Ok(()) => active.clipboard_guard.synced(&text),
         Err(err) => tracing::debug!(%err, "could not send clipboard text"),
+    }
+}
+
+/// Controller side: sends the clipboard because the user asked for it, so
+/// every way it can come to nothing is said.
+async fn send_my_clipboard(
+    active: &mut Active,
+    settings: &Settings,
+    read: Result<Option<String>, ClipboardError>,
+    ui: &Emitter,
+) {
+    match read {
+        Ok(Some(text)) if !text.is_empty() => {
+            // Asked for by hand: it goes again even if it went before.
+            active.clipboard_guard = EchoGuard::default();
+            share_clipboard(active, settings, text.clone(), ui).await;
+            if !active.clipboard_guard.worth_sending(&text) {
+                ui.toast(false, "Clipboard sent");
+            }
+        }
+        Ok(_) => ui.toast(true, "Your clipboard has no text"),
+        Err(err) => ui.toast(true, err.to_string()),
     }
 }
 
@@ -1624,6 +1741,9 @@ fn refuse(
     });
 }
 
+/// Characters of another desk's explanation that are shown.
+const MAX_DETAIL_CHARS: usize = 200;
+
 /// What a caller who has to wait is told.
 fn too_many_passwords(wait: Duration) -> String {
     format!(
@@ -1638,17 +1758,25 @@ fn too_many_passwords(wait: Duration) -> String {
 /// rest keep the host's own `detail`, which is the part only it knows.
 fn refusal_text(reason: RejectReason, detail: Option<String>) -> String {
     let own = match reason {
-        RejectReason::BadPassword => "The password was not accepted.",
+        RejectReason::BadPassword => "That password was not accepted.",
         RejectReason::RateLimited => "Too many attempts. Wait a few minutes and try again.",
-        RejectReason::Declined => "The person there declined.",
-        RejectReason::Busy => "That desk is busy.",
-        RejectReason::PeerOffline => "That desk is offline, or the ID is wrong.",
-        RejectReason::Timeout => "Nobody answered at that desk.",
-        RejectReason::CaptureFailed => "That desk could not share its screen.",
+        RejectReason::Declined => "They declined.",
+        RejectReason::Busy => "That desk is already in a session.",
+        RejectReason::PeerOffline => {
+            "That desk is not online. Check the number, and that Remu is open there."
+        }
+        RejectReason::Timeout => "Nobody answered.",
+        RejectReason::CaptureFailed => {
+            "That computer can't share its screen yet. Someone there has to allow it."
+        }
         RejectReason::Cancelled => "The call was cancelled.",
-        RejectReason::ProtocolMismatch => "That desk runs a different version of Remu.",
-        RejectReason::Other | RejectReason::Unknown => "The other desk refused.",
+        RejectReason::ProtocolMismatch => {
+            "That desk runs a different version of Remu. Update both."
+        }
+        RejectReason::Other | RejectReason::Unknown => "Could not connect.",
     };
+    // The other desk's words, which it can make as long as it likes.
+    let detail = detail.map(|d| d.chars().take(MAX_DETAIL_CHARS).collect::<String>());
     match detail {
         None => own.to_owned(),
         Some(detail)
@@ -1855,17 +1983,20 @@ async fn handle_relay_message(
                 Err(err) => {
                     let why = format!("Could not start the session: {err}");
                     match redial.lost(Instant::now(), &why) {
-                        Some(shown) => ui.send(Update::Reconnect(shown)),
-                        None => ui.toast(true, why),
+                        Some(shown) => {
+                            ui.send(Update::Reconnect(shown));
+                            ui.send(Update::Link(LinkStatus::Ready));
+                        }
+                        None => report_failed_call(ui, from, EndedBy::Nobody, why, None),
                     }
-                    ui.send(Update::Link(LinkStatus::Ready));
                 }
             }
         }
         ServerToClient::Answer {
             sdp, session_id, ..
         } => {
-            if let Some(a) = active.as_ref().filter(|a| a.session_id == session_id) {
+            if let Some(a) = active.as_mut().filter(|a| a.session_id == session_id) {
+                a.answered = true;
                 redial.answered();
                 if let Err(err) = a.peer.accept_answer(sdp).await {
                     ui.toast(true, format!("Bad answer from the peer: {err}"));
@@ -1915,7 +2046,7 @@ async fn handle_relay_message(
                 // The other desk's goodbye; see `say_goodbye`.
                 redial.forget();
                 let controller = ended.as_ref().is_some_and(|a| a.controller);
-                report_end(ui, from, controller, ENDED_THERE.into(), None);
+                report_end(ui, from, controller, EndedBy::Them, String::new(), None);
                 return;
             }
             let mut text = refusal_text(reason, detail);
@@ -1926,10 +2057,12 @@ async fn handle_relay_message(
                     RejectReason::BadPassword | RejectReason::RateLimited
                 )
             {
-                text.push_str(" You can also leave the password empty to ask the person there.");
+                text.push_str(" Clear the password to ask someone there instead.");
             }
             match redial.refused(Instant::now(), reason, &text) {
-                Some(shown) if ended.is_some() => report_end(ui, from, true, text, Some(shown)),
+                Some(shown) if ended.is_some() => {
+                    report_end(ui, from, true, EndedBy::Nobody, text, Some(shown));
+                }
                 Some(shown) => {
                     ui.send(Update::Reconnect(shown));
                     ui.send(Update::Link(LinkStatus::Ready));
@@ -1937,12 +2070,10 @@ async fn handle_relay_message(
                 None => {
                     redial.forget();
                     match ended {
-                        Some(a) if a.controller && !was_up => report_failed_call(ui, from, text),
-                        Some(a) => report_end(ui, from, a.controller, text, None),
-                        None => {
-                            ui.toast(true, format!("Could not connect. {text}"));
-                            ui.send(Update::Link(LinkStatus::Ready));
+                        Some(a) if was_up || !a.controller => {
+                            report_end(ui, from, a.controller, EndedBy::Nobody, text, None);
                         }
+                        _ => report_failed_call(ui, from, EndedBy::Them, text, Some(reason)),
                     }
                 }
             }
@@ -1973,18 +2104,29 @@ async fn handle_relay_message(
                     // and one that vanished. A desk that says goodbye itself
                     // has not, so it vanished; an older one is taken at its
                     // word, as it always was.
-                    let (why, back) = if a.remote_info.is_some() || redial.calling() {
+                    if a.remote_info.is_some() || redial.calling() {
                         let why = "The other desk went offline.";
                         let back = a
                             .controller
                             .then(|| redial.lost(Instant::now(), why))
                             .flatten();
-                        (why, back)
+                        report_end(
+                            ui,
+                            from,
+                            a.controller,
+                            EndedBy::Nobody,
+                            why.to_owned(),
+                            back,
+                        );
                     } else {
                         redial.forget();
-                        ("the other desk hung up", None)
-                    };
-                    report_end(ui, from, a.controller, why.to_owned(), back);
+                        if a.channels_open || !a.controller {
+                            report_end(ui, from, a.controller, EndedBy::Them, String::new(), None);
+                        } else {
+                            let why = "They hung up.".to_owned();
+                            report_failed_call(ui, from, EndedBy::Them, why, None);
+                        }
+                    }
                 }
             }
             ui.send(Update::Link(LinkStatus::Ready));
@@ -2729,7 +2871,6 @@ async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter
         host.capture.keyframe.store(true, Ordering::Relaxed);
         announce_displays(&active.peer, &host.displays, ui).await;
     }
-    ui.toast(false, "Session connected");
 }
 
 /// Controller side: whether the session still waits on its first picture,
@@ -3650,6 +3791,8 @@ mod tests {
         }
         emitter.send(Update::Transfer(saved_row()));
         emitter.send(Update::SessionEnded(SessionEnd {
+            by: EndedBy::Nobody,
+            refused: None,
             remote: peer_id(222_222_222),
             controller: true,
             why: "the other desk ended it".into(),
@@ -4277,7 +4420,7 @@ mod tests {
     fn a_refusal_reads_as_a_sentence_and_keeps_what_the_host_said() {
         assert_eq!(
             refusal_text(RejectReason::PeerOffline, None),
-            "That desk is offline, or the ID is wrong."
+            "That desk is not online. Check the number, and that Remu is open there."
         );
         assert_eq!(
             refusal_text(
@@ -4288,7 +4431,9 @@ mod tests {
         );
         assert_eq!(
             refusal_text(RejectReason::CaptureFailed, Some("No display.".into())),
-            "That desk could not share its screen. No display."
+            "That computer can't share its screen yet. Someone there has to allow it. No display."
         );
+        let flood = refusal_text(RejectReason::Other, Some("x".repeat(100_000)));
+        assert!(flood.len() < 300, "{} bytes", flood.len());
     }
 }

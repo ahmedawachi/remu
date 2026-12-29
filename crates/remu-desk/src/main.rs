@@ -36,7 +36,7 @@ fn main() -> eframe::Result<()> {
 
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([880.0, 560.0])
+        .with_min_inner_size([640.0, 520.0])
         .with_app_id("dev.remu.desk")
         .with_title("Remu");
     // Without one, eframe replaces the platform icon with egui's; see the

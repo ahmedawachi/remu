@@ -383,6 +383,6 @@ fn the_app_says_a_wrong_password_was_refused_and_how_else_to_get_in() {
     assert_eq!(end.reconnect, None, "a refused first call is not repeated");
     assert_eq!(
         end.why,
-        "The password is not right. You can also leave the password empty to ask the person there."
+        "The password is not right. Clear the password to ask someone there instead."
     );
 }

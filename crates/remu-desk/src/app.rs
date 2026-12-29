@@ -12,7 +12,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::{Align, Layout, Margin};
 
 use crate::autostart;
 use crate::instance::Instance;
@@ -20,22 +19,14 @@ use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
 use crate::runtime::{now_ms, Command, Runtime, Update, Withdrawn};
 use crate::special_keys;
 use crate::state::{
-    transfer_toast, Action, AppState, DeskIdUi, Edit, IdStanding, LinkStatus, Route, SessionUi,
-    SidePanel, ToastKind, TransferPhase,
+    transfer_toast, Action, AppState, CallingUi, DeskForm, DeskIdUi, Edit, IdStanding, LinkStatus,
+    RefusedField, RefusedUi, Route, Section, SessionUi, SidePanel, ToastKind, TransferPhase,
 };
 use crate::store::Store;
-use crate::theme::{self, space, Palette};
+use crate::theme::{self, Palette};
 use crate::views;
 use remu_proto::{IdStatus, InputEvent, Migration, PeerId};
 use zeroize::Zeroize;
-
-/// Vertical room reserved at the top of the sidebar for the macOS traffic
-/// lights, which float over the content because the window uses a full-size
-/// content view. Zero elsewhere, where the OS draws its own title bar.
-#[cfg(target_os = "macos")]
-pub const TITLEBAR_INSET: f32 = 26.0;
-#[cfg(not(target_os = "macos"))]
-pub const TITLEBAR_INSET: f32 = 0.0;
 
 /// The icon the window, the taskbar and the macOS Dock show while Remu runs.
 ///
@@ -57,9 +48,9 @@ pub fn window_icon() -> Option<egui::IconData> {
     }
 }
 
-pub const SIDEBAR_WIDTH: f32 = 236.0;
-pub const TOPBAR_HEIGHT: f32 = 52.0;
-pub const STATUSBAR_HEIGHT: f32 = 28.0;
+const TOAST: Duration = Duration::from_secs(4);
+/// An error is read twice, and often copied down.
+const ERROR_TOAST: Duration = Duration::from_secs(8);
 
 /// How often permissions are re-read while one is missing. Both reads are
 /// cheap and never prompt, and two seconds is quick enough that Accessibility
@@ -115,6 +106,7 @@ impl DeskApp {
             },
             palette,
             settings: store.settings().clone(),
+            saved: store.settings().clone(),
             history: store.history().to_vec(),
             secret_backend_is_keychain: matches!(
                 store.secret_backend(),
@@ -185,7 +177,12 @@ impl DeskApp {
         for update in updates {
             match update {
                 Update::Link(link) => self.state.link = link,
-                Update::MyId(id) => self.state.my_id = Some(id),
+                Update::MyId(id) => {
+                    if self.state.my_id.is_some_and(|before| before != id) {
+                        self.state.id_seen = false;
+                    }
+                    self.state.my_id = Some(id);
+                }
                 Update::IdStanding {
                     relay,
                     id,
@@ -203,6 +200,7 @@ impl DeskApp {
                     if let Err(err) = self.store.remember_password_desks(desks) {
                         tracing::warn!(%err, "could not save which desks have signed in");
                     }
+                    self.state.saved = self.store.settings().clone();
                 }
                 Update::Incoming {
                     from,
@@ -215,6 +213,11 @@ impl DeskApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
+                    // Bouncing in the Dock or flashing in the taskbar, and not
+                    // taking the keyboard from whatever they are doing.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Critical,
+                    ));
                     self.state.incoming = Some(crate::state::IncomingRequest {
                         from,
                         from_alias: alias,
@@ -240,29 +243,21 @@ impl DeskApp {
                     alias,
                     controller,
                 } => {
-                    self.state.incoming = None;
                     let mut session = SessionUi::new(remote, controller);
-                    session.remote_alias = alias;
+                    session.claims = alias;
                     // The host's card describes its own settings; a controller
                     // starts from the protocol default until the host says.
                     if !controller {
-                        session.permissions = self.state.settings.host_permissions();
+                        session.permissions = self.state.saved.host_permissions();
                     }
                     self.state.begin_session(session);
-                    // Only a connection that actually happened is worth
-                    // remembering, which is why this is here and not at Connect.
-                    let _ = self.store.touch_contact(remote, now_ms());
-                    self.state.history = self.store.history().to_vec();
                 }
                 Update::SessionEnded(end) => {
-                    if !self.state.end_session(&end) {
-                        let (kind, text) = end.toast();
-                        self.toast(kind, text);
-                    }
+                    self.state.end_session(&end, Instant::now());
                 }
                 Update::Reconnect(state) => {
                     if let Some(ended) = self.state.ended.as_mut() {
-                        ended.reconnect = state;
+                        ended.reconnect = Some(state);
                     }
                 }
                 // The pixels are in the frame slot, taken once per frame below,
@@ -299,6 +294,9 @@ impl DeskApp {
                             text,
                             at,
                         });
+                        if session.panel != SidePanel::Chat {
+                            session.unread += 1;
+                        }
                     }
                 }
                 Update::Stats(stats) => {
@@ -328,20 +326,28 @@ impl DeskApp {
                 }
                 Update::ChannelsOpen => {
                     if let Some(session) = self.state.session.as_mut() {
-                        session.channels_open = true;
+                        let remote = session.remote;
                         if session.role_is_controller {
-                            self.state.ended = None;
-                            // It has done its work. The engine keeps its own
-                            // copy, for as long as a lost session may need it.
+                            // They have done their work. The engine keeps its
+                            // own copy of the password, for as long as a lost
+                            // session may need it.
                             self.state.connect_password.zeroize();
+                            self.state.connect_id.clear();
                         }
+                        self.state.open_session(Instant::now());
+                        // Only a connection that actually happened is worth
+                        // remembering, which is why this is here and not where
+                        // the call was placed.
+                        if let Err(err) = self.store.touch_contact(remote, now_ms()) {
+                            tracing::warn!(%err, "could not remember this desk");
+                        }
+                        self.state.history = self.store.history().to_vec();
                     }
                 }
                 Update::DownloadDirPicked(path) => match path.to_str() {
                     // Into the draft, like any other edit on the Settings page.
                     Some(text) => {
                         self.state.settings.download_dir = text.to_owned();
-                        self.toast(ToastKind::Info, "Folder chosen — save settings to keep it");
                     }
                     None => self.toast(
                         ToastKind::Error,
@@ -362,12 +368,8 @@ impl DeskApp {
                     // card with the button, even if "Not now" hid it.
                     self.refresh_permissions();
                     self.state.mac_setup.hidden = false;
-                    let shows_the_button = matches!(
-                        self.state.route,
-                        Route::NewConnection | Route::Settings | Route::Session
-                    );
-                    if !shows_the_button {
-                        self.state.route = Route::NewConnection;
+                    if !self.shows_the_mac_setup() {
+                        self.state.route = Route::Home;
                     }
                     self.toast_lasting(
                         Duration::from_secs(10),
@@ -390,7 +392,8 @@ impl DeskApp {
     ) {
         let standing = DeskIdUi::standing_of(status, previous);
         self.state.desk_id.standing = standing;
-        if let IdStanding::Moved { from } = standing {
+        // Home says it for as long as it takes; anywhere else it is said once.
+        if let (IdStanding::Moved { from }, true) = (standing, self.state.route != Route::Home) {
             self.toast_lasting(
                 Duration::from_secs(15),
                 ToastKind::Info,
@@ -407,6 +410,7 @@ impl DeskApp {
             if let Err(err) = self.store.remember_desk_id(&relay, id) {
                 tracing::warn!(%err, "could not save this desk's ID");
             }
+            self.state.saved = self.store.settings().clone();
         }
     }
 
@@ -438,7 +442,20 @@ impl DeskApp {
     }
 
     fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
-        self.toast_lasting(std::time::Duration::from_millis(3500), kind, text);
+        let lasting = if kind == ToastKind::Error {
+            ERROR_TOAST
+        } else {
+            TOAST
+        };
+        self.toast_lasting(lasting, kind, text);
+    }
+
+    /// A toast that offers to take back what it reports.
+    fn toast_undo(&mut self, text: impl Into<String>, undo: Action) {
+        self.toast_lasting(ERROR_TOAST, ToastKind::Ok, text);
+        if let Some(toast) = self.state.toasts.last_mut() {
+            toast.action = Some(("Undo", Box::new(undo)));
+        }
     }
 
     fn toast_lasting(
@@ -454,6 +471,7 @@ impl DeskApp {
             kind,
             text: text.into(),
             expires_at: Instant::now() + lasting,
+            action: None,
         });
     }
 
@@ -499,11 +517,15 @@ impl DeskApp {
                 {
                     self.engine.send(Command::ForgetSession);
                 }
+                if route != Route::Desks {
+                    self.state.desk_form = None;
+                }
                 if route == Route::Settings {
                     self.refresh_autostart();
                 }
                 // Leaving a live session by navigating would strand it; the
-                // session route is only left via End.
+                // session route is only left via End. A call that still rings
+                // is not one yet, and stays on Home.
                 if self.state.route != Route::Session || self.state.session.is_none() {
                     self.state.route = route;
                 }
@@ -518,7 +540,8 @@ impl DeskApp {
             Action::SaveSettings => {
                 let next = self.state.settings.clone();
                 match self.store.update_settings(|s| *s = next) {
-                    Ok(()) => self.toast(ToastKind::Ok, "Settings saved"),
+                    // The page shows it: the bar with the button goes away.
+                    Ok(()) => self.state.saved = self.store.settings().clone(),
                     Err(err) => self.toast(ToastKind::Error, format!("Could not save: {err}")),
                 }
                 self.sync_palette(ctx);
@@ -528,23 +551,74 @@ impl DeskApp {
                     .as_mut()
                     .filter(|s| !s.role_is_controller)
                 {
-                    session.permissions = self.state.settings.host_permissions();
+                    session.permissions = self.state.saved.host_permissions();
                 }
                 self.engine.send(Command::ApplySettings(Box::new(
                     self.state.settings.clone(),
                 )));
             }
+            Action::DiscardSettings => {
+                self.state.settings = self.state.saved.clone();
+                self.sync_palette(ctx);
+            }
+            Action::ShowSection(section) => self.state.section = section,
             Action::CopyMyId => match self.state.my_id {
                 Some(id) => {
-                    ctx.copy_text(id.to_string());
-                    self.toast(ToastKind::Ok, "Desk ID copied");
+                    ctx.copy_text(id.grouped());
+                    self.state.id_seen = true;
+                    self.toast(ToastKind::Ok, "ID copied");
                 }
-                None => self.toast(ToastKind::Info, "No desk ID yet — not connected to a relay"),
+                None => self.toast(ToastKind::Info, "This desk has no ID yet"),
             },
+            Action::CopyId(id) => {
+                ctx.copy_text(id.grouped());
+                self.toast(ToastKind::Ok, "ID copied");
+            }
+            Action::DismissToast(id) => self.state.toasts.retain(|t| t.id != id),
+            Action::HoldToast(id) => {
+                let at_least = Instant::now() + Duration::from_secs(2);
+                if let Some(toast) = self.state.toasts.iter_mut().find(|t| t.id == id) {
+                    toast.expires_at = toast.expires_at.max(at_least);
+                }
+            }
+            Action::OpenDeskForm(form) => {
+                self.state.new_contact_id.clear();
+                self.state.new_contact_alias = match form {
+                    DeskForm::Add => String::new(),
+                    DeskForm::Rename(peer) => views::desks::current_name(&self.state, peer),
+                };
+                self.state.desk_form = Some(form);
+            }
+            Action::CloseDeskForm => self.state.desk_form = None,
+            Action::RestoreContact(record) => {
+                if let Err(err) = self.store.upsert_contact(record) {
+                    self.toast(ToastKind::Error, format!("Could not save: {err}"));
+                }
+                self.state.history = self.store.history().to_vec();
+            }
+            Action::BadDeskId => {
+                self.state.refused = Some(RefusedUi {
+                    text: "A desk ID is nine digits.".into(),
+                    field: RefusedField::Id,
+                });
+            }
+            Action::FocusConnect => {
+                if self.state.calling.is_none() {
+                    ctx.memory_mut(|m| m.request_focus(views::home::connect_field()));
+                }
+            }
             Action::AddContact => self.add_contact(),
             Action::RemoveContact(peer) => {
-                if let Err(err) = self.store.remove_contact(peer) {
-                    self.toast(ToastKind::Error, format!("Could not remove: {err}"));
+                let record = self.store.contact(peer).cloned();
+                match (self.store.remove_contact(peer), record) {
+                    (Ok(()), Some(record)) => {
+                        let name = views::desk_card::spoken(&record);
+                        self.toast_undo(format!("Removed {name}"), Action::RestoreContact(record));
+                    }
+                    (Ok(()), None) => {}
+                    (Err(err), _) => {
+                        self.toast(ToastKind::Error, format!("Could not remove: {err}"));
+                    }
                 }
                 self.state.history = self.store.history().to_vec();
             }
@@ -570,7 +644,9 @@ impl DeskApp {
                 mac_setup::not_now(&mut self.state.mac_setup, &mut self.state.settings);
                 // Only this one field is written: the rest of the draft may
                 // hold Settings edits nobody has saved yet.
-                match self.store.update_settings(|s| s.mac_setup_auto_open = false) {
+                let kept = self.store.update_settings(|s| s.mac_setup_auto_open = false);
+                self.state.saved = self.store.settings().clone();
+                match kept {
                     Ok(()) => self.toast(
                         ToastKind::Info,
                         "Remu won't open System Settings by itself any more. \
@@ -582,7 +658,7 @@ impl DeskApp {
             Action::ShowMacSetup => {
                 self.state.mac_setup.hidden = false;
                 if self.state.route != Route::Session || self.state.session.is_none() {
-                    self.state.route = Route::NewConnection;
+                    self.state.route = Route::Home;
                 }
             }
             Action::ToggleFullscreen => {
@@ -593,16 +669,20 @@ impl DeskApp {
             Action::SetPanel(panel) => {
                 if let Some(session) = self.state.session.as_mut() {
                     session.panel = panel;
+                    if panel == SidePanel::Chat {
+                        session.unread = 0;
+                    }
                 }
             }
             Action::Connect { peer, password } => match remu_proto::PeerId::parse_lenient(&peer) {
-                Ok(peer) => self.engine.send(Command::Connect { peer, password }),
-                Err(_) => self.toast(ToastKind::Error, "That is not a nine-digit desk ID"),
+                Ok(peer) => self.call(peer, password),
+                Err(_) => self.apply(ctx, frame, Action::BadDeskId),
             },
-            Action::ConnectTo(peer) => self.engine.send(Command::Connect {
-                peer,
-                password: String::new(),
-            }),
+            Action::ConnectTo(peer) => {
+                self.state.connect_id = peer.grouped();
+                self.state.connect_password.zeroize();
+                self.call(peer, String::new());
+            }
             Action::AcceptIncoming => self.engine.send(Command::AcceptIncoming),
             Action::DeclineIncoming => {
                 self.state.incoming = None;
@@ -634,7 +714,7 @@ impl DeskApp {
             Action::ShareClipboard(text) => {
                 // Offered only where it can be accepted; the engine checks the
                 // same things again, and the host enforces its own side.
-                let shareable = self.state.settings.allow_clipboard
+                let shareable = self.state.saved.allow_clipboard
                     && self
                         .state
                         .session
@@ -646,6 +726,7 @@ impl DeskApp {
                     self.engine.send(Command::ShareClipboard(text));
                 }
             }
+            Action::SendMyClipboard => self.engine.send(Command::SendMyClipboard),
             Action::RemoteInput(event) => {
                 // The view holds input back as well; asked again here because
                 // an action can be older than the switch that stops it.
@@ -662,6 +743,11 @@ impl DeskApp {
             Action::SetViewMode(mode) => {
                 if let Some(session) = self.state.session.as_mut() {
                     session.view_mode = mode;
+                }
+            }
+            Action::PinToolbar(on) => {
+                if let Some(session) = self.state.session.as_mut() {
+                    session.pinned = on;
                 }
             }
             Action::SetViewOnly(on) => {
@@ -684,7 +770,7 @@ impl DeskApp {
             }
             Action::ReconnectRelay => {
                 self.engine
-                    .send(Command::ConnectRelay(Box::new(self.state.settings.clone())));
+                    .send(Command::ConnectRelay(Box::new(self.state.saved.clone())));
             }
             // Both dialogs are built here, on the UI thread, because on macOS
             // rfd opens the sheet as the future is created; the engine awaits
@@ -721,35 +807,56 @@ impl DeskApp {
         }
     }
 
-    fn add_contact(&mut self) {
-        let Ok(peer) = remu_proto::PeerId::parse_lenient(&self.state.new_contact_id) else {
-            self.toast(ToastKind::Error, "That is not a nine-digit desk ID");
+    /// Calls a desk, from Home, where the answer will be.
+    fn call(&mut self, peer: PeerId, password: String) {
+        if self.state.session.is_some() {
             return;
+        }
+        self.state.ended = None;
+        self.state.refused = None;
+        self.state.desk_form = None;
+        self.state.calling = Some(CallingUi {
+            peer,
+            with_password: !password.is_empty(),
+        });
+        self.state.route = Route::Home;
+        self.engine.send(Command::Connect { peer, password });
+    }
+
+    /// Saves what the row on the Desks screen holds.
+    fn add_contact(&mut self) {
+        let alias = self.state.new_contact_alias.trim().to_owned();
+        let saved = if let Some(DeskForm::Rename(peer)) = self.state.desk_form {
+            self.store.set_alias(peer, Some(alias))
+        } else {
+            let Ok(peer) = PeerId::parse_lenient(&self.state.new_contact_id) else {
+                self.toast(ToastKind::Error, "A desk ID is nine digits.");
+                return;
+            };
+            // A contact saved by hand has never been connected to, so
+            // last_connected_at stays at the existing value (zero for a new
+            // one) rather than pretending the user just used it.
+            let existing = self.store.contact(peer).cloned();
+            self.store.upsert_contact(remu_proto::ConnectionRecord {
+                peer_id: peer,
+                alias: if alias.is_empty() {
+                    existing.as_ref().and_then(|r| r.alias.clone())
+                } else {
+                    Some(alias)
+                },
+                favorite: true,
+                last_connected_at: existing.map_or(0, |r| r.last_connected_at),
+            })
         };
-        let alias = self.state.new_contact_alias.trim();
-        // A contact saved by hand has never been connected to, so
-        // last_connected_at stays at the existing value (zero for a new one)
-        // rather than pretending the user just used it.
-        let existing = self.store.contact(peer).cloned();
-        let record = remu_proto::ConnectionRecord {
-            peer_id: peer,
-            alias: if alias.is_empty() {
-                existing.as_ref().and_then(|r| r.alias.clone())
-            } else {
-                Some(alias.to_owned())
-            },
-            favorite: true,
-            last_connected_at: existing.map(|r| r.last_connected_at).unwrap_or(0),
-        };
-        match self.store.upsert_contact(record) {
+        match saved {
             Ok(()) => {
-                self.state.history = self.store.history().to_vec();
                 self.state.new_contact_id.clear();
                 self.state.new_contact_alias.clear();
-                self.toast(ToastKind::Ok, "Added to the address book");
+                self.state.desk_form = None;
             }
             Err(err) => self.toast(ToastKind::Error, format!("Could not save: {err}")),
         }
+        self.state.history = self.store.history().to_vec();
     }
 
     fn refresh_autostart(&mut self) {
@@ -797,6 +904,16 @@ impl DeskApp {
         }
     }
 
+    /// Whether the button that fixes a missing permission is on the screen, or
+    /// the screen is one not to be taken away.
+    fn shows_the_mac_setup(&self) -> bool {
+        match self.state.route {
+            Route::Home | Route::Session => true,
+            Route::Settings => self.state.section == Section::Permissions,
+            Route::Desks | Route::About => false,
+        }
+    }
+
     /// Someone has started asking to control this desk. If a permission is
     /// missing, open its pane and bring the card back, whatever "Not now" or
     /// the launch chain did, at most once a minute.
@@ -812,11 +929,8 @@ impl DeskApp {
         };
         self.state.mac_setup.knock_opened_at = Some(now);
         self.state.mac_setup.hidden = false;
-        if !matches!(
-            self.state.route,
-            Route::NewConnection | Route::Settings | Route::Session
-        ) {
-            self.state.route = Route::NewConnection;
+        if !self.shows_the_mac_setup() {
+            self.state.route = Route::Home;
         }
         self.allow(permission);
     }
@@ -858,47 +972,30 @@ impl DeskApp {
         }
         self.relaunch(ctx, target);
     }
-    /// The sidebar and the two bars around every screen.
-    fn chrome(&self, ui: &mut egui::Ui, out: &mut Vec<Action>) {
-        let p = self.state.palette;
-        // Sidebar spans the full height so the macOS traffic lights sit over it
-        // rather than over a light strip of their own, matching the predecessor.
-        egui::Panel::left("sidebar")
-            .exact_size(SIDEBAR_WIDTH)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(egui::Stroke::new(1.0, p.line))
-                    .inner_margin(Margin {
-                        left: space::MD as i8,
-                        right: space::MD as i8,
-                        top: (space::MD + TITLEBAR_INSET) as i8,
-                        bottom: space::MD as i8,
-                    }),
-            )
-            .show(ui, |ui| views::sidebar::show(ui, &self.state, out));
 
-        egui::Panel::top("topbar")
-            .exact_size(TOPBAR_HEIGHT)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(p.surface).inner_margin(Margin {
-                left: space::LG as i8,
-                right: space::LG as i8,
-                top: space::SM as i8,
-                bottom: space::SM as i8,
-            }))
-            .show(ui, |ui| views::topbar::show(ui, &self.state, out));
-
-        egui::Panel::bottom("statusbar")
-            .exact_size(STATUSBAR_HEIGHT)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(Margin::symmetric(space::LG as i8, space::XS as i8)),
-            )
-            .show(ui, |ui| views::statusbar::show(ui, &self.state, out));
+    /// The shortcuts that work on every screen but a session, where the keys
+    /// belong to the other desk.
+    fn shortcuts(&self, ctx: &egui::Context, out: &mut Vec<Action>) {
+        if self.state.in_session() || self.state.incoming.is_some() {
+            return;
+        }
+        let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
+        for (key, route) in [
+            (egui::Key::Num1, Route::Home),
+            (egui::Key::Num2, Route::Desks),
+            (egui::Key::Num3, Route::Settings),
+        ] {
+            if pressed(key) {
+                out.push(Action::Navigate(route));
+            }
+        }
+        if pressed(egui::Key::L) {
+            out.push(Action::Navigate(Route::Home));
+            out.push(Action::FocusConnect);
+        }
+        if pressed(egui::Key::S) && self.state.unsaved() {
+            out.push(Action::SaveSettings);
+        }
     }
 }
 
@@ -923,7 +1020,6 @@ impl eframe::App for DeskApp {
         if self.first_frame_at.is_none() && self.store.settings().start_minimized {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
-        let p = self.state.palette;
         let now = Instant::now();
         self.state.prune_toasts(now);
         let unanswered = self
@@ -948,7 +1044,8 @@ impl eframe::App for DeskApp {
         }
 
         self.state.fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        if self.fullscreen_for_session && self.state.session.is_none() {
+        let returning = self.state.ended.as_ref().is_some_and(|e| e.returning());
+        if self.fullscreen_for_session && self.state.session.is_none() && !returning {
             self.fullscreen_for_session = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -985,53 +1082,16 @@ impl eframe::App for DeskApp {
 
         let mut out: Vec<Action> = Vec::new();
 
-        let immersive = self.state.immersive();
-        if !immersive {
-            self.chrome(ui, &mut out);
-        }
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg)
-                    // The session view fills its area edge to edge; every other
-                    // screen is a document and wants breathing room.
-                    .inner_margin(if immersive {
-                        Margin::ZERO
-                    } else if self.state.route == Route::Session {
-                        Margin::same(space::SM as i8)
-                    } else {
-                        Margin::symmetric(space::XL as i8, space::LG as i8)
-                    }),
-            )
-            .show(ui, |ui| {
-                if self.state.route == Route::Session {
-                    // The session fills its area exactly and must not scroll.
-                    views::show_route(ui, &self.state, &mut out);
-                } else {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                views::show_route(ui, &self.state, &mut out);
-                            });
-                        });
-                }
-            });
-
-        if self.state.incoming.is_some() {
-            views::incoming_dialog::show(ui, &self.state, &mut out);
-        }
-        views::toasts::show(ui, &self.state, &mut out);
+        self.shortcuts(&ctx, &mut out);
+        views::window(ui, &self.state, &mut out);
 
         for action in out {
             self.apply(&ctx, frame, action);
         }
 
-        // A live toast has to tick away on its own; without this the last one
-        // sits on screen until some other input happens to repaint.
-        if !self.state.toasts.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // A toast has to go by itself, on a screen nothing else repaints.
+        if let Some(next) = self.state.toasts.iter().map(|t| t.expires_at).min() {
+            ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
         }
     }
 }
@@ -1049,17 +1109,5 @@ mod tests {
         // truncated image would still have the right dimensions.
         let centre = ((128 * 256 + 128) * 4) as usize;
         assert_eq!(icon.rgba[centre + 3], 255, "the mark's centre is opaque");
-    }
-
-    #[test]
-    fn chrome_heights_leave_room_for_content_at_the_minimum_window_size() {
-        // The window's minimum inner height, from main.rs.
-        const MIN_WINDOW_H: f32 = 560.0;
-        let chrome = TOPBAR_HEIGHT + STATUSBAR_HEIGHT + TITLEBAR_INSET;
-        assert!(
-            MIN_WINDOW_H - chrome > 380.0,
-            "chrome leaves only {}px for content",
-            MIN_WINDOW_H - chrome
-        );
     }
 }

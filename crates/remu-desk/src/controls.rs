@@ -105,6 +105,7 @@ pub struct Button<'a> {
     kind: Kind,
     large: bool,
     width: Option<f32>,
+    height: Option<f32>,
     disabled: Option<&'a str>,
     id: Option<Id>,
     name: Option<&'a str>,
@@ -118,6 +119,7 @@ impl<'a> Button<'a> {
             kind,
             large: false,
             width: None,
+            height: None,
             disabled: None,
             id: None,
             name: None,
@@ -162,6 +164,12 @@ impl<'a> Button<'a> {
         self
     }
 
+    /// As tall as the field it stands beside.
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = Some(height);
+        self
+    }
+
     /// Greys it out unless `enabled`, and says why under the pointer.
     pub fn enabled(mut self, enabled: bool, why_not: &'a str) -> Self {
         self.disabled = (!enabled).then_some(why_not);
@@ -188,6 +196,7 @@ impl<'a> Button<'a> {
         } else {
             (BUTTON_HEIGHT, 14.0, radius::CONTROL, Face::Strong)
         };
+        let height = self.height.unwrap_or(height);
         let icon_width = if self.icon.is_some() { 18.0 + 8.0 } else { 0.0 };
         let limit = self
             .width

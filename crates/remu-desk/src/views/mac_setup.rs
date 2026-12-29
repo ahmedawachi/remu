@@ -1,18 +1,19 @@
-//! "Get this Mac ready to be controlled": the home-screen card, and the
-//! permission rows Settings shares with it.
+//! "Let others control this Mac": the card on Home, and the permission rows
+//! Settings shares with it.
 //!
-//! The decisions — whether the card shows, whether to offer a move or a
-//! reopen — live in [`crate::mac_setup`]; this only draws them.
+//! Whether the card shows, and whether to offer a move or a reopen, is decided
+//! in [`crate::mac_setup`]; this only draws it.
 
-use egui::{Align, Layout, RichText};
+use egui::{vec2, Align, Frame, Layout, Margin};
+use egui_phosphor::regular as icons;
 use remu_input::permissions::PermissionState;
 
+use crate::controls::{inline_icon, link, note, text, Button};
 use crate::mac_setup::{self, Permission, Reopen};
 use crate::state::{Action, AppState};
-use crate::theme::{space, StatusTone};
-use crate::widgets;
+use crate::theme::{radius, Face, Palette};
 
-pub const TITLE: &str = "Get this Mac ready to be controlled";
+pub const TITLE: &str = "Let others control this Mac";
 
 /// The steps for macOS 15 and later, where the pane has two lists and Remu
 /// can land in the lower one, which does nothing for the picture.
@@ -37,162 +38,200 @@ pub const AUTO_OPEN_SETTING: &str = "Open System Settings by itself when a permi
 pub const MOVE_BY_HAND: &str = "Remu could not copy itself. In Finder, drag Remu into the \
      Applications folder, then open it from there.";
 
+/// Below this the two permissions stand one under the other.
+const SIDE_BY_SIDE: f32 = 620.0;
+
 /// Draws the card on the home screen, when there is anything to switch on.
 pub fn card(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
     if !mac_setup::card_visible(&state.permissions, &state.mac_setup) {
         return;
     }
-    let palette = &state.palette;
-    widgets::card(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(TITLE).size(15.0).strong().color(palette.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.link("Not now").clicked() {
-                    out.push(Action::HideMacSetup);
+    let p = &state.palette;
+    Frame::new()
+        .fill(p.surface)
+        .corner_radius(radius::CARD)
+        .inner_margin(Margin::symmetric(24, 22))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ui.horizontal(|ui| {
+                ui.set_height(22.0);
+                text(ui, Face::Heading, p.text, TITLE);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if link(ui, Face::Strong, "Not now", p.link).clicked() {
+                        out.push(Action::HideMacSetup);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            text(
+                ui,
+                Face::Body,
+                p.text_2,
+                "Only needed if someone will connect to this Mac. macOS asks you to switch on \
+                 two things.",
+            );
+            if !state.saved.mac_setup_auto_open {
+                ui.add_space(4.0);
+                text(ui, Face::Small, p.text_3, NO_AUTO_OPEN);
+            }
+            if mac_setup::offers_move(&state.mac_setup) {
+                ui.add_space(16.0);
+                move_notice(ui, state, out);
+            }
+            ui.add_space(20.0);
+
+            let width = ui.available_width();
+            if width < SIDE_BY_SIDE {
+                for (n, permission) in Permission::ALL.into_iter().enumerate() {
+                    if n > 0 {
+                        ui.add_space(24.0);
+                    }
+                    row(ui, state, permission, out);
+                }
+                return;
+            }
+            let gutter = 36.0;
+            let column = (width - gutter) / 2.0;
+            ui.horizontal_top(|ui| {
+                for (n, permission) in Permission::ALL.into_iter().enumerate() {
+                    if n > 0 {
+                        ui.add_space(gutter);
+                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(column, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(column);
+                            row(ui, state, permission, out);
+                        },
+                    );
                 }
             });
         });
-        widgets::hint(
-            ui,
-            palette,
-            "Only needed if someone will control this Mac. To control others, choose Not now.",
-        );
-        if !state.settings.mac_setup_auto_open {
-            widgets::hint(ui, palette, NO_AUTO_OPEN);
-        }
-
-        if mac_setup::offers_move(&state.mac_setup) {
-            ui.add_space(space::SM);
-            move_notice(ui, state, out);
-        }
-
-        ui.add_space(space::MD);
-        // Side by side, with a real gutter: `ui.columns` leaves only the item
-        // spacing between them, and the first row's pill and steps ran
-        // straight into the second row's name.
-        let gutter = space::XL;
-        // The layout puts its own item spacing after the first row as well.
-        let spacing = ui.spacing().item_spacing.x;
-        let width = ((ui.available_width() - gutter - spacing) / 2.0).max(0.0);
-        ui.horizontal_top(|ui| {
-            for (n, permission) in Permission::ALL.into_iter().enumerate() {
-                if n > 0 {
-                    ui.add_space(gutter);
-                }
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(width);
-                        row(ui, state, permission, out);
-                    },
-                );
-            }
-        });
-    });
-    ui.add_space(space::LG);
+    ui.add_space(28.0);
 }
 
-fn move_notice(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
-    let palette = &state.palette;
-    widgets::subtle_card(palette).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(MOVE_FIRST).color(palette.warn));
-        ui.add_space(space::XS);
+pub fn move_notice(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    note(ui, p, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        text(ui, Face::Body, p.text, MOVE_FIRST);
+        ui.add_space(8.0);
         if state.mac_setup.move_failed {
-            widgets::hint(ui, palette, MOVE_BY_HAND);
-        } else if widgets::secondary_button(ui, palette, "Move to Applications", true).clicked() {
+            text(ui, Face::Body, p.text, MOVE_BY_HAND);
+        } else if Button::primary("Move to Applications")
+            .show(ui, p)
+            .clicked()
+        {
             out.push(Action::MoveToApplications);
         }
     });
 }
 
-/// One permission: its name and state, and while it is missing, the button
-/// that asks for it and the steps for the pane that opens.
+/// One permission: its name and state, and while it is missing, the steps for
+/// the pane that opens and the button that opens it.
 pub fn row(ui: &mut egui::Ui, state: &AppState, permission: Permission, out: &mut Vec<Action>) {
-    let palette = &state.palette;
+    let p = &state.palette;
     let value = state.permissions.state(permission);
-    let (name, button, steps) = match permission {
+    let (name, what_for, button, steps) = match permission {
         Permission::ScreenRecording => (
             "Screen recording",
+            "People you accept can see this screen.",
             "Allow screen recording",
             SCREEN_RECORDING_STEPS,
         ),
         Permission::Accessibility => (
-            "Accessibility (remote input)",
+            "Accessibility",
+            "People you accept can use the mouse and keyboard.",
             "Allow accessibility",
             ACCESSIBILITY_STEPS,
         ),
     };
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(name).color(palette.text_2));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            widgets::pill(ui, palette, tone(value), label(value));
+    ui.push_id(name, |ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+        ui.horizontal(|ui| {
+            ui.set_height(20.0);
+            text(ui, Face::Strong, p.text, name);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (glyph, ink) = mark(value, p);
+                text(ui, Face::Small, ink, label(value));
+                ui.add_space(6.0);
+                inline_icon(ui, glyph, 18.0, ink, true);
+            });
         });
-    });
-    if !mac_setup::needs_granting(value) {
-        return;
-    }
+        ui.add_space(6.0);
+        if !mac_setup::needs_granting(value) {
+            text(ui, Face::Small, p.text_2, what_for);
+            return;
+        }
+        text(ui, Face::Small, p.text_2, steps);
+        ui.add_space(12.0);
 
-    let reopen = match permission {
-        Permission::ScreenRecording => mac_setup::reopen(&state.permissions, &state.mac_setup),
-        Permission::Accessibility => Reopen::NotNeeded,
-    };
-    ui.add_space(space::XS);
-    // Once screen recording has been asked for, reopening is the step left,
-    // so that becomes the blue button and asking again steps back.
-    let allow = if reopen == Reopen::Button {
-        widgets::secondary_button(ui, palette, button, true)
-    } else {
-        widgets::primary_button(ui, palette, button, true)
-    };
-    if allow.clicked() {
-        out.push(Action::Allow(permission));
-    }
-    widgets::hint(ui, palette, steps);
-
-    match reopen {
-        Reopen::NotNeeded => {}
-        Reopen::Button => {
-            ui.add_space(space::XS);
-            widgets::hint(
-                ui,
-                palette,
-                "Switched it on? macOS applies it when Remu reopens.",
-            );
-            if widgets::primary_button(ui, palette, "Reopen Remu", true).clicked() {
-                out.push(Action::ReopenRemu);
+        let reopen = match permission {
+            Permission::ScreenRecording => mac_setup::reopen(&state.permissions, &state.mac_setup),
+            Permission::Accessibility => Reopen::NotNeeded,
+        };
+        let allow = |ui: &mut egui::Ui, out: &mut Vec<Action>, first: bool| {
+            let button = if first {
+                Button::primary(button)
+            } else {
+                Button::secondary(button)
+            };
+            if button.show(ui, p).clicked() {
+                out.push(Action::Allow(permission));
+            }
+        };
+        match reopen {
+            Reopen::NotNeeded => allow(ui, out, true),
+            // Once screen recording has been asked for, reopening is the step
+            // left, so asking again steps back.
+            Reopen::Button => {
+                text(
+                    ui,
+                    Face::Small,
+                    p.text,
+                    "Switched it on? macOS applies it when Remu reopens.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if Button::primary("Reopen Remu").show(ui, p).clicked() {
+                        out.push(Action::ReopenRemu);
+                    }
+                    allow(ui, out, false);
+                });
+            }
+            Reopen::ByHand => {
+                allow(ui, out, true);
+                ui.add_space(8.0);
+                text(
+                    ui,
+                    Face::Small,
+                    p.text,
+                    "Switched it on? Quit Remu and open it again: macOS applies it on the next \
+                     launch.",
+                );
             }
         }
-        Reopen::ByHand => {
-            ui.add_space(space::XS);
-            widgets::hint(
-                ui,
-                palette,
-                "Switched it on? Quit Remu and open it again: macOS applies it on the next launch.",
-            );
-        }
-    }
-    ui.add_space(space::SM);
+    });
 }
 
-/// The word in a permission's pill.
+/// The word for a permission's state.
 pub fn label(state: PermissionState) -> &'static str {
     match state {
-        PermissionState::Granted => "allowed",
-        PermissionState::Denied => "not allowed",
-        PermissionState::NotRequired => "not required",
-        PermissionState::Unknown => "unknown",
+        PermissionState::Granted => "Allowed",
+        PermissionState::Denied => "Not allowed",
+        PermissionState::NotRequired => "Not required",
+        PermissionState::Unknown => "Unknown",
     }
 }
 
-pub fn tone(state: PermissionState) -> StatusTone {
+fn mark(state: PermissionState, p: &Palette) -> (&'static str, egui::Color32) {
     match state {
-        PermissionState::Granted | PermissionState::NotRequired => StatusTone::Good,
-        PermissionState::Denied => StatusTone::Bad,
-        PermissionState::Unknown => StatusTone::Warn,
+        PermissionState::Granted | PermissionState::NotRequired => (icons::CHECK_CIRCLE, p.ok),
+        PermissionState::Denied | PermissionState::Unknown => (icons::WARNING_CIRCLE, p.warn),
     }
 }
 
@@ -336,7 +375,7 @@ mod tests {
                 PermissionState::Denied,
                 installed(),
             );
-            state.settings.mac_setup_auto_open = auto_open;
+            state.saved.mac_setup_auto_open = auto_open;
             let mut harness = harness(state);
             harness.run();
             assert_eq!(
@@ -348,11 +387,14 @@ mod tests {
     }
 
     #[test]
-    fn permission_states_map_to_the_colour_they_deserve() {
-        assert_eq!(tone(PermissionState::Granted), StatusTone::Good);
-        assert_eq!(tone(PermissionState::NotRequired), StatusTone::Good);
-        assert_eq!(tone(PermissionState::Denied), StatusTone::Bad);
-        assert_eq!(tone(PermissionState::Unknown), StatusTone::Warn);
-        assert_eq!(label(PermissionState::NotRequired), "not required");
+    fn a_permission_is_only_called_allowed_when_it_is() {
+        let p = Palette::DARK;
+        for fine in [PermissionState::Granted, PermissionState::NotRequired] {
+            assert_eq!(mark(fine, &p).1, p.ok);
+        }
+        for missing in [PermissionState::Denied, PermissionState::Unknown] {
+            assert_eq!(mark(missing, &p).1, p.warn);
+        }
+        assert_eq!(label(PermissionState::NotRequired), "Not required");
     }
 }

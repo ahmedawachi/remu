@@ -20,7 +20,7 @@ use crate::views::{ended, session_menus};
 use crate::widgets;
 
 const TOOLBAR_HEIGHT: f32 = 34.0;
-const PANEL_WIDTH: f32 = 320.0;
+pub const PANEL_WIDTH: f32 = 320.0;
 /// About what the toolbar's buttons take up.
 const CONTROLS_WIDTH: f32 = 420.0;
 
@@ -50,7 +50,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
         out.push(Action::SendFiles(dropped));
     }
 
-    if state.immersive() {
+    if state.fullscreen {
         fullscreen(ui, state, session, out);
         return;
     }
@@ -230,7 +230,7 @@ fn paint_stage(
     response: &egui::Response,
 ) -> (Rect, bool) {
     let palette = &state.palette;
-    if state.immersive() {
+    if state.fullscreen {
         ui.painter().rect_filled(stage, 0.0, palette.stage);
     } else {
         ui.painter().rect(
@@ -1373,7 +1373,7 @@ mod tests {
         if let Some(session) = state.session.as_mut() {
             session.view_mode = ViewMode::Fit;
         }
-        assert!(state.immersive());
+        assert!(state.fullscreen);
         run_frame(&ctx, &state, Vec::new());
         let at = last_position(&run_frame(
             &ctx,

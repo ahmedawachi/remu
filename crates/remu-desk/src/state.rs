@@ -12,86 +12,131 @@
 //! of the field before reporting it.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use remu_input::permissions::PermissionState;
 use remu_proto::{
     ConnectionRecord, DeskOs, DisplayInfo, HostPermissions, IdStatus, InputEvent, PeerId,
-    SessionId, SessionStats, Settings, TransferError,
+    RejectReason, SessionId, SessionStats, Settings, TransferError,
 };
 use uuid::Uuid;
 
 use crate::autostart::Autostart;
 use crate::mac_setup::{MacSetup, Permission};
 use crate::reconnect::Reconnect;
-use crate::runtime::SessionEnd;
+use crate::runtime::{EndedBy, SessionEnd};
 use crate::special_keys;
 use crate::stage_view::ViewMode;
 use crate::theme::{Palette, StatusTone};
 use crate::vault::KeyStatus;
 
-impl SessionEnd {
-    /// What to say when it leaves no way back to show.
-    pub fn toast(&self) -> (ToastKind, String) {
-        if self.never_opened {
-            (ToastKind::Error, format!("Could not connect. {}", self.why))
-        } else {
-            (ToastKind::Info, format!("Session ended: {}", self.why))
-        }
-    }
-}
-
 /// Which screen is showing.
-///
-/// The predecessor also had a "Discovered" screen that only ever said LAN
-/// discovery was not implemented. It is not reproduced: a navigation entry
-/// that leads to an apology is worse than no entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Route {
     #[default]
-    NewConnection,
-    Recent,
-    AddressBook,
+    Home,
+    Desks,
     Settings,
     About,
     Session,
 }
 
 impl Route {
-    /// The sidebar entries, in order. [`Route::Session`] is absent because a
+    /// The rail's entries, in order. [`Route::Session`] is absent because a
     /// session is entered by connecting, not by navigating.
-    pub const NAV: &'static [Route] = &[
-        Route::NewConnection,
-        Route::Recent,
-        Route::AddressBook,
-        Route::Settings,
-        Route::About,
-    ];
+    pub const NAV: &'static [Route] = &[Route::Home, Route::Desks, Route::Settings, Route::About];
 
-    /// The sidebar label, which is also the top-bar title.
     pub fn label(self) -> &'static str {
         match self {
-            Route::NewConnection => "New Connection",
-            Route::Recent => "Recent Sessions",
-            Route::AddressBook => "Address Book",
+            Route::Home => "Home",
+            Route::Desks => "Desks",
             Route::Settings => "Settings",
             Route::About => "About",
-            Route::Session => "Remote Session",
+            Route::Session => "Session",
+        }
+    }
+}
+
+/// The part of Settings that is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Section {
+    #[default]
+    General,
+    Access,
+    Picture,
+    Files,
+    Network,
+    /// macOS only.
+    Permissions,
+}
+
+impl Section {
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Access => "Who can connect",
+            Section::Picture => "Picture",
+            Section::Files => "Files",
+            Section::Network => "Network",
+            Section::Permissions => "Mac permissions",
         }
     }
 
-    /// A glyph from the subset egui's bundled fonts are documented to carry,
-    /// so a missing icon can never render as tofu.
-    pub fn icon(self) -> &'static str {
-        match self {
-            Route::NewConnection => "+",
-            Route::Recent => "🕓",
-            Route::AddressBook => "🗐",
-            Route::Settings => "🔘",
-            Route::About => "❓",
-            Route::Session => "🖵",
+    pub fn on(platform: &str) -> &'static [Section] {
+        const ALL: &[Section] = &[
+            Section::General,
+            Section::Access,
+            Section::Picture,
+            Section::Files,
+            Section::Network,
+            Section::Permissions,
+        ];
+        if platform == "macos" {
+            ALL
+        } else {
+            &ALL[..ALL.len() - 1]
         }
     }
+}
+
+/// A call this user placed that is not a session yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallingUi {
+    pub peer: PeerId,
+    pub with_password: bool,
+}
+
+/// Why the last call came to nothing, said where it was placed until the user
+/// changes what they typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedUi {
+    pub text: String,
+    pub field: RefusedField,
+}
+
+/// Which field the answer is about, if it is about one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedField {
+    Id,
+    Password,
+    Neither,
+}
+
+impl RefusedField {
+    fn about(reason: Option<RejectReason>) -> Self {
+        match reason {
+            Some(RejectReason::BadPassword) => Self::Password,
+            Some(RejectReason::PeerOffline) => Self::Id,
+            _ => Self::Neither,
+        }
+    }
+}
+
+/// The row that adds a desk by hand, or renames one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeskForm {
+    Add,
+    Rename(PeerId),
 }
 
 /// Whether this desk's ID is really its own, and why not when it is not.
@@ -264,6 +309,8 @@ pub struct Toast {
     pub kind: ToastKind,
     pub text: String,
     pub expires_at: Instant,
+    /// What the toast offers to do about it, and what that is called.
+    pub action: Option<(&'static str, Box<Action>)>,
 }
 
 impl Toast {
@@ -504,8 +551,13 @@ pub enum SidePanel {
 pub struct SessionUi {
     pub role_is_controller: bool,
     pub remote: PeerId,
+    /// What this user saved the desk as.
     pub remote_alias: Option<String>,
+    /// What the desk calls itself. A claim, and only ever shown as one.
+    pub claims: Option<String>,
     pub chat: Vec<ChatLine>,
+    /// Messages that came in while the chat was closed.
+    pub unread: usize,
     pub chat_draft: String,
     pub transfers: Vec<TransferRow>,
     pub displays: Vec<DisplayInfo>,
@@ -526,6 +578,10 @@ pub struct SessionUi {
     /// Both data channels are up, so chat and files can be sent. The session
     /// screen opens before this, while the link is still negotiating.
     pub channels_open: bool,
+    /// When that was, for how long the session lasted.
+    pub opened_at: Option<Instant>,
+    /// Controller side: the toolbar stays down.
+    pub pinned: bool,
     pub recording: bool,
     /// Latest decoded frame, already uploaded by the runtime. None until the
     /// first frame.
@@ -538,7 +594,9 @@ impl SessionUi {
             role_is_controller,
             remote,
             remote_alias: None,
+            claims: None,
             chat: Vec::new(),
+            unread: 0,
             chat_draft: String::new(),
             transfers: Vec::new(),
             displays: Vec::new(),
@@ -551,12 +609,15 @@ impl SessionUi {
             view_only: false,
             view_mode: ViewMode::default(),
             channels_open: false,
+            opened_at: None,
+            pinned: false,
             recording: false,
             frame: None,
         }
     }
 
-    /// What to call the peer: their alias if they gave one, else their ID.
+    /// What to call the peer: the name this user saved, else the ID. Never the
+    /// name it gives itself.
     pub fn remote_label(&self) -> String {
         match self.remote_alias.as_deref().map(str::trim) {
             Some(alias) if !alias.is_empty() => alias.to_owned(),
@@ -684,6 +745,7 @@ impl std::fmt::Debug for SessionUi {
             .field("role_is_controller", &self.role_is_controller)
             .field("remote", &self.remote)
             .field("remote_alias", &self.remote_alias)
+            .field("claims", &self.claims)
             .field("chat", &self.chat.len())
             .field("transfers", &self.transfers.len())
             .field("displays", &self.displays)
@@ -696,6 +758,7 @@ impl std::fmt::Debug for SessionUi {
             .field("view_only", &self.view_only)
             .field("view_mode", &self.view_mode)
             .field("channels_open", &self.channels_open)
+            .field("pinned", &self.pinned)
             .field("recording", &self.recording)
             .field("frame", &self.frame.as_ref().map(|(_, size)| *size))
             .finish()
@@ -731,19 +794,48 @@ impl PermissionsUi {
     }
 }
 
-/// The screen a lost session leaves behind.
-#[derive(Debug, Clone, PartialEq)]
+/// The screen a session leaves behind.
+#[derive(Clone)]
 pub struct EndedUi {
     pub remote: PeerId,
     pub alias: Option<String>,
+    pub controller: bool,
+    pub by: EndedBy,
+    /// In words, when nobody ended it.
     pub why: String,
-    pub reconnect: Reconnect,
+    /// How long it was up.
+    pub lasted: Duration,
+    /// The way back the engine still holds, for a session nobody ended.
+    pub reconnect: Option<Reconnect>,
     /// How the session was being looked at, for when it is back.
     pub view_only: bool,
     pub view_mode: ViewMode,
+    pub pinned: bool,
+    /// The last picture, to come back over.
+    pub frame: Option<(egui::TextureHandle, [u32; 2])>,
+}
+
+// As for [`SessionUi`]: a texture has nothing to print.
+impl std::fmt::Debug for EndedUi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EndedUi")
+            .field("remote", &self.remote)
+            .field("by", &self.by)
+            .field("why", &self.why)
+            .field("reconnect", &self.reconnect)
+            .finish_non_exhaustive()
+    }
 }
 
 impl EndedUi {
+    /// Whether Remu is getting back into it by itself.
+    pub fn returning(&self) -> bool {
+        matches!(
+            self.reconnect,
+            Some(Reconnect::Waiting { .. } | Reconnect::Calling)
+        )
+    }
+
     pub fn remote_label(&self) -> String {
         match self.alias.as_deref().map(str::trim) {
             Some(alias) if !alias.is_empty() => alias.to_owned(),
@@ -764,19 +856,28 @@ pub struct AppState {
     /// The live draft the Settings view edits. Persisted only on
     /// [`Action::SaveSettings`].
     pub settings: Settings,
+    /// What is on disk and in force, which is what every screen but Settings
+    /// goes by.
+    pub saved: Settings,
+    pub section: Section,
     pub history: Vec<ConnectionRecord>,
     pub toasts: Vec<Toast>,
     pub incoming: Option<IncomingRequest>,
     pub session: Option<SessionUi>,
-    /// A session this desk was controlling and lost, while the user can still
-    /// get back into it.
+    /// The session that ended last, until the user leaves its screen.
     pub ended: Option<EndedUi>,
+    pub calling: Option<CallingUi>,
+    pub refused: Option<RefusedUi>,
+    /// The user has copied the ID since it changed, so they know it.
+    pub id_seen: bool,
     /// The window fills the screen, whoever asked for that.
     pub fullscreen: bool,
     pub connect_id: String,
     pub connect_password: String,
     pub new_contact_id: String,
     pub new_contact_alias: String,
+    pub desk_form: Option<DeskForm>,
+    pub desk_filter: String,
     pub permissions: PermissionsUi,
     /// The macOS setup card: where Remu runs from and what was clicked.
     pub mac_setup: MacSetup,
@@ -798,16 +899,23 @@ impl Default for AppState {
             desk_id: DeskIdUi::default(),
             link: LinkStatus::default(),
             settings: Settings::default(),
+            saved: Settings::default(),
+            section: Section::default(),
             history: Vec::new(),
             toasts: Vec::new(),
             incoming: None,
             session: None,
             ended: None,
+            calling: None,
+            refused: None,
+            id_seen: false,
             fullscreen: false,
             connect_id: String::new(),
             connect_password: String::new(),
             new_contact_id: String::new(),
             new_contact_alias: String::new(),
+            desk_form: None,
+            desk_filter: String::new(),
             permissions: PermissionsUi::default(),
             mac_setup: MacSetup::default(),
             autostart: Autostart::default(),
@@ -819,59 +927,114 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// A session has started. One that is a lost session coming back looks
-    /// the way the lost one did.
+    /// A session is being set up. One that is a lost session coming back
+    /// looks the way the lost one did.
+    ///
+    /// Its screen opens at once for the desk being controlled, and for the
+    /// one controlling only when it is connected: until then somebody may
+    /// still be deciding, and the screen the call was placed on says so.
     pub fn begin_session(&mut self, mut session: SessionUi) {
-        if let Some(ended) = self
+        self.incoming = None;
+        session.remote_alias = self.name_of(session.remote).map(str::to_owned);
+        match self
             .ended
             .as_ref()
-            .filter(|e| session.role_is_controller && e.remote == session.remote)
+            .filter(|e| session.role_is_controller && e.remote == session.remote && e.returning())
         {
-            session.remote_alias = session.remote_alias.or_else(|| ended.alias.clone());
-            session.view_only = ended.view_only;
-            session.view_mode = ended.view_mode;
-        } else {
-            self.ended = None;
+            Some(ended) => {
+                session.view_only = ended.view_only;
+                session.view_mode = ended.view_mode;
+                session.pinned = ended.pinned;
+            }
+            None => self.ended = None,
+        }
+        if !session.role_is_controller {
+            self.calling = None;
+            self.route = Route::Session;
         }
         self.session = Some(session);
+    }
+
+    /// The session can be used.
+    pub fn open_session(&mut self, now: Instant) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        session.channels_open = true;
+        session.opened_at = Some(now);
+        self.ended = None;
+        self.calling = None;
+        self.refused = None;
         self.route = Route::Session;
     }
 
-    /// The session is over. Returns whether there is a way back to show; if
-    /// not, the user is taken home.
-    pub fn end_session(&mut self, end: &SessionEnd) -> bool {
+    /// The session, or the call for one, is over.
+    pub fn end_session(&mut self, end: &SessionEnd, now: Instant) {
+        self.calling = None;
         let session = self.session.take();
-        let Some(reconnect) = end.reconnect.clone() else {
+        if end.never_opened {
             self.ended = None;
             if self.route == Route::Session {
-                self.route = Route::NewConnection;
+                self.route = Route::Home;
             }
-            return false;
-        };
-        // An attempt to get back that failed: why the session was lost in
-        // the first place is still what the screen is about.
-        let why = self
-            .ended
-            .take()
-            .map_or_else(|| end.why.clone(), |earlier| earlier.why);
-        self.ended = Some(EndedUi {
-            remote: end.remote,
-            alias: session.as_ref().and_then(|s| s.remote_alias.clone()),
-            why,
-            reconnect,
-            view_only: session.as_ref().is_some_and(|s| s.view_only),
-            view_mode: session.map(|s| s.view_mode).unwrap_or_default(),
-        });
+            self.refused = (end.by != EndedBy::You).then(|| RefusedUi {
+                text: end.why.clone(),
+                field: RefusedField::about(end.refused),
+            });
+            return;
+        }
+        if let Some(ended) = self.ended.as_mut().filter(|e| e.remote == end.remote) {
+            // An attempt to get back that failed: what the screen is about is
+            // still the session, and why that was lost.
+            ended.reconnect = end.reconnect.clone();
+        } else {
+            let session = session.unwrap_or_else(|| SessionUi::new(end.remote, end.controller));
+            self.ended = Some(EndedUi {
+                remote: end.remote,
+                alias: session.remote_alias,
+                controller: end.controller,
+                by: end.by,
+                why: end.why.clone(),
+                lasted: session
+                    .opened_at
+                    .map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+                reconnect: end.reconnect.clone(),
+                view_only: session.view_only,
+                view_mode: session.view_mode,
+                pinned: session.pinned,
+                frame: session.frame,
+            });
+        }
         self.route = Route::Session;
-        true
     }
 
-    /// Whether the remote picture gets the whole window, without the sidebar
-    /// and the bars. Only for a controller: the host's side has no picture.
-    pub fn immersive(&self) -> bool {
-        self.fullscreen
-            && self.route == Route::Session
-            && self.session.as_ref().is_some_and(|s| s.role_is_controller)
+    /// What this user calls a desk, if they named it.
+    pub fn name_of(&self, id: PeerId) -> Option<&str> {
+        self.history
+            .iter()
+            .find(|r| r.peer_id == id)
+            .and_then(|r| r.alias.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Whether Settings holds something that has not been saved.
+    pub fn unsaved(&self) -> bool {
+        self.settings != self.saved
+    }
+
+    /// Whether what is on the screen is a live remote desk.
+    pub fn controlling(&self) -> bool {
+        self.route == Route::Session
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.role_is_controller && s.channels_open)
+    }
+
+    /// The session gets the whole window, without the rail.
+    pub fn in_session(&self) -> bool {
+        self.route == Route::Session
     }
 
     /// Toasts that have not yet timed out, oldest first.
@@ -886,17 +1049,20 @@ impl AppState {
         self.toasts.retain(|t| !t.is_expired(now));
     }
 
-    pub fn favorites(&self) -> impl Iterator<Item = &ConnectionRecord> {
-        self.history.iter().filter(|r| r.favorite)
-    }
-
     /// Applies a field edit a view reported.
     pub fn apply_edit(&mut self, edit: Edit) {
         match edit {
-            Edit::ConnectId(value) => self.connect_id = value,
-            Edit::ConnectPassword(value) => self.connect_password = value,
+            Edit::ConnectId(value) => {
+                self.connect_id = value;
+                self.refused = None;
+            }
+            Edit::ConnectPassword(value) => {
+                self.connect_password = value;
+                self.refused = None;
+            }
             Edit::NewContactId(value) => self.new_contact_id = value,
             Edit::NewContactAlias(value) => self.new_contact_alias = value,
+            Edit::DeskFilter(value) => self.desk_filter = value,
             Edit::ChatDraft(value) => {
                 if let Some(session) = self.session.as_mut() {
                     session.chat_draft = value;
@@ -917,6 +1083,7 @@ pub enum Edit {
     ConnectPassword(String),
     NewContactId(String),
     NewContactAlias(String),
+    DeskFilter(String),
     ChatDraft(String),
     Settings(Box<Settings>),
 }
@@ -932,6 +1099,10 @@ pub enum Action {
         peer: String,
         password: String,
     },
+    /// The user left the ID field with something in it that is not an ID.
+    BadDeskId,
+    /// Bring up the connect field, ready to type in.
+    FocusConnect,
     AcceptIncoming,
     DeclineIncoming,
     EndSession,
@@ -939,6 +1110,8 @@ pub enum Action {
     /// The text a paste into the remote screen is about to paste, for the host
     /// to take onto its clipboard first. Pushed ahead of the keystroke.
     ShareClipboard(String),
+    /// Read this computer's clipboard and share what text it holds.
+    SendMyClipboard,
     PickFiles,
     /// Files dropped onto the session window.
     SendFiles(Vec<PathBuf>),
@@ -952,15 +1125,26 @@ pub enum Action {
     ToggleFullscreen,
     SetPanel(SidePanel),
     SaveSettings,
+    DiscardSettings,
+    ShowSection(Section),
     /// Start Remu at sign-in or stop doing so. Applied at once and kept by
     /// the system rather than in the settings.
     SetAutostart(bool),
     ReconnectRelay,
+    /// Save the desk in the form: a new one, or a new name for one.
     AddContact,
+    OpenDeskForm(DeskForm),
+    CloseDeskForm,
+    /// Put a removed desk back as it was.
+    RestoreContact(ConnectionRecord),
     RemoveContact(PeerId),
     SetFavorite(PeerId, bool),
     ConnectTo(PeerId),
     CopyMyId,
+    CopyId(PeerId),
+    DismissToast(u64),
+    /// The pointer is on a toast: somebody is reading it.
+    HoldToast(u64),
     /// Ask macOS for a permission, which adds Remu to its list, and open the
     /// System Settings pane where it is switched on: one click, not two.
     Allow(Permission),
@@ -980,6 +1164,7 @@ pub enum Action {
     /// held ahead of it.
     SetViewOnly(bool),
     SetViewMode(ViewMode),
+    PinToolbar(bool),
     /// Something from the Keys menu. See [`crate::special_keys`].
     SendSpecialKey(special_keys::Send),
     /// A text field changed. See the module docs for why this is an action.
@@ -995,76 +1180,156 @@ mod tests {
         PeerId::new(n).unwrap()
     }
 
+    const DESK: u32 = 222_222_222;
+
     fn lost(reconnect: Option<Reconnect>, why: &str) -> SessionEnd {
         SessionEnd {
-            remote: PeerId::new(222_222_222).unwrap(),
+            remote: peer(DESK),
             controller: true,
+            by: EndedBy::Nobody,
             why: why.into(),
+            refused: None,
             never_opened: false,
             reconnect,
         }
     }
 
+    fn waiting() -> Option<Reconnect> {
+        Some(Reconnect::Calling)
+    }
+
+    /// A state with a session this desk is controlling.
+    fn up() -> AppState {
+        let mut state = AppState::default();
+        state.begin_session(SessionUi::new(peer(DESK), true));
+        state.open_session(Instant::now());
+        state
+    }
+
     #[test]
-    fn a_refused_call_is_not_reported_as_a_session_that_ended() {
-        let mut end = lost(None, "The person there declined.");
-        end.never_opened = true;
-        assert_eq!(
-            end.toast(),
-            (
-                ToastKind::Error,
-                "Could not connect. The person there declined.".to_owned()
-            )
-        );
-        assert_eq!(
-            lost(None, "you ended it").toast(),
-            (ToastKind::Info, "Session ended: you ended it".to_owned())
-        );
+    fn a_refused_call_is_answered_where_it_was_placed_and_not_as_a_session() {
+        let mut state = AppState::default();
+        state.calling = Some(CallingUi {
+            peer: peer(DESK),
+            with_password: true,
+        });
+        state.begin_session(SessionUi::new(peer(DESK), true));
+        assert_eq!(state.route, Route::Home, "nobody has let it in yet");
+
+        let end = SessionEnd {
+            never_opened: true,
+            by: EndedBy::Them,
+            refused: Some(RejectReason::BadPassword),
+            ..lost(None, "The password is not right.")
+        };
+        state.end_session(&end, Instant::now());
+        assert_eq!(state.route, Route::Home);
+        assert!(state.ended.is_none() && state.calling.is_none() && state.session.is_none());
+        let refused = state.refused.expect("it says why");
+        assert_eq!(refused.text, "The password is not right.");
+        assert_eq!(refused.field, RefusedField::Password);
+    }
+
+    #[test]
+    fn a_call_the_user_gave_up_needs_no_explaining() {
+        let mut state = AppState::default();
+        state.begin_session(SessionUi::new(peer(DESK), true));
+        let end = SessionEnd {
+            never_opened: true,
+            by: EndedBy::You,
+            ..lost(None, "")
+        };
+        state.end_session(&end, Instant::now());
+        assert_eq!(state.refused, None);
+        assert_eq!(state.route, Route::Home);
     }
 
     #[test]
     fn a_session_that_comes_back_is_shown_the_way_the_lost_one_was() {
-        let remote = PeerId::new(222_222_222).unwrap();
-        let mut state = AppState::default();
-        state.begin_session(SessionUi::new(remote, true));
+        let mut state = up();
         if let Some(session) = state.session.as_mut() {
             session.view_only = true;
             session.view_mode = ViewMode::Original;
         }
-        assert!(state.end_session(&lost(Some(Reconnect::Calling), "It vanished.")));
+        state.end_session(&lost(waiting(), "It vanished."), Instant::now());
         assert_eq!(state.route, Route::Session);
 
         // The first attempt fails half way: the screen still says why the
         // session was lost, not why the attempt failed.
-        state.begin_session(SessionUi::new(remote, true));
-        assert!(state.end_session(&lost(Some(Reconnect::Calling), "No answer.")));
+        state.begin_session(SessionUi::new(peer(DESK), true));
+        assert_eq!(state.route, Route::Session);
+        state.end_session(&lost(waiting(), "No answer."), Instant::now());
         assert_eq!(state.ended.as_ref().unwrap().why, "It vanished.");
 
-        state.begin_session(SessionUi::new(remote, true));
+        state.begin_session(SessionUi::new(peer(DESK), true));
+        state.open_session(Instant::now());
         let session = state.session.as_ref().unwrap();
         assert!(session.view_only);
         assert_eq!(session.view_mode, ViewMode::Original);
+        assert!(state.ended.is_none());
     }
 
     #[test]
     fn view_only_does_not_carry_over_to_another_desk() {
-        let mut state = AppState::default();
-        let mut session = SessionUi::new(PeerId::new(222_222_222).unwrap(), true);
-        session.view_only = true;
-        state.begin_session(session);
-        state.end_session(&lost(Some(Reconnect::Calling), "It vanished."));
-        state.begin_session(SessionUi::new(PeerId::new(333_333_333).unwrap(), true));
+        let mut state = up();
+        state.session.as_mut().unwrap().view_only = true;
+        state.end_session(&lost(waiting(), "It vanished."), Instant::now());
+        state.begin_session(SessionUi::new(peer(333_333_333), true));
         assert!(!state.session.as_ref().unwrap().view_only);
-        assert_eq!(state.ended, None);
+        assert!(state.ended.is_none());
     }
 
     #[test]
-    fn a_session_someone_ended_leaves_no_way_back_on_the_screen() {
+    fn a_session_someone_ended_says_who_and_how_long_it_was() {
+        for by in [EndedBy::You, EndedBy::Them] {
+            let mut state = AppState::default();
+            let start = Instant::now();
+            state.begin_session(SessionUi::new(peer(DESK), true));
+            state.open_session(start);
+            let end = SessionEnd {
+                by,
+                ..lost(None, "")
+            };
+            state.end_session(&end, start + Duration::from_secs(720));
+            assert_eq!(state.route, Route::Session);
+            let ended = state.ended.expect("a screen, not a toast");
+            assert_eq!(ended.by, by);
+            assert_eq!(ended.lasted, Duration::from_secs(720));
+            assert!(!ended.returning());
+        }
+    }
+
+    #[test]
+    fn a_name_the_other_desk_gives_itself_never_stands_in_for_a_saved_one() {
         let mut state = AppState::default();
-        state.begin_session(SessionUi::new(PeerId::new(222_222_222).unwrap(), true));
-        assert!(!state.end_session(&lost(None, "you ended it")));
-        assert_eq!(state.route, Route::NewConnection);
-        assert_eq!(state.ended, None);
+        let mut session = SessionUi::new(peer(DESK), false);
+        session.claims = Some("Your bank".into());
+        state.begin_session(session);
+        let session = state.session.as_ref().unwrap();
+        assert_eq!(session.remote_label(), "222 222 222");
+
+        state.history = vec![ConnectionRecord {
+            peer_id: peer(DESK),
+            alias: Some("Site office".into()),
+            last_connected_at: 0,
+            favorite: false,
+        }];
+        let mut session = SessionUi::new(peer(DESK), false);
+        session.claims = Some("Your bank".into());
+        state.begin_session(session);
+        assert_eq!(state.session.unwrap().remote_label(), "Site office");
+    }
+
+    #[test]
+    fn a_draft_counts_as_unsaved_until_it_matches_what_is_saved() {
+        let mut state = AppState::default();
+        assert!(!state.unsaved());
+        let mut draft = state.settings.clone();
+        draft.alias = "Reception PC".into();
+        state.apply_edit(Edit::Settings(Box::new(draft.clone())));
+        assert!(state.unsaved());
+        state.saved = draft;
+        assert!(!state.unsaved());
     }
 
     #[test]
@@ -1104,12 +1369,14 @@ mod tests {
                     id: 1,
                     kind: ToastKind::Ok,
                     text: "gone".into(),
+                    action: None,
                     expires_at: now - Duration::from_millis(1),
                 },
                 Toast {
                     id: 2,
                     kind: ToastKind::Error,
                     text: "still here".into(),
+                    action: None,
                     expires_at: now + Duration::from_secs(3),
                 },
             ],
@@ -1133,6 +1400,7 @@ mod tests {
             id: 1,
             kind: ToastKind::Info,
             text: "x".into(),
+            action: None,
             expires_at: now,
         };
         assert!(toast.is_expired(now));
@@ -1496,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_never_offers_to_navigate_into_a_session() {
+    fn the_rail_never_offers_to_navigate_into_a_session() {
         assert!(!Route::NAV.contains(&Route::Session));
         for route in Route::NAV {
             assert!(!route.label().is_empty());

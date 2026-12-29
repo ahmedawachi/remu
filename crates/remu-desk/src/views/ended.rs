@@ -23,7 +23,7 @@ pub fn show(ui: &mut egui::Ui, palette: &Palette, ended: &EndedUi, out: &mut Vec
         ui.add_space(space::XS);
         widgets::hint(ui, palette, &ended.why);
         ui.add_space(space::LG);
-        match &ended.reconnect {
+        match ended.reconnect.as_ref().unwrap_or(&Reconnect::Calling) {
             Reconnect::Waiting { attempt, until } => {
                 ui.label(waiting(*attempt, *until, Instant::now()));
                 ui.ctx()
@@ -54,14 +54,14 @@ fn waiting(attempt: u32, until: Instant, now: Instant) -> String {
 fn buttons(ui: &mut egui::Ui, palette: &Palette, ended: &EndedUi, out: &mut Vec<Action>) {
     // Stacked, because a row of buttons cannot be centred without knowing
     // their widths first.
-    match &ended.reconnect {
+    match ended.reconnect.as_ref().unwrap_or(&Reconnect::Calling) {
         Reconnect::Offered {
             password_gone: true,
             ..
         } => {
             if widgets::primary_button(ui, palette, "Enter the password again…", true).clicked() {
                 out.push(Action::Edit(Edit::ConnectId(ended.remote.grouped())));
-                out.push(Action::Navigate(Route::NewConnection));
+                out.push(Action::Navigate(Route::Home));
             }
         }
         Reconnect::Offered { .. } => {
@@ -86,7 +86,7 @@ fn buttons(ui: &mut egui::Ui, palette: &Palette, ended: &EndedUi, out: &mut Vec<
     }
     ui.add_space(space::XS);
     if widgets::ghost_button(ui, palette, "Close", false, true).clicked() {
-        out.push(Action::Navigate(Route::NewConnection));
+        out.push(Action::Navigate(Route::Home));
     }
 }
 
@@ -104,7 +104,12 @@ mod tests {
             remote: peer(987_654_321),
             alias: None,
             why: "The other desk went offline.".into(),
-            reconnect,
+            reconnect: Some(reconnect),
+            controller: true,
+            by: crate::runtime::EndedBy::Nobody,
+            lasted: Duration::ZERO,
+            pinned: false,
+            frame: None,
             view_only: false,
             view_mode: ViewMode::Fit,
         };
@@ -139,7 +144,7 @@ mod tests {
             click(offered(true), "Enter the password again…"),
             vec![
                 Action::Edit(Edit::ConnectId("987 654 321".into())),
-                Action::Navigate(Route::NewConnection)
+                Action::Navigate(Route::Home)
             ]
         );
         assert_eq!(
@@ -156,7 +161,7 @@ mod tests {
         );
         assert_eq!(
             click(offered(false), "Close"),
-            vec![Action::Navigate(Route::NewConnection)]
+            vec![Action::Navigate(Route::Home)]
         );
     }
 
