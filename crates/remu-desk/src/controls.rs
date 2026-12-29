@@ -548,7 +548,7 @@ impl<'a> Field<'a> {
                 .max_rect(rect)
                 .layout(egui::Layout::left_to_right(Align::Center)),
         );
-        let output = TextEdit::singleline(text)
+        let mut output = TextEdit::singleline(text)
             .id(self.id)
             .font(font)
             .text_color(if self.enabled { p.text } else { p.text_3 })
@@ -571,6 +571,13 @@ impl<'a> Field<'a> {
             .min_size(vec2(width, self.height))
             .desired_width(width)
             .show(&mut child);
+
+        if self.password {
+            // Undo keeps every version of the text, outlives the text itself,
+            // and would give a wiped password to whoever sits down next.
+            output.state.clear_undoer();
+            output.state.clone().store(ui.ctx(), self.id);
+        }
 
         ui.ctx().accesskit_node_builder(self.id, |node| {
             node.set_label(self.name.to_owned());

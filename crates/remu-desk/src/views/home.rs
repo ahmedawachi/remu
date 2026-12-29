@@ -764,6 +764,28 @@ mod tests {
     }
 
     #[test]
+    fn a_password_that_was_wiped_cannot_be_brought_back_with_undo() {
+        let mut h = harness(AppState::default());
+        h.run_steps(2);
+        h.get_by_label("Password").focus();
+        h.run_steps(2);
+        for letter in ["hun", "ter2"] {
+            h.event(egui::Event::Text(letter.into()));
+            // Long enough at rest for Undo to have kept it.
+            h.run_steps(130);
+        }
+        assert_eq!(h.state().0.connect_password, "hunter2");
+
+        h.state_mut().0.connect_password.clear();
+        h.run_steps(130);
+        for _ in 0..3 {
+            h.key_press_modifiers(egui::Modifiers::COMMAND, Key::Z);
+            h.run_steps(2);
+            assert_eq!(h.state().0.connect_password, "");
+        }
+    }
+
+    #[test]
     fn a_call_can_be_cancelled_while_it_rings() {
         let state = AppState {
             link: LinkStatus::Asking,
