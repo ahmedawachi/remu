@@ -19,9 +19,11 @@
 //! available rather than failing a CI box that has no display.
 
 use egui_kittest::Harness;
+use remu_desk::mac_setup::AppLocation;
 use remu_desk::state::{Action, AppState, Route};
 use remu_desk::theme::Palette;
 use remu_desk::{app, theme, views};
+use remu_input::permissions::PermissionState;
 
 /// Matches the default window, so the snapshots show what a user opening the
 /// app actually sees rather than some convenient smaller frame.
@@ -29,7 +31,13 @@ const SIZE: egui::Vec2 = egui::vec2(1180.0, 760.0);
 
 /// Renders one route inside the real application chrome.
 fn shoot(name: &str, state: AppState) {
-    let mut harness = Harness::builder().with_size(SIZE).build_ui(move |ui| {
+    shoot_at(name, SIZE, state);
+}
+
+/// [`shoot`] in a window of another size, for a screen whose subject sits
+/// below the fold of the default one.
+fn shoot_at(name: &str, size: egui::Vec2, state: AppState) {
+    let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
         // Snapshots must show the fonts the app really uses, or they
         // review a layout nobody will ever see.
         remu_desk::fonts::install(ui.ctx());
@@ -188,9 +196,51 @@ fn address_book() {
     shoot("address_book", lived_in(Route::AddressBook));
 }
 
+/// A Mac that has asked for screen recording and not yet reopened, so the
+/// permission rows show the "Allow" button, the steps and "Reopen Remu".
+fn needs_screen_recording(mut state: AppState) -> AppState {
+    state.permissions.screen_recording = PermissionState::Denied;
+    state.permissions.accessibility = PermissionState::Granted;
+    state.mac_setup.location = AppLocation::Installed("/Applications/Remu.app".into());
+    state.mac_setup.screen_recording_requested = true;
+    state
+}
+
 #[test]
 fn settings() {
-    shoot("settings", lived_in(Route::Settings));
+    shoot(
+        "settings",
+        needs_screen_recording(lived_in(Route::Settings)),
+    );
+}
+
+/// The permission rows at the foot of Settings, which the default window
+/// leaves below the fold.
+#[test]
+fn settings_permissions() {
+    shoot_at(
+        "settings_permissions",
+        egui::vec2(1180.0, 1180.0),
+        needs_screen_recording(lived_in(Route::Settings)),
+    );
+}
+
+/// The card a Mac shows on the home screen until it can be controlled.
+#[test]
+fn mac_setup_card() {
+    let mut state = needs_screen_recording(lived_in(Route::NewConnection));
+    state.permissions.accessibility = PermissionState::Denied;
+    shoot("mac_setup", state);
+}
+
+/// Run from the disk image: the card asks for the move before anything else.
+#[test]
+fn mac_setup_from_the_disk_image() {
+    let mut state = lived_in(Route::NewConnection);
+    state.permissions.screen_recording = PermissionState::Denied;
+    state.permissions.accessibility = PermissionState::Denied;
+    state.mac_setup.location = AppLocation::Transient("/Volumes/Remu/Remu.app".into());
+    shoot("mac_setup_disk_image", state);
 }
 
 #[test]

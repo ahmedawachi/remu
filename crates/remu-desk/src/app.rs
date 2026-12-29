@@ -8,11 +8,13 @@
 //! them. Actions are applied *after* drawing so a view never observes a
 //! half-applied frame.
 
-use std::time::Instant;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Align, Layout, Margin};
 
+use crate::mac_setup::{self, AppLocation, Permission};
 use crate::runtime::{now_ms, Command, Runtime, Update};
 use crate::state::{
     transfer_toast, Action, AppState, Edit, LinkStatus, Route, SessionUi, SidePanel, ToastKind,
@@ -55,6 +57,11 @@ pub const SIDEBAR_WIDTH: f32 = 236.0;
 pub const TOPBAR_HEIGHT: f32 = 52.0;
 pub const STATUSBAR_HEIGHT: f32 = 28.0;
 
+/// How often permissions are re-read while one is missing. Both reads are
+/// cheap and never prompt, and two seconds is quick enough that Accessibility
+/// turns green while the user is still looking at the switch they flipped.
+const PERMISSION_RECHECK: Duration = Duration::from_secs(2);
+
 pub struct DeskApp {
     state: AppState,
     store: Store,
@@ -70,6 +77,8 @@ pub struct DeskApp {
     /// it comes back, because that is when someone returns from granting one
     /// in the system settings.
     focused: bool,
+    /// When permissions were last read, for the re-check while one is missing.
+    permissions_read_at: Instant,
 }
 
 impl DeskApp {
@@ -95,6 +104,12 @@ impl DeskApp {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             platform: std::env::consts::OS.to_owned(),
             link: LinkStatus::Offline,
+            mac_setup: mac_setup::MacSetup {
+                location: std::env::current_exe()
+                    .map(|exe| mac_setup::locate(&exe))
+                    .unwrap_or_default(),
+                ..mac_setup::MacSetup::default()
+            },
             ..AppState::default()
         };
 
@@ -110,9 +125,10 @@ impl DeskApp {
             styled_with: palette,
             engine,
             focused: true,
+            permissions_read_at: Instant::now(),
         };
         // Read once up front. Neither probe prompts, and without this the
-        // Settings pills say "unknown" until someone clicks a request button.
+        // setup card could not know whether to show on the first frame.
         app.refresh_permissions();
         for migration in app.store.migrations().to_vec() {
             match migration {
@@ -389,26 +405,24 @@ impl DeskApp {
                 }
                 self.state.history = self.store.history().to_vec();
             }
-            Action::RequestAccessibility => {
-                remu_input::permissions::request_accessibility();
-                self.refresh_permissions();
-            }
-            Action::RequestScreenRecording => {
-                // The only call that adds Remu to the Screen Recording list at
-                // all. Without it the user is sent to a list that has nothing
-                // to switch on, and capture keeps failing with PermissionDenied.
-                let granted_now = remu_capture::request_permission();
-                self.refresh_permissions();
-                if !granted_now {
-                    self.toast(
-                        ToastKind::Info,
-                        "Allow Remu under Screen Recording, then quit and reopen it: \
-                         macOS applies the permission on the next launch.",
-                    );
+            Action::Allow(permission) => self.allow(permission),
+            Action::ReopenRemu => match self.state.mac_setup.location.bundle() {
+                Some(bundle) => {
+                    let bundle = bundle.to_path_buf();
+                    self.relaunch(ctx, &bundle);
                 }
-            }
-            Action::OpenPrivacySettings(pane) => {
-                remu_input::permissions::open_privacy_settings(pane);
+                None => self.toast(
+                    ToastKind::Info,
+                    "Quit Remu and open it again: macOS applies screen recording on the next launch.",
+                ),
+            },
+            Action::MoveToApplications => self.move_to_applications(ctx),
+            Action::HideMacSetup => self.state.mac_setup.hidden = true,
+            Action::ShowMacSetup => {
+                self.state.mac_setup.hidden = false;
+                if self.state.route != Route::Session || self.state.session.is_none() {
+                    self.state.route = Route::NewConnection;
+                }
             }
             Action::ToggleFullscreen => {
                 let now = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -541,13 +555,80 @@ impl DeskApp {
 
     fn refresh_permissions(&mut self) {
         use remu_input::permissions;
-        // Display, not Debug: the views match on "not required", and Debug of
-        // `NotRequired` lowercases to "notrequired", which they would show as
-        // an unrecognized grey pill on every Windows and Linux machine.
         self.state.permissions = crate::state::PermissionsUi {
-            screen_recording: permissions::screen_recording().to_string(),
-            accessibility: permissions::accessibility().to_string(),
+            screen_recording: permissions::screen_recording(),
+            accessibility: permissions::accessibility(),
         };
+        self.permissions_read_at = Instant::now();
+    }
+
+    /// Asks for `permission` and opens the pane where it is switched on.
+    ///
+    /// Asking first is what adds Remu to the pane's list at all; opening the
+    /// pane straight after is what people could not find on their own. Both
+    /// happen on one click, and the pane is skipped if asking was enough.
+    fn allow(&mut self, permission: Permission) {
+        use remu_input::permissions::{self, PrivacyPane};
+        let (asked_enough, pane) = match permission {
+            Permission::ScreenRecording => {
+                // macOS hands the permission to the next launch, so from now
+                // on the card offers to reopen Remu.
+                self.state.mac_setup.screen_recording_requested = true;
+                (
+                    remu_capture::request_permission(),
+                    PrivacyPane::ScreenRecording,
+                )
+            }
+            Permission::Accessibility => {
+                permissions::request_accessibility();
+                (
+                    !mac_setup::needs_granting(permissions::accessibility()),
+                    PrivacyPane::Accessibility,
+                )
+            }
+        };
+        self.refresh_permissions();
+        if !asked_enough {
+            permissions::open_privacy_settings(pane);
+        }
+    }
+
+    /// Starts a helper that opens `bundle` once this process has exited, then
+    /// closes the window through eframe so Remu shuts down the normal way.
+    fn relaunch(&mut self, ctx: &egui::Context, bundle: &Path) {
+        match mac_setup::relaunch_command(std::process::id(), bundle).spawn() {
+            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(err) => {
+                tracing::warn!(%err, bundle = %bundle.display(), "could not start the relaunch helper");
+                self.toast(
+                    ToastKind::Error,
+                    format!("Could not reopen Remu ({err}). Quit it and open it again."),
+                );
+            }
+        }
+    }
+
+    /// Copies a transient bundle into Applications, unless a copy is already
+    /// there, and relaunches from Applications.
+    ///
+    /// The copy runs on the UI thread: it is a few tens of megabytes, done
+    /// once, and the app quits straight after, so there is nothing for the
+    /// window to keep drawing meanwhile.
+    fn move_to_applications(&mut self, ctx: &egui::Context) {
+        let AppLocation::Transient(bundle) = self.state.mac_setup.location.clone() else {
+            return;
+        };
+        let target = Path::new(mac_setup::APPLICATIONS_COPY);
+        if !target.exists() {
+            let copied = mac_setup::copy_command(&bundle, target).status();
+            if !copied.as_ref().is_ok_and(|status| status.success()) {
+                tracing::warn!(?copied, from = %bundle.display(), "could not copy Remu into Applications");
+                self.state.mac_setup.move_failed = true;
+                self.toast(ToastKind::Error, "Could not copy Remu into Applications");
+                return;
+            }
+        }
+        self.relaunch(ctx, target);
     }
 }
 
@@ -580,10 +661,17 @@ impl eframe::App for DeskApp {
         }
 
         let focused = ctx.input(|i| i.focused);
-        if focused && !self.focused {
+        let missing = mac_setup::anything_missing(&self.state.permissions);
+        let due = missing && self.permissions_read_at.elapsed() >= PERMISSION_RECHECK;
+        if (focused && !self.focused) || due {
             self.refresh_permissions();
         }
         self.focused = focused;
+        if missing {
+            // Nothing else repaints an idle home screen, and the re-check
+            // only runs when a frame does.
+            ctx.request_repaint_after(PERMISSION_RECHECK);
+        }
 
         let mut out: Vec<Action> = Vec::new();
 

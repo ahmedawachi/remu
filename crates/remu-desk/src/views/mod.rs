@@ -8,6 +8,7 @@
 pub mod about;
 pub mod address_book;
 pub mod incoming_dialog;
+pub mod mac_setup;
 pub mod new_connection;
 pub mod recent;
 pub mod session;
@@ -47,6 +48,7 @@ pub(crate) mod test_support {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
+    use remu_input::permissions::PermissionState;
     use remu_proto::{
         ConnectionRecord, DisplayInfo, HostPermissions, PeerId, SessionId, SessionStats,
         TransferError,
@@ -177,8 +179,8 @@ pub(crate) mod test_support {
             new_contact_id: "111222333".into(),
             new_contact_alias: "Warehouse".into(),
             permissions: PermissionsUi {
-                screen_recording: "granted".into(),
-                accessibility: "denied".into(),
+                screen_recording: PermissionState::Granted,
+                accessibility: PermissionState::Denied,
             },
             secret_backend_is_keychain: false,
             ..AppState::default()

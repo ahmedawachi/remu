@@ -1,0 +1,447 @@
+//! Getting a Mac ready to be controlled.
+//!
+//! macOS will not let Remu share the screen or move the pointer until the user
+//! switches it on in System Settings, and two things make that hard to get
+//! right. Screen recording only takes effect after Remu is relaunched, and a
+//! copy run from the disk image (or from App Translocation's hidden read-only
+//! copy) is given permissions that are gone the next time it starts.
+//!
+//! Every decision here is a pure function of values the shell gathers itself —
+//! the permission states, the executable's path, this process's id — so the
+//! views can be drawn from an injected [`crate::state::AppState`] and the logic
+//! is tested without a Mac, a bundle or a privacy database.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use remu_input::permissions::PermissionState;
+
+use crate::state::PermissionsUi;
+
+/// Where the copy offered by "Move to Applications" is put.
+pub const APPLICATIONS_COPY: &str = "/Applications/Remu.app";
+
+/// One of the two permissions the card has a row for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Permission {
+    ScreenRecording,
+    Accessibility,
+}
+
+impl Permission {
+    /// In the order the card lists them: without the picture there is nothing
+    /// to click on, so screen recording comes first.
+    pub const ALL: [Permission; 2] = [Permission::ScreenRecording, Permission::Accessibility];
+}
+
+/// Where the running copy of Remu lives, which decides whether the
+/// permissions given to it will last and whether it can relaunch itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AppLocation {
+    /// Inside a `.app` bundle somewhere it will still be after a restart.
+    Installed(PathBuf),
+    /// Inside a `.app` on a mounted disk image or in App Translocation, where
+    /// macOS forgets what was granted as soon as the copy stops running.
+    Transient(PathBuf),
+    /// Not inside a bundle at all: a binary run straight from a build
+    /// directory, which `open` cannot relaunch.
+    #[default]
+    Loose,
+}
+
+impl AppLocation {
+    /// The bundle to hand to `open` when relaunching, if there is one.
+    pub fn bundle(&self) -> Option<&Path> {
+        match self {
+            AppLocation::Installed(path) | AppLocation::Transient(path) => Some(path),
+            AppLocation::Loose => None,
+        }
+    }
+}
+
+/// Works out where the executable at `exe` is running from.
+pub fn locate(exe: &Path) -> AppLocation {
+    let Some(bundle) = bundle_of(exe) else {
+        return AppLocation::Loose;
+    };
+    if is_transient(bundle) {
+        AppLocation::Transient(bundle.to_path_buf())
+    } else {
+        AppLocation::Installed(bundle.to_path_buf())
+    }
+}
+
+/// The `.app` directory an executable sits in, from the fixed layout
+/// `Name.app/Contents/MacOS/binary`. Anything looser is not a bundle that
+/// LaunchServices would open.
+fn bundle_of(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    let is_bundle = macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app";
+    is_bundle.then_some(bundle)
+}
+
+/// A disk image mounts under `/Volumes`, and Gatekeeper runs a quarantined app
+/// it has not seen moved from a random path containing `AppTranslocation`.
+fn is_transient(bundle: &Path) -> bool {
+    bundle.starts_with("/Volumes")
+        || bundle
+            .components()
+            .any(|part| part.as_os_str() == "AppTranslocation")
+}
+
+/// Whether a permission in this state is one the user still has to switch on.
+///
+/// Only an explicit denial counts. "Not required" is every Windows and Linux
+/// machine, and "unknown" is a platform that cannot answer in advance, where
+/// asking the user to grant something they cannot find is the very nag this
+/// card exists to replace.
+pub fn needs_granting(state: PermissionState) -> bool {
+    state == PermissionState::Denied
+}
+
+/// The setup state the shell keeps for one launch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MacSetup {
+    pub location: AppLocation,
+    /// "Not now" was pressed. Lasts until the next launch, deliberately: a
+    /// Mac that is never controlled should not be nagged, but one that is
+    /// should not lose the card forever to a stray click.
+    pub hidden: bool,
+    /// "Allow screen recording" was pressed. macOS applies it only to the
+    /// next launch, so from then on the card offers to reopen Remu.
+    pub screen_recording_requested: bool,
+    /// Copying into Applications failed, so the card shows how to do it by
+    /// hand instead of a button that would fail again.
+    pub move_failed: bool,
+}
+
+/// Whether any permission still has to be switched on.
+pub fn anything_missing(permissions: &PermissionsUi) -> bool {
+    Permission::ALL
+        .into_iter()
+        .any(|p| needs_granting(permissions.state(p)))
+}
+
+/// Whether the home screen shows the setup card.
+pub fn card_visible(permissions: &PermissionsUi, setup: &MacSetup) -> bool {
+    anything_missing(permissions) && !setup.hidden
+}
+
+/// Whether the status bar carries the small reminder that brings the card
+/// back. Exactly when the card is hidden but would otherwise show.
+pub fn reminder_visible(permissions: &PermissionsUi, setup: &MacSetup) -> bool {
+    anything_missing(permissions) && setup.hidden
+}
+
+/// Whether the card leads with "Move Remu to Applications first".
+pub fn offers_move(setup: &MacSetup) -> bool {
+    matches!(setup.location, AppLocation::Transient(_))
+}
+
+/// What the card offers once screen recording has been asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopen {
+    /// Nothing to reopen for: not asked yet, or already in effect.
+    NotNeeded,
+    /// A "Reopen Remu" button that relaunches the bundle.
+    Button,
+    /// No bundle to relaunch, so the user is told to quit and reopen.
+    ByHand,
+}
+
+pub fn reopen(permissions: &PermissionsUi, setup: &MacSetup) -> Reopen {
+    if !setup.screen_recording_requested || !needs_granting(permissions.screen_recording) {
+        Reopen::NotNeeded
+    } else if setup.location.bundle().is_some() {
+        Reopen::Button
+    } else {
+        Reopen::ByHand
+    }
+}
+
+/// How long the relaunch helper waits for this process to exit before giving
+/// up: fifty polls, a fifth of a second apart.
+const WAIT_POLLS: u32 = 50;
+
+/// The detached command that opens `bundle` once process `pid` has exited.
+///
+/// It waits for the exit instead of sleeping a fixed second, because the only
+/// safe moment to open a fresh copy is when the old one is gone: `-n` makes
+/// LaunchServices start a new instance even if it still thinks the old one is
+/// alive, and starting it any earlier would leave two Remus sharing one
+/// identity. If this process outlives the wait, the helper opens nothing,
+/// which leaves one copy running rather than two.
+///
+/// The pid and the path travel as positional arguments, never spliced into
+/// the script, so a bundle path with quotes or spaces cannot break out of it.
+pub fn relaunch_command(pid: u32, bundle: &Path) -> Command {
+    let script = format!(
+        "i=0; while [ \"$i\" -lt {WAIT_POLLS} ]; do \
+         kill -0 \"$1\" 2>/dev/null || exec /usr/bin/open -n \"$2\"; \
+         sleep 0.2; i=$((i + 1)); done"
+    );
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .arg("remu-relaunch")
+        .arg(pid.to_string())
+        .arg(bundle);
+    detach(&mut command);
+    command
+}
+
+/// The command that copies the running bundle into Applications.
+///
+/// `--noqtn` drops the quarantine flag on the copy. With it, Gatekeeper would
+/// translocate the copy too — it only stops once the user has moved the app
+/// themselves in Finder — and the permissions would be lost all over again.
+/// The flag only marks where the bundle came from: this is the same code the
+/// user has already opened.
+pub fn copy_command(from: &Path, to: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/ditto");
+    command.arg("--noqtn").arg(from).arg(to);
+    command
+}
+
+/// Cuts a helper loose from Remu: no inherited terminal, and its own process
+/// group, so the Ctrl-C that stops a Remu started from a shell does not also
+/// stop the helper that was meant to outlive it.
+fn detach(command: &mut Command) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn permissions(screen: PermissionState, accessibility: PermissionState) -> PermissionsUi {
+        PermissionsUi {
+            screen_recording: screen,
+            accessibility,
+        }
+    }
+
+    fn installed() -> MacSetup {
+        MacSetup {
+            location: AppLocation::Installed("/Applications/Remu.app".into()),
+            ..MacSetup::default()
+        }
+    }
+
+    #[test]
+    fn finds_the_bundle_of_an_app_installed_in_applications() {
+        assert_eq!(
+            locate(Path::new("/Applications/Remu.app/Contents/MacOS/remu")),
+            AppLocation::Installed("/Applications/Remu.app".into())
+        );
+    }
+
+    #[test]
+    fn treats_a_copy_on_a_mounted_disk_image_as_transient() {
+        assert_eq!(
+            locate(Path::new(
+                "/Volumes/Remu 0.2.0/Remu.app/Contents/MacOS/remu"
+            )),
+            AppLocation::Transient("/Volumes/Remu 0.2.0/Remu.app".into())
+        );
+    }
+
+    #[test]
+    fn treats_an_app_translocation_copy_as_transient() {
+        let exe = "/private/var/folders/x1/abc/T/AppTranslocation/4F2C-91D0/d/Remu.app/Contents/MacOS/remu";
+        assert!(matches!(
+            locate(Path::new(exe)),
+            AppLocation::Transient(path) if path.ends_with("d/Remu.app")
+        ));
+    }
+
+    #[test]
+    fn a_folder_merely_named_like_a_volume_is_not_a_disk_image() {
+        assert_eq!(
+            locate(Path::new("/Users/a/Volumes/Remu.app/Contents/MacOS/remu")),
+            AppLocation::Installed("/Users/a/Volumes/Remu.app".into())
+        );
+    }
+
+    #[test]
+    fn a_binary_outside_a_bundle_cannot_be_relaunched_by_open() {
+        assert_eq!(
+            locate(Path::new("/Users/a/remu/target/release/remu")),
+            AppLocation::Loose
+        );
+        // Run from a disk image but not inside a bundle: there is nothing to
+        // copy into Applications, so it is not offered as a move either.
+        assert_eq!(locate(Path::new("/Volumes/stick/remu")), AppLocation::Loose);
+        assert_eq!(locate(Path::new("remu")), AppLocation::Loose);
+        assert_eq!(
+            locate(Path::new("C:\\Program Files\\Remu\\remu.exe")),
+            AppLocation::Loose
+        );
+    }
+
+    #[test]
+    fn a_bundle_needs_the_exact_contents_macos_layout() {
+        assert_eq!(
+            locate(Path::new("/Applications/Remu.app/Contents/Resources/remu")),
+            AppLocation::Loose
+        );
+        assert_eq!(
+            locate(Path::new("/Applications/Remu/Contents/MacOS/remu")),
+            AppLocation::Loose
+        );
+    }
+
+    #[test]
+    fn only_a_denied_permission_asks_the_user_for_anything() {
+        assert!(needs_granting(PermissionState::Denied));
+        assert!(!needs_granting(PermissionState::Granted));
+        assert!(!needs_granting(PermissionState::NotRequired));
+        assert!(!needs_granting(PermissionState::Unknown));
+    }
+
+    #[test]
+    fn windows_and_linux_never_see_the_card_or_the_reminder() {
+        for screen in [PermissionState::NotRequired, PermissionState::Unknown] {
+            let p = permissions(screen, PermissionState::NotRequired);
+            for hidden in [false, true] {
+                let setup = MacSetup {
+                    hidden,
+                    ..MacSetup::default()
+                };
+                assert!(!card_visible(&p, &setup));
+                assert!(!reminder_visible(&p, &setup));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mac_missing_either_permission_shows_the_card() {
+        let setup = installed();
+        assert!(card_visible(
+            &permissions(PermissionState::Denied, PermissionState::Granted),
+            &setup
+        ));
+        assert!(card_visible(
+            &permissions(PermissionState::Granted, PermissionState::Denied),
+            &setup
+        ));
+        assert!(!card_visible(
+            &permissions(PermissionState::Granted, PermissionState::Granted),
+            &setup
+        ));
+    }
+
+    #[test]
+    fn not_now_swaps_the_card_for_the_status_bar_reminder() {
+        let p = permissions(PermissionState::Denied, PermissionState::Denied);
+        let mut setup = installed();
+        assert!(card_visible(&p, &setup) && !reminder_visible(&p, &setup));
+        setup.hidden = true;
+        assert!(!card_visible(&p, &setup) && reminder_visible(&p, &setup));
+    }
+
+    #[test]
+    fn the_reminder_goes_once_everything_is_allowed() {
+        let setup = MacSetup {
+            hidden: true,
+            ..installed()
+        };
+        let p = permissions(PermissionState::Granted, PermissionState::Granted);
+        assert!(!reminder_visible(&p, &setup));
+    }
+
+    #[test]
+    fn reopen_is_offered_only_after_screen_recording_was_asked_for() {
+        let p = permissions(PermissionState::Denied, PermissionState::Granted);
+        let mut setup = installed();
+        assert_eq!(reopen(&p, &setup), Reopen::NotNeeded);
+        setup.screen_recording_requested = true;
+        assert_eq!(reopen(&p, &setup), Reopen::Button);
+    }
+
+    #[test]
+    fn reopen_disappears_once_screen_recording_is_in_effect() {
+        let setup = MacSetup {
+            screen_recording_requested: true,
+            ..installed()
+        };
+        let p = permissions(PermissionState::Granted, PermissionState::Denied);
+        assert_eq!(reopen(&p, &setup), Reopen::NotNeeded);
+    }
+
+    #[test]
+    fn a_loose_binary_is_told_to_quit_and_reopen_by_hand() {
+        let setup = MacSetup {
+            screen_recording_requested: true,
+            location: AppLocation::Loose,
+            ..MacSetup::default()
+        };
+        let p = permissions(PermissionState::Denied, PermissionState::Denied);
+        assert_eq!(reopen(&p, &setup), Reopen::ByHand);
+    }
+
+    #[test]
+    fn only_a_transient_copy_is_asked_to_move_to_applications() {
+        assert!(!offers_move(&installed()));
+        assert!(!offers_move(&MacSetup::default()));
+        assert!(offers_move(&MacSetup {
+            location: AppLocation::Transient("/Volumes/Remu/Remu.app".into()),
+            ..MacSetup::default()
+        }));
+    }
+
+    #[test]
+    fn the_relaunch_waits_for_this_process_and_opens_a_fresh_copy() {
+        let command = relaunch_command(4242, Path::new("/Applications/Remu.app"));
+        assert_eq!(command.get_program(), OsStr::new("/bin/sh"));
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(args[0], "-c");
+        let script = args[1].to_string_lossy();
+        assert!(script.contains("kill -0 \"$1\""), "{script}");
+        assert!(script.contains("open -n \"$2\""), "{script}");
+        assert_eq!(
+            &args[2..],
+            ["remu-relaunch", "4242", "/Applications/Remu.app"]
+        );
+    }
+
+    #[test]
+    fn a_hostile_bundle_path_cannot_reach_the_relaunch_script() {
+        let path = "/Volumes/x\"; rm -rf ~; \"/Remu.app";
+        let command = relaunch_command(1, Path::new(path));
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert!(
+            !args[1].to_string_lossy().contains("rm -rf"),
+            "the path is an argument, never part of the script"
+        );
+        assert_eq!(args[4], path);
+    }
+
+    #[test]
+    fn the_copy_into_applications_drops_the_quarantine_flag() {
+        let command = copy_command(
+            Path::new("/Volumes/Remu/Remu.app"),
+            Path::new(APPLICATIONS_COPY),
+        );
+        assert_eq!(command.get_program(), OsStr::new("/usr/bin/ditto"));
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(
+            args,
+            ["--noqtn", "/Volumes/Remu/Remu.app", APPLICATIONS_COPY]
+        );
+    }
+}

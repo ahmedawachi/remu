@@ -3,6 +3,7 @@ pub mod clipboard;
 pub mod displays;
 pub mod fonts;
 pub mod keyframes;
+pub mod mac_setup;
 pub mod runtime;
 pub mod state;
 pub mod store;

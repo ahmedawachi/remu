@@ -14,12 +14,14 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use remu_input::permissions::PermissionState;
 use remu_proto::{
     ConnectionRecord, DisplayInfo, HostPermissions, InputEvent, PeerId, SessionId, SessionStats,
     Settings, TransferError,
 };
 use uuid::Uuid;
 
+use crate::mac_setup::{MacSetup, Permission};
 use crate::theme::{Palette, StatusTone};
 
 /// Which screen is showing.
@@ -550,19 +552,31 @@ impl std::fmt::Debug for SessionUi {
     }
 }
 
-/// OS permission states, already rendered to words by the runtime so the views
-/// never have to know which platform they are on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// OS permission states, read by the shell and injected here so the views
+/// never call the OS and a test can draw any combination.
+///
+/// They start as unknown: the shell reads the real answer before the first
+/// frame, and a test that does not care sees no setup card at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PermissionsUi {
-    pub screen_recording: String,
-    pub accessibility: String,
+    pub screen_recording: PermissionState,
+    pub accessibility: PermissionState,
 }
 
 impl Default for PermissionsUi {
     fn default() -> Self {
         Self {
-            screen_recording: "unknown".to_owned(),
-            accessibility: "unknown".to_owned(),
+            screen_recording: PermissionState::Unknown,
+            accessibility: PermissionState::Unknown,
+        }
+    }
+}
+
+impl PermissionsUi {
+    pub fn state(&self, permission: Permission) -> PermissionState {
+        match permission {
+            Permission::ScreenRecording => self.screen_recording,
+            Permission::Accessibility => self.accessibility,
         }
     }
 }
@@ -586,6 +600,8 @@ pub struct AppState {
     pub new_contact_id: String,
     pub new_contact_alias: String,
     pub permissions: PermissionsUi,
+    /// The macOS setup card: where Remu runs from and what was clicked.
+    pub mac_setup: MacSetup,
     /// False means secrets fell back to a `0600` file, which the status bar
     /// says out loud rather than downgrading silently.
     pub secret_backend_is_keychain: bool,
@@ -610,6 +626,7 @@ impl Default for AppState {
             new_contact_id: String::new(),
             new_contact_alias: String::new(),
             permissions: PermissionsUi::default(),
+            mac_setup: MacSetup::default(),
             secret_backend_is_keychain: false,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             platform: std::env::consts::OS.to_owned(),
@@ -702,9 +719,17 @@ pub enum Action {
     SetFavorite(PeerId, bool),
     ConnectTo(PeerId),
     CopyMyId,
-    RequestAccessibility,
-    RequestScreenRecording,
-    OpenPrivacySettings(remu_input::permissions::PrivacyPane),
+    /// Ask macOS for a permission, which adds Remu to its list, and open the
+    /// System Settings pane where it is switched on: one click, not two.
+    Allow(Permission),
+    /// Relaunch Remu so macOS applies screen recording.
+    ReopenRemu,
+    /// Copy the transient bundle into Applications and open that copy.
+    MoveToApplications,
+    /// "Not now": hide the setup card until the next launch.
+    HideMacSetup,
+    /// Bring the setup card back from the status bar.
+    ShowMacSetup,
     RemoteInput(InputEvent),
     /// A text field changed. See the module docs for why this is an action.
     Edit(Edit),
