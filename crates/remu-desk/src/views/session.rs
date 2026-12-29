@@ -264,7 +264,24 @@ fn forward_input(
     response: &egui::Response,
     out: &mut Vec<Action>,
 ) {
-    let keyboard = keyboard_is_ours(session.panel, ui.memory(|m| m.focused().is_some()));
+    // The forwarder has to remember what it pressed on the host between frames,
+    // and the view is handed nothing mutable, so it rides in egui's per-widget
+    // memory next to the rest of this widget's state.
+    let id = response.id.with("remu-input-forwarder");
+    let mut forwarder: widgets::InputForwarder =
+        ui.ctx().data_mut(|d| d.get_temp(id).unwrap_or_default());
+
+    if session.view_only {
+        let released = forwarder.suspend();
+        ui.ctx().data_mut(|d| d.insert_temp(id, forwarder));
+        ui.memory_mut(|m| m.surrender_focus(response.id));
+        out.extend(released.into_iter().map(Action::RemoteInput));
+        return;
+    }
+
+    let elsewhere = ui.memory(|m| m.focused().is_some_and(|w| w != response.id));
+    let keyboard = keyboard_is_ours(session.panel, elsewhere);
+    hold_keyboard_focus(ui, response, keyboard);
 
     let (events, pointer) = ui.input(|i| (i.events.clone(), i.pointer.hover_pos()));
     // Whether the *stage* owns the pointer, not merely whether the pointer is
@@ -282,12 +299,6 @@ fn forward_input(
         owns_pointer,
         keyboard,
     };
-    // The forwarder has to remember what it pressed on the host between frames,
-    // and the view is handed nothing mutable, so it rides in egui's per-widget
-    // memory next to the rest of this widget's state.
-    let id = response.id.with("remu-input-forwarder");
-    let mut forwarder: widgets::InputForwarder =
-        ui.ctx().data_mut(|d| d.get_temp(id).unwrap_or_default());
     let translated = forwarder.translate(frame, &events);
     ui.ctx().data_mut(|d| d.insert_temp(id, forwarder));
 
@@ -313,6 +324,42 @@ fn forward_input(
         }
         out.push(Action::RemoteInput(event));
     }
+}
+
+/// Keeps egui's keyboard focus on the stage while the keyboard is the host's.
+///
+/// With nothing focused, egui takes Tab and the arrow keys as moving focus to
+/// the toolbar's buttons. That stopped the forwarding, since a focused widget
+/// is a local typing surface, and left the next Space or Enter pressing the
+/// button it had landed on. "End" is one of them.
+fn hold_keyboard_focus(ui: &egui::Ui, stage: &egui::Response, keyboard: bool) {
+    ui.memory_mut(|m| {
+        if !keyboard {
+            m.surrender_focus(stage.id);
+            return;
+        }
+        if !m.has_focus(stage.id) {
+            m.request_focus(stage.id);
+        }
+        m.set_focus_lock_filter(
+            stage.id,
+            egui::EventFilter {
+                tab: true,
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                escape: true,
+            },
+        );
+    });
+}
+
+/// Turns only watching on or off. The host lets go of everything first: once
+/// it is on there is nothing left that would lift a key or button held now.
+fn set_view_only(on: bool, out: &mut Vec<Action>) {
+    if on {
+        out.push(Action::RemoteInput(InputEvent::ReleaseAll));
+    }
+    out.push(Action::SetViewOnly(on));
 }
 
 /// Whether this frame's keystrokes belong to the remote machine or to us.
@@ -369,7 +416,9 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
                 .color(palette.fg_muted),
             );
         }
-        if session.role_is_controller && !session.permissions.input {
+        if session.role_is_controller && session.view_only {
+            widgets::pill(ui, palette, StatusTone::Warn, "View only");
+        } else if session.role_is_controller && !session.permissions.input {
             widgets::pill(ui, palette, StatusTone::Warn, "Input disabled by host");
         }
         if session.role_is_controller && !session.permissions.clipboard {
@@ -418,6 +467,16 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
                     out.push(Action::ToggleRecording);
                 }
                 display_picker(ui, session, out);
+                if widgets::ghost_button(ui, palette, "View only", session.view_only, true)
+                    .on_hover_text(if session.view_only {
+                        "Control the other computer again"
+                    } else {
+                        "Only watch: your keyboard and mouse stay here"
+                    })
+                    .clicked()
+                {
+                    set_view_only(!session.view_only, out);
+                }
                 session_menus::keys(ui, palette, session, out);
             }
         });
@@ -919,6 +978,131 @@ mod tests {
             !out.iter().any(|a| matches!(a, Action::ShareClipboard(_))),
             "text pasted locally must not be sent anywhere: {out:?}"
         );
+    }
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn inputs(out: &[Action]) -> Vec<&InputEvent> {
+        out.iter()
+            .filter_map(|a| match a {
+                Action::RemoteInput(event) => Some(event),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tab_and_the_arrows_go_to_the_host_and_the_keys_after_them_do_too() {
+        let state = controller_state();
+        let ctx = egui::Context::default();
+        run_frame(&ctx, &state, Vec::new());
+        run_frame(&ctx, &state, Vec::new());
+        for k in [
+            egui::Key::Tab,
+            egui::Key::ArrowDown,
+            egui::Key::Escape,
+            egui::Key::Space,
+            egui::Key::Enter,
+        ] {
+            let down = run_frame(&ctx, &state, vec![key(k, true)]);
+            assert!(
+                matches!(inputs(&down).as_slice(), [InputEvent::KeyDown { .. }]),
+                "{k:?}: {down:?}"
+            );
+            let up = run_frame(&ctx, &state, vec![key(k, false)]);
+            assert!(
+                matches!(inputs(&up).as_slice(), [InputEvent::KeyUp { .. }]),
+                "{k:?}: {up:?}"
+            );
+            assert!(
+                !down
+                    .iter()
+                    .chain(&up)
+                    .any(|a| matches!(a, Action::EndSession)),
+                "a key meant for the host pressed a button here"
+            );
+        }
+    }
+
+    #[test]
+    fn view_only_forwards_nothing_at_all() {
+        let mut state = controller_state();
+        if let Some(session) = state.session.as_mut() {
+            session.view_only = true;
+        }
+        let ctx = egui::Context::default();
+        let inside = pos2(400.0, 200.0);
+        run_frame(&ctx, &state, Vec::new());
+        let out = run_frame(
+            &ctx,
+            &state,
+            vec![
+                egui::Event::PointerMoved(inside),
+                press(inside, true),
+                key(egui::Key::A, true),
+                egui::Event::Text("a".into()),
+                egui::Event::Paste("a secret".into()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, 3.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn turning_view_only_on_lifts_what_is_held_and_its_late_release_is_not_sent() {
+        let mut state = controller_state();
+        let ctx = egui::Context::default();
+        let inside = pos2(400.0, 200.0);
+        run_frame(&ctx, &state, Vec::new());
+        run_frame(&ctx, &state, Vec::new());
+        run_frame(
+            &ctx,
+            &state,
+            vec![
+                key(egui::Key::ShiftLeft, true),
+                egui::Event::PointerMoved(inside),
+                press(inside, true),
+            ],
+        );
+
+        let mut asked = Vec::new();
+        set_view_only(true, &mut asked);
+        assert_eq!(
+            asked,
+            vec![
+                Action::RemoteInput(InputEvent::ReleaseAll),
+                Action::SetViewOnly(true)
+            ],
+            "released in the same frame, before anything is held back"
+        );
+
+        if let Some(session) = state.session.as_mut() {
+            session.view_only = true;
+        }
+        run_frame(&ctx, &state, Vec::new());
+        if let Some(session) = state.session.as_mut() {
+            session.view_only = false;
+        }
+        run_frame(&ctx, &state, Vec::new());
+        let late = run_frame(
+            &ctx,
+            &state,
+            vec![key(egui::Key::ShiftLeft, false), press(inside, false)],
+        );
+        assert!(inputs(&late).is_empty(), "{late:?}");
     }
 
     #[test]

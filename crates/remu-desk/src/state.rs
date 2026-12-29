@@ -398,6 +398,9 @@ pub struct SessionUi {
     /// Controller side: the system the host runs, once it has said. A host
     /// that predates saying so never does.
     pub host_os: Option<DeskOs>,
+    /// Controller side: this user is only watching, so nothing they press or
+    /// type is sent.
+    pub view_only: bool,
     /// Both data channels are up, so chat and files can be sent. The session
     /// screen opens before this, while the link is still negotiating.
     pub channels_open: bool,
@@ -423,6 +426,7 @@ impl SessionUi {
             stats: None,
             permissions: HostPermissions::default(),
             host_os: None,
+            view_only: false,
             channels_open: false,
             recording: false,
             frame: None,
@@ -516,11 +520,12 @@ impl SessionUi {
         None
     }
 
-    /// Whether the controller's input should go to the host now: the host
-    /// allows it, no switch is under way — a click would land on whichever
+    /// Whether the controller's input should go to the host now: this user is
+    /// not only watching, the host allows it, no switch is under way — a click would land on whichever
     /// screen won the race — and the display shown can take it.
     pub fn input_reaches_host(&self) -> bool {
-        self.permissions.input
+        !self.view_only
+            && self.permissions.input
             && self.pending_display.is_none()
             && self.active_display_info().is_none_or(|d| d.accepts_input)
     }
@@ -528,7 +533,9 @@ impl SessionUi {
     /// Why [`input_reaches_host`](Self::input_reaches_host) is false, for the
     /// controls that need it.
     pub fn why_no_input(&self) -> &'static str {
-        if !self.permissions.input {
+        if self.view_only {
+            "View only is on"
+        } else if !self.permissions.input {
             "The other desk does not allow keyboard and mouse"
         } else if self.pending_display.is_some() {
             "Waiting for the other desk to switch displays"
@@ -563,6 +570,7 @@ impl std::fmt::Debug for SessionUi {
             .field("stats", &self.stats)
             .field("permissions", &self.permissions)
             .field("host_os", &self.host_os)
+            .field("view_only", &self.view_only)
             .field("channels_open", &self.channels_open)
             .field("recording", &self.recording)
             .field("frame", &self.frame.as_ref().map(|(_, size)| *size))
@@ -749,6 +757,9 @@ pub enum Action {
     /// Bring the setup card back from the status bar.
     ShowMacSetup,
     RemoteInput(InputEvent),
+    /// Only watch, or control again. The view pushes a release of everything
+    /// held ahead of it.
+    SetViewOnly(bool),
     /// Something from the Keys menu. See [`crate::special_keys`].
     SendSpecialKey(special_keys::Send),
     /// A text field changed. See the module docs for why this is an action.

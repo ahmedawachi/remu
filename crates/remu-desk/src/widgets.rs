@@ -597,6 +597,18 @@ impl InputForwarder {
         out
     }
 
+    /// Stops forwarding: lifts whatever is still down on the host, and forgets
+    /// it, so a key let go of later is not released there a second time.
+    pub fn suspend(&mut self) -> Vec<InputEvent> {
+        let holding = !self.held_buttons.is_empty() || !self.held_keys.is_empty();
+        let mut out = Vec::new();
+        if holding {
+            self.release_all(&mut out);
+        }
+        self.keyboard_was_live = false;
+        out
+    }
+
     /// Tells the host to drop everything, and forgets what we were holding.
     ///
     /// Our bookkeeping has to follow the host's: after this the host holds no

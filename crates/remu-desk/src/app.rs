@@ -24,7 +24,7 @@ use crate::state::{
 use crate::store::Store;
 use crate::theme::{self, space, Palette};
 use crate::views;
-use remu_proto::Migration;
+use remu_proto::{InputEvent, Migration};
 
 /// Vertical room reserved at the top of the sidebar for the macOS traffic
 /// lights, which float over the content because the window uses a full-size
@@ -519,12 +519,31 @@ impl DeskApp {
                         .state
                         .session
                         .as_ref()
-                        .is_some_and(|s| s.role_is_controller && s.permissions.clipboard);
+                        .is_some_and(|s| {
+                            s.role_is_controller && !s.view_only && s.permissions.clipboard
+                        });
                 if shareable {
                     self.engine.send(Command::ShareClipboard(text));
                 }
             }
-            Action::RemoteInput(event) => self.engine.send(Command::RemoteInput(event)),
+            Action::RemoteInput(event) => {
+                // The view holds input back as well; asked again here because
+                // an action can be older than the switch that stops it.
+                let goes = event == InputEvent::ReleaseAll
+                    || self
+                        .state
+                        .session
+                        .as_ref()
+                        .is_some_and(SessionUi::input_reaches_host);
+                if goes {
+                    self.engine.send(Command::RemoteInput(event));
+                }
+            }
+            Action::SetViewOnly(on) => {
+                if let Some(session) = self.state.session.as_mut() {
+                    session.view_only = on;
+                }
+            }
             Action::SendSpecialKey(send) => {
                 let reaches = self
                     .state
