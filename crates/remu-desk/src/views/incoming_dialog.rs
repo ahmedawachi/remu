@@ -12,21 +12,10 @@ use crate::controls::{icon, note, text, Button};
 use crate::screens::screen_pair;
 use crate::state::{Action, AppState, IncomingRequest};
 use crate::theme::{ease, motion, radius, Face, Palette};
+use crate::views::{settling, Settling};
 
 const WIDTH: f32 = 500.0;
 const PADDING: f32 = 28.0;
-
-/// How long the dialog has to have been up before it can be answered. A click
-/// or an Enter that was on its way to something else must not let anyone in.
-const SETTLE: f64 = 0.5;
-
-/// When the prompt came up, and whether a mouse button that went down too
-/// early is still being held.
-#[derive(Clone, Copy)]
-struct Shown {
-    since: f64,
-    spoiled: bool,
-}
 
 pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     let Some(incoming) = state.incoming.as_ref() else {
@@ -37,17 +26,9 @@ pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
     let id = Id::new(("remu-incoming", &incoming.session_id));
     let decline = id.with("decline");
 
-    let (now, held, released) =
-        ctx.input(|i| (i.time, i.pointer.any_down(), i.pointer.any_released()));
-    let fresh = ctx.data(|d| d.get_temp::<Shown>(id)).is_none();
-    let mut shown = ctx.data(|d| d.get_temp(id)).unwrap_or(Shown {
-        since: now,
-        spoiled: false,
-    });
-    let early = now - shown.since < SETTLE;
-    shown.spoiled = held && (early || shown.spoiled) || released && shown.spoiled;
-    let settled = !early && !shown.spoiled;
-    ctx.data_mut(|d| d.insert_temp(id, shown));
+    // A click or an Enter that was on its way to something else must not let
+    // anyone in.
+    let Settling { fresh, settled } = settling(&ctx, id);
 
     let there = ease(&ctx, id.with("in"), !fresh, motion::DIALOG);
     let area = egui::Modal::default_area(id)
@@ -229,10 +210,9 @@ fn abilities(ui: &mut Ui, state: &AppState) {
 #[cfg(test)]
 mod tests {
     use egui_kittest::kittest::Queryable;
-    use egui_kittest::Harness;
 
     use super::*;
-    use crate::views::test_support::{click_in, peer, populated};
+    use crate::views::test_support::{click_in, peer, populated, settle};
 
     const SIZE: egui::Vec2 = egui::vec2(900.0, 700.0);
 
@@ -240,11 +220,6 @@ mod tests {
         let mut state = populated();
         state.session = None;
         state
-    }
-
-    /// Lets the dialog be up for long enough to be answered.
-    fn settle(harness: &mut Harness<'static, Vec<Action>>) {
-        harness.run_steps((SETTLE * 60.0) as usize + 5);
     }
 
     #[test]
@@ -307,6 +282,18 @@ mod tests {
             });
             assert_eq!(out, [Action::DeclineIncoming], "{key:?}");
         }
+    }
+
+    #[test]
+    fn typing_that_runs_on_past_the_wait_answers_nothing() {
+        let out = click_in(SIZE, asking(), show, |harness| {
+            for _ in 0..8 {
+                harness.key_press(Key::A);
+                harness.run_steps(8);
+            }
+            harness.key_press(Key::Space);
+        });
+        assert!(out.is_empty(), "{out:?}");
     }
 
     #[test]

@@ -59,6 +59,56 @@ pub(crate) fn appeared(ctx: &egui::Context, id: egui::Id) -> bool {
     before.is_none_or(|before| before + 1 < pass)
 }
 
+/// How long nothing may have been pressed on a screen that came up by itself
+/// before it can be answered.
+pub(crate) const SETTLE: f64 = 0.5;
+
+/// Whether a screen that came up under somebody's hands can be answered yet.
+#[derive(Clone, Copy)]
+pub(crate) struct Settling {
+    /// This is its first frame.
+    pub fresh: bool,
+    pub settled: bool,
+}
+
+/// Holds a screen's answers back until whatever was being typed or clicked as
+/// it came up has stopped, because that was meant for something else.
+///
+/// Anything pressed too early starts the wait again, so somebody in the middle
+/// of a sentence answers nothing with the rest of it. Enter, Space and Escape
+/// also count for as long as they are held: they repeat, and egui takes a
+/// repeat for a press.
+pub(crate) fn settling(ctx: &egui::Context, id: egui::Id) -> Settling {
+    #[derive(Clone, Copy)]
+    struct Quiet {
+        since: f64,
+        held: bool,
+    }
+    let fresh = appeared(ctx, id);
+    let id = id.with("settling");
+    let (now, held, busy) = ctx.input(|i| {
+        let answers = [egui::Key::Enter, egui::Key::Space, egui::Key::Escape];
+        let held = i.pointer.any_down() || answers.into_iter().any(|key| i.key_down(key));
+        let key = |event: &egui::Event| matches!(event, egui::Event::Key { .. });
+        let busy = held || i.pointer.any_released() || i.events.iter().any(key);
+        (i.time, held, busy)
+    });
+    let mut quiet = ctx
+        .data(|d| d.get_temp::<Quiet>(id))
+        .filter(|_| !fresh)
+        .unwrap_or(Quiet { since: now, held });
+    let waiting = quiet.held || now - quiet.since < SETTLE;
+    if waiting && busy {
+        quiet.since = now;
+    }
+    quiet.held = waiting && held;
+    ctx.data_mut(|d| d.insert_temp(id, quiet));
+    Settling {
+        fresh,
+        settled: !quiet.held && now - quiet.since >= SETTLE,
+    }
+}
+
 /// Draws `add` in the middle of `area`, `width` wide and as tall as it turns
 /// out to be. What it draws is centred along each line too.
 pub(crate) fn centred(
@@ -133,6 +183,12 @@ pub(crate) mod test_support {
         press(&mut harness);
         harness.run_steps(2);
         harness.state().clone()
+    }
+
+    /// Lets a screen that came up by itself be up for long enough to be
+    /// answered.
+    pub fn settle<S>(harness: &mut egui_kittest::Harness<'static, S>) {
+        harness.run_steps((super::SETTLE * 60.0) as usize + 5);
     }
 
     pub fn peer(n: u32) -> PeerId {

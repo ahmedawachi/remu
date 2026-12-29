@@ -12,21 +12,23 @@ use crate::stage_view;
 use crate::state::{Action, AppState, Edit, EndedUi, Route};
 use crate::theme::{self, ease, motion, radius, Face, Palette};
 use crate::views::session::stage_in;
-use crate::views::{appeared, centred};
+use crate::views::{centred, settling, Settling};
 
 pub fn show(ui: &mut Ui, state: &AppState, ended: &EndedUi, out: &mut Vec<Action>) {
     if ended.returning() {
         returning(ui, state, ended, out);
     } else {
-        over(ui, &state.palette, ended, out);
+        over(ui, state, ended, out);
     }
 }
 
-fn over(ui: &mut Ui, p: &Palette, ended: &EndedUi, out: &mut Vec<Action>) {
+fn over(ui: &mut Ui, state: &AppState, ended: &EndedUi, out: &mut Vec<Action>) {
+    let p = &state.palette;
     let area = ui.max_rect();
     let id = Id::new(("remu-ended", ended.remote));
-    let there = !appeared(ui.ctx(), id);
-    let gap = ease(ui.ctx(), id.with("gap"), there, motion::SCREEN);
+    // It comes up under the hands of somebody still typing at the other desk.
+    let Settling { fresh, settled } = settling(ui.ctx(), id);
+    let gap = ease(ui.ctx(), id.with("gap"), !fresh, motion::SCREEN);
     let main = id.with("main");
     centred(ui, id.with("height"), area, 520.0, |ui| {
         let saved = ended.alias.as_deref().unwrap_or_default();
@@ -53,7 +55,7 @@ fn over(ui: &mut Ui, p: &Palette, ended: &EndedUi, out: &mut Vec<Action>) {
         // The one that was controlled has nobody to call back.
         if !ended.controller {
             let [home] = button_row(ui, p, [Button::primary("Back to Home").large().id(main)]);
-            if home.clicked() {
+            if settled && home.clicked() {
                 out.push(Action::Navigate(Route::Home));
             }
             return;
@@ -70,17 +72,20 @@ fn over(ui: &mut Ui, p: &Palette, ended: &EndedUi, out: &mut Vec<Action>) {
         } else {
             "Reconnect"
         };
-        let [home, back] = button_row(
-            ui,
-            p,
-            [
-                Button::secondary("Back to Home").large(),
-                Button::primary(again).large().id(main),
-            ],
+        // After a session somebody ended, calling again is never what a stray
+        // key does.
+        let (home, again) = (
+            Button::secondary("Back to Home").large(),
+            Button::primary(again).large(),
         );
-        if home.clicked() {
+        let buttons = match ended.by {
+            EndedBy::You | EndedBy::Them => [home.id(main), again],
+            EndedBy::Nobody => [home, again.id(main)],
+        };
+        let [home, back] = button_row(ui, p, buttons);
+        if settled && home.clicked() {
             out.push(Action::Navigate(Route::Home));
-        } else if back.clicked() {
+        } else if settled && back.clicked() {
             if password_gone {
                 out.push(Action::Navigate(Route::Home));
                 out.push(Action::Edit(Edit::ConnectId(ended.remote.grouped())));
@@ -94,10 +99,12 @@ fn over(ui: &mut Ui, p: &Palette, ended: &EndedUi, out: &mut Vec<Action>) {
             }
         }
     });
-    if !there {
+    if fresh {
         ui.memory_mut(|m| m.request_focus(main));
     }
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    // With a request up, Escape is the answer to that.
+    let mine = settled && state.incoming.is_none();
+    if mine && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         out.push(Action::Navigate(Route::Home));
     }
 }
@@ -223,7 +230,7 @@ mod tests {
 
     use super::*;
     use crate::stage_view::ViewMode;
-    use crate::views::test_support::{click_in, peer};
+    use crate::views::test_support::{click_in, peer, settle};
 
     fn left(by: EndedBy, reconnect: Option<Reconnect>) -> EndedUi {
         EndedUi {
@@ -246,6 +253,7 @@ mod tests {
             show(ui, state, &ended, out);
         };
         click_in(egui::vec2(900.0, 640.0), AppState::default(), view, |h| {
+            settle(h);
             h.get_by_label(label).click();
         })
     }
@@ -304,6 +312,87 @@ mod tests {
         );
     }
 
+    /// What comes out of doing `press` to the screen as it comes up.
+    fn at_once(
+        ended: EndedUi,
+        press: impl FnOnce(&mut egui_kittest::Harness<'static, Vec<Action>>),
+    ) -> Vec<Action> {
+        let view = move |ui: &mut Ui, state: &AppState, out: &mut Vec<Action>| {
+            show(ui, state, &ended, out);
+        };
+        click_in(egui::vec2(900.0, 640.0), AppState::default(), view, press)
+    }
+
+    fn every_ending() -> [EndedUi; 3] {
+        let offered = Reconnect::Offered {
+            note: None,
+            password_gone: false,
+        };
+        [
+            left(EndedBy::You, None),
+            left(EndedBy::Them, None),
+            lost(offered),
+        ]
+    }
+
+    #[test]
+    fn typing_meant_for_the_other_desk_answers_nothing_here() {
+        for ended in every_ending() {
+            let out = at_once(ended, |h| {
+                for key in [
+                    egui::Key::Space,
+                    egui::Key::H,
+                    egui::Key::Enter,
+                    egui::Key::Escape,
+                ] {
+                    h.key_press(key);
+                    h.run_steps(15);
+                }
+            });
+            assert!(out.is_empty(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_as_the_screen_comes_up_calls_nobody() {
+        for ended in every_ending() {
+            let out = at_once(ended, |h| h.get_by_label("Reconnect").click());
+            assert!(out.is_empty(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_still_held_from_the_session_answers_nothing_until_it_is_let_go() {
+        for ended in every_ending() {
+            let out = at_once(ended, |h| {
+                h.key_down(egui::Key::Enter);
+                settle(h);
+                // The system repeats it.
+                h.key_down(egui::Key::Enter);
+                settle(h);
+                h.key_down(egui::Key::Enter);
+                h.run_steps(2);
+                h.key_up(egui::Key::Enter);
+                h.run_steps(2);
+            });
+            assert!(out.is_empty(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn enter_calls_again_only_after_a_session_nobody_ended() {
+        let entered = |ended| {
+            at_once(ended, |h| {
+                settle(h);
+                h.key_press(egui::Key::Enter);
+            })
+        };
+        let [you, them, lost] = every_ending();
+        assert_eq!(entered(you), [Action::Navigate(Route::Home)]);
+        assert_eq!(entered(them), [Action::Navigate(Route::Home)]);
+        assert_eq!(entered(lost), [Action::Reconnect]);
+    }
+
     #[test]
     fn the_desk_that_was_controlled_is_not_offered_a_way_back_in() {
         let ended = EndedUi {
@@ -315,6 +404,7 @@ mod tests {
         };
         let out = click_in(egui::vec2(900.0, 640.0), AppState::default(), view, |h| {
             assert!(h.query_by_label("Reconnect").is_none());
+            settle(h);
             h.key_press(egui::Key::Escape);
         });
         assert_eq!(out, [Action::Navigate(Route::Home)]);
