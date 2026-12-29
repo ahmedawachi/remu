@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use remu_proto::{
-    auth, ClientToServer, ControlMessage, DisplayInfo, DisplaySwitchError, HostPermissions,
-    InputEvent, PeerId, RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats,
-    Settings, TransferError,
+    auth, ClientToServer, ControlMessage, DeskOs, DisplayInfo, DisplaySwitchError, HostPermissions,
+    InputEvent, KeyCode, PeerId, RejectReason, ServerToClient, SessionDescription, SessionId,
+    SessionStats, Settings, TransferError,
 };
 use remu_session::ice::{self, IceConfig, IceOffer};
 use remu_session::peer::{ConnState, PeerSession, Role, SessionEvent};
@@ -40,6 +40,8 @@ use uuid::Uuid;
 use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
 use crate::displays::{self, HostDisplays, InputTarget, SwitchDecision};
 use crate::keyframes::{ForcedKeyframes, KeyframeRequests};
+use crate::lock_screen;
+use crate::special_keys;
 use crate::state::{LinkStatus, TransferFailure, TransferPhase, TransferRow};
 use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Transfers};
 
@@ -95,6 +97,10 @@ pub enum Command {
     CancelTransfer(Uuid),
     SwitchDisplay(String),
     RemoteInput(InputEvent),
+    /// Controller side: press this chord on the host, then release it.
+    SendKeys(&'static [KeyCode]),
+    /// Controller side: ask the host to lock its screen.
+    LockScreen,
     Shutdown,
 }
 
@@ -125,6 +131,8 @@ pub enum Update {
         width: u32,
         height: u32,
     },
+    /// Controller side: the system the host runs.
+    HostOs(DeskOs),
     /// Controller side: what the host currently allows.
     Permissions(HostPermissions),
     /// Controller side: the host did not switch to `source_id`, and why, in
@@ -185,6 +193,7 @@ impl std::fmt::Debug for Update {
             }
             Update::SessionEnded(reason) => write!(f, "SessionEnded({reason})"),
             Update::FrameReady { width, height } => write!(f, "FrameReady({width}x{height})"),
+            Update::HostOs(os) => write!(f, "HostOs({os:?})"),
             Update::Permissions(p) => write!(f, "Permissions({p:?})"),
             Update::DisplaySwitchFailed { reason, .. } => {
                 write!(f, "DisplaySwitchFailed({reason})")
@@ -233,7 +242,8 @@ impl Update {
             | Update::ControlAsked => Some(Shed::Other),
             // The only answer a pending switch will get, so it must arrive.
             Update::DisplaySwitchFailed { .. } => None,
-            Update::Link(_)
+            Update::HostOs(_)
+            | Update::Link(_)
             | Update::MyId(_)
             | Update::Incoming { .. }
             | Update::IncomingWithdrawn
@@ -510,6 +520,9 @@ struct Active {
     /// Controller side: what the host last said it allows. Starts from the
     /// protocol default until the host's announcement arrives.
     remote_permissions: HostPermissions,
+    /// What the other desk said it is, once it has. `None` for good from one
+    /// that predates saying so.
+    remote_info: Option<RemoteInfo>,
     /// The last clipboard text that crossed, so it is not sent straight back.
     clipboard_guard: EchoGuard,
     /// Set once a clipboard failure has been reported, so a machine with no
@@ -541,6 +554,7 @@ impl Active {
             decoded_any: Arc::new(AtomicBool::new(false)),
             keyframes: KeyframeRequests::default(),
             remote_permissions: HostPermissions::default(),
+            remote_info: None,
             clipboard_guard: EchoGuard::default(),
             clipboard_reported: false,
             channels_open: false,
@@ -557,6 +571,13 @@ impl Active {
             ui.toast(true, format!("Clipboard sharing is not working: {err}"));
         }
     }
+}
+
+/// What the other desk said about itself in `desk-info`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RemoteInfo {
+    /// Controller side: the host let this session in without asking anyone.
+    unattended: bool,
 }
 
 /// A hosted session's threads, and the displays it can share.
@@ -680,6 +701,7 @@ enum InjectCommand {
 
 /// The engine's end of an input thread. Dropping it ends the thread, which
 /// releases whatever is still held on the host.
+#[derive(Clone)]
 struct InputHandle {
     tx: std::sync::mpsc::Sender<InjectCommand>,
     queued: Arc<AtomicUsize>,
@@ -869,6 +891,18 @@ async fn drive(
                             let _ = a.peer.send_control(&ControlMessage::Input { event }).await;
                         }
                     }
+                    Command::SendKeys(codes) => {
+                        if let Some(a) = active.as_ref().filter(|a| a.controller) {
+                            tokio::spawn(press_chord(Arc::clone(&a.peer), codes));
+                        }
+                    }
+                    Command::LockScreen => {
+                        if let Some(a) = active.as_ref().filter(|a| a.controller) {
+                            if let Err(err) = a.peer.send_control(&ControlMessage::LockScreen).await {
+                                ui.toast(true, format!("Could not ask the other desk to lock ({err})"));
+                            }
+                        }
+                    }
                     Command::SendChat(text) => {
                         if let Some(a) = active.as_ref() {
                             let at = now_ms();
@@ -1048,6 +1082,51 @@ async fn drive(
             else => return,
         }
     }
+}
+
+/// Controller side: presses a chord on the host, holds it long enough to be
+/// noticed, and lets it go.
+///
+/// A task of its own, so nothing the user does meanwhile can stop the release
+/// from being sent. If the session ends first, the host lifts what is held.
+async fn press_chord(peer: Arc<PeerSession>, codes: &'static [KeyCode]) {
+    let (down, up) = special_keys::chord(codes);
+    send_input(&peer, down).await;
+    tokio::time::sleep(special_keys::HOLD).await;
+    send_input(&peer, up).await;
+}
+
+async fn send_input(peer: &PeerSession, events: Vec<InputEvent>) {
+    for event in events {
+        if let Err(err) = peer.send_control(&ControlMessage::Input { event }).await {
+            tracing::debug!(%err, "could not send a key event");
+        }
+    }
+}
+
+/// Host side: locks this desk's screen, and says so if it could not.
+fn lock_host_screen(peer: &Arc<PeerSession>, host: &Hosting) {
+    let peer = Arc::clone(peer);
+    let input = host.input.clone();
+    tokio::spawn(async move {
+        let locked = match lock_screen::method() {
+            lock_screen::Method::Run {
+                command,
+                trust_status,
+            } => lock_screen::run(*command, trust_status).await,
+            lock_screen::Method::Keys(codes) => {
+                let (down, up) = special_keys::chord(codes);
+                down.into_iter().for_each(|event| input.event(event));
+                tokio::time::sleep(special_keys::HOLD).await;
+                up.into_iter().for_each(|event| input.event(event));
+                true
+            }
+            lock_screen::Method::Unsupported => false,
+        };
+        if !locked {
+            let _ = peer.send_control(&ControlMessage::LockScreenFailed).await;
+        }
+    });
 }
 
 /// Controller side: sends the text about to be pasted on the host.
@@ -2045,6 +2124,13 @@ fn resolve_geometry(
 /// The host announces what it allows and which displays it has; the
 /// controller asks for a keyframe, unless a picture has already decoded.
 async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter) {
+    let info = ControlMessage::DeskInfo {
+        os: DeskOs::current(),
+        unattended: !active.controller && active.auto_accept_files,
+    };
+    if let Err(err) = active.peer.send_control(&info).await {
+        tracing::debug!(%err, "could not say what this desk runs");
+    }
     if active.controller {
         let decoded_any = active.decoded_any.load(Ordering::Relaxed);
         if active.keyframes.tick(Instant::now(), decoded_any) {
@@ -2283,6 +2369,26 @@ async fn handle_control(
             }
         }
         ControlMessage::RequestKeyframe => {}
+        ControlMessage::DeskInfo { os, unattended } => {
+            // A host has no use for its controller's claim to be unattended.
+            active.remote_info = Some(RemoteInfo {
+                unattended: active.controller && unattended,
+            });
+            if active.controller {
+                ui.send(Update::HostOs(os));
+            }
+        }
+        ControlMessage::LockScreen if !active.controller && settings.allow_input => {
+            if let Some(host) = active.host.as_ref() {
+                lock_host_screen(&active.peer, host);
+            }
+        }
+        ControlMessage::LockScreen => {}
+        ControlMessage::LockScreenFailed if active.controller => {
+            ui.toast(true, "The other desk could not lock its screen");
+        }
+        ControlMessage::LockScreenFailed => {}
+        ControlMessage::Goodbye => {}
         ControlMessage::Stats(stats) => ui.send(Update::Stats(stats)),
         // Only a controller is told what the host allows; a host that received
         // one would be taking orders about its own permissions from the peer.

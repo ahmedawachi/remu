@@ -112,6 +112,31 @@ pub enum DisplaySwitchError {
     Other,
 }
 
+/// The operating system a desk runs, as far as the other one needs to know it:
+/// which shortcuts mean something there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeskOs {
+    Macos,
+    Windows,
+    Linux,
+    /// A system this build has no name for, or a name from a newer build.
+    #[serde(other)]
+    Other,
+}
+
+impl DeskOs {
+    /// The system this build runs on.
+    pub fn current() -> Self {
+        match std::env::consts::OS {
+            "macos" => DeskOs::Macos,
+            "windows" => DeskOs::Windows,
+            "linux" => DeskOs::Linux,
+            _ => DeskOs::Other,
+        }
+    }
+}
+
 /// Periodic link telemetry, host to controller, for the session status line.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,6 +230,27 @@ pub enum ControlMessage {
     /// encoding its last picture again, and at most twice a second however
     /// often it is asked. Hosts that predate it drop it as an unknown kind.
     RequestKeyframe,
+    /// Either direction, once, as soon as the channels open: what this desk
+    /// is. A desk that never sends it predates it, and predates
+    /// [`Goodbye`](Self::Goodbye) and [`LockScreen`](Self::LockScreen) too.
+    #[serde(rename_all = "camelCase")]
+    DeskInfo {
+        os: DeskOs,
+        /// Host only: this session began without anyone there being asked, so
+        /// it can begin again the same way. A controller sends false.
+        #[serde(default)]
+        unattended: bool,
+    },
+    /// Controller to host: lock the host's screen. Its own message because the
+    /// shortcut that does it cannot be injected on Windows. Ignored by a host
+    /// with input disabled.
+    LockScreen,
+    /// Host to controller: the lock asked for did not happen.
+    LockScreenFailed,
+    /// Either direction: the user on this side ended the session. What tells
+    /// a deliberate end from a desk that dropped off the network, for which
+    /// the relay sends the same `bye`.
+    Goodbye,
     /// Host to controller, whenever the host's toggles change.
     Permissions(HostPermissions),
     Stats(SessionStats),
@@ -403,6 +449,13 @@ mod tests {
                 reason: DisplaySwitchError::TooLarge,
             },
             ControlMessage::RequestKeyframe,
+            ControlMessage::DeskInfo {
+                os: DeskOs::Windows,
+                unattended: true,
+            },
+            ControlMessage::LockScreen,
+            ControlMessage::LockScreenFailed,
+            ControlMessage::Goodbye,
             ControlMessage::Permissions(HostPermissions::default()),
             ControlMessage::Permissions(HostPermissions {
                 display_switch: false,
@@ -521,6 +574,31 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ControlMessage>(json).unwrap(),
             ControlMessage::RequestKeyframe
+        );
+    }
+
+    #[test]
+    fn desk_info_is_spelled_the_way_the_protocol_document_says() {
+        let json = serde_json::to_string(&ControlMessage::DeskInfo {
+            os: DeskOs::Macos,
+            unattended: false,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"desk-info","os":"macos","unattended":false}"#
+        );
+    }
+
+    #[test]
+    fn a_system_this_build_does_not_know_decodes_as_other() {
+        let json = r#"{"kind":"desk-info","os":"haiku","cores":8}"#;
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(json).unwrap(),
+            ControlMessage::DeskInfo {
+                os: DeskOs::Other,
+                unattended: false,
+            }
         );
     }
 

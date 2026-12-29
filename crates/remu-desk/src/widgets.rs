@@ -634,8 +634,8 @@ impl InputForwarder {
     /// pressed.
     ///
     /// When no command modifier is held on the host there is nothing for the
-    /// letter to combine with. The session view is never told which OS the host
-    /// runs, so the fallback is the platform-neutral Ctrl form: right on
+    /// letter to combine with. An older host never says which OS it runs, so
+    /// the fallback is the platform-neutral Ctrl form: right on
     /// Windows and Linux, and no worse than nothing on macOS.
     fn clipboard_chord(&mut self, code: KeyCode, out: &mut Vec<InputEvent>) {
         let mut modifiers = self.held_modifiers();

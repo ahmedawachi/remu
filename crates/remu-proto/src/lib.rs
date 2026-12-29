@@ -26,7 +26,7 @@ pub mod signaling;
 
 pub use bulk::{decode_chunk, encode_chunk, BulkChunk, BULK_CHUNK_BYTES};
 pub use control::{
-    sanitize_filename, ControlMessage, DisplayInfo, DisplaySwitchError, HostPermissions,
+    sanitize_filename, ControlMessage, DeskOs, DisplayInfo, DisplaySwitchError, HostPermissions,
     SessionStats, TransferError, BULK_CHANNEL, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
 };
 pub use input::{InputEvent, KeyCode, KeyModifiers, MouseButton};

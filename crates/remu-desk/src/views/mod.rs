@@ -12,6 +12,7 @@ pub mod mac_setup;
 pub mod new_connection;
 pub mod recent;
 pub mod session;
+pub mod session_menus;
 pub mod settings;
 pub mod sidebar;
 pub mod statusbar;

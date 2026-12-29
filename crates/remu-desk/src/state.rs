@@ -16,12 +16,13 @@ use std::time::Instant;
 
 use remu_input::permissions::PermissionState;
 use remu_proto::{
-    ConnectionRecord, DisplayInfo, HostPermissions, InputEvent, PeerId, SessionId, SessionStats,
-    Settings, TransferError,
+    ConnectionRecord, DeskOs, DisplayInfo, HostPermissions, InputEvent, PeerId, SessionId,
+    SessionStats, Settings, TransferError,
 };
 use uuid::Uuid;
 
 use crate::mac_setup::{MacSetup, Permission};
+use crate::special_keys;
 use crate::theme::{Palette, StatusTone};
 
 /// Which screen is showing.
@@ -394,6 +395,9 @@ pub struct SessionUi {
     pub panel: SidePanel,
     pub stats: Option<SessionStats>,
     pub permissions: HostPermissions,
+    /// Controller side: the system the host runs, once it has said. A host
+    /// that predates saying so never does.
+    pub host_os: Option<DeskOs>,
     /// Both data channels are up, so chat and files can be sent. The session
     /// screen opens before this, while the link is still negotiating.
     pub channels_open: bool,
@@ -418,6 +422,7 @@ impl SessionUi {
             panel: SidePanel::None,
             stats: None,
             permissions: HostPermissions::default(),
+            host_os: None,
             channels_open: false,
             recording: false,
             frame: None,
@@ -520,6 +525,18 @@ impl SessionUi {
             && self.active_display_info().is_none_or(|d| d.accepts_input)
     }
 
+    /// Why [`input_reaches_host`](Self::input_reaches_host) is false, for the
+    /// controls that need it.
+    pub fn why_no_input(&self) -> &'static str {
+        if !self.permissions.input {
+            "The other desk does not allow keyboard and mouse"
+        } else if self.pending_display.is_some() {
+            "Waiting for the other desk to switch displays"
+        } else {
+            "The other desk cannot take input on this display"
+        }
+    }
+
     /// Offers waiting on this desk's user.
     pub fn pending_offers(&self) -> usize {
         self.transfers
@@ -545,6 +562,7 @@ impl std::fmt::Debug for SessionUi {
             .field("panel", &self.panel)
             .field("stats", &self.stats)
             .field("permissions", &self.permissions)
+            .field("host_os", &self.host_os)
             .field("channels_open", &self.channels_open)
             .field("recording", &self.recording)
             .field("frame", &self.frame.as_ref().map(|(_, size)| *size))
@@ -731,6 +749,8 @@ pub enum Action {
     /// Bring the setup card back from the status bar.
     ShowMacSetup,
     RemoteInput(InputEvent),
+    /// Something from the Keys menu. See [`crate::special_keys`].
+    SendSpecialKey(special_keys::Send),
     /// A text field changed. See the module docs for why this is an action.
     Edit(Edit),
 }

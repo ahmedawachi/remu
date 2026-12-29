@@ -13,6 +13,7 @@ use remu_proto::{DisplayInfo, InputEvent};
 
 use crate::state::{Action, AppState, Edit, SessionUi, SidePanel, TransferPhase, TransferRow};
 use crate::theme::{radius, space, Palette, StatusTone};
+use crate::views::session_menus;
 use crate::widgets;
 
 const TOOLBAR_HEIGHT: f32 = 34.0;
@@ -417,6 +418,7 @@ fn toolbar(ui: &mut egui::Ui, state: &AppState, session: &SessionUi, out: &mut V
                     out.push(Action::ToggleRecording);
                 }
                 display_picker(ui, session, out);
+                session_menus::keys(ui, palette, session, out);
             }
         });
     });

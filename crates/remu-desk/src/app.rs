@@ -16,6 +16,7 @@ use egui::{Align, Layout, Margin};
 
 use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
 use crate::runtime::{now_ms, Command, Runtime, Update};
+use crate::special_keys;
 use crate::state::{
     transfer_toast, Action, AppState, Edit, LinkStatus, Route, SessionUi, SidePanel, ToastKind,
     TransferPhase,
@@ -209,6 +210,11 @@ impl DeskApp {
                 // The pixels are in the frame slot, taken once per frame below,
                 // so this only has to exist to wake the UI.
                 Update::FrameReady { .. } => {}
+                Update::HostOs(os) => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.host_os = Some(os);
+                    }
+                }
                 Update::Permissions(permissions) => {
                     if let Some(session) = self.state.session.as_mut() {
                         session.permissions = permissions;
@@ -519,6 +525,19 @@ impl DeskApp {
                 }
             }
             Action::RemoteInput(event) => self.engine.send(Command::RemoteInput(event)),
+            Action::SendSpecialKey(send) => {
+                let reaches = self
+                    .state
+                    .session
+                    .as_ref()
+                    .is_some_and(SessionUi::input_reaches_host);
+                if reaches {
+                    self.engine.send(match send {
+                        special_keys::Send::Keys(codes) => Command::SendKeys(codes),
+                        special_keys::Send::LockScreen => Command::LockScreen,
+                    });
+                }
+            }
             Action::ReconnectRelay => {
                 self.engine
                     .send(Command::ConnectRelay(Box::new(self.state.settings.clone())));

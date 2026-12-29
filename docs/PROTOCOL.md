@@ -195,6 +195,9 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | `switch-display` | controller → host | Share a different display. |
 | `display-switch-failed` | host → controller | The switch did not happen, and why. |
 | `request-keyframe` | controller → host | Make the next picture a keyframe; see [Keyframes](#keyframes). |
+| `desk-info` | either | What this desk runs; see [What a desk says about itself](#what-a-desk-says-about-itself). |
+| `lock-screen` | controller → host | Lock the host's screen. |
+| `lock-screen-failed` | host → controller | The lock asked for did not happen. |
 | `permissions` | host → controller | What the host currently allows. |
 | `stats` | host → controller | fps, bitrate, RTT, dropped frames. |
 | `file-meta` | either | Announces an incoming file. |
@@ -227,6 +230,32 @@ until the declared size is in; see [the transfer, step by step](#the-transfer-st
 
 `malformed` was added without a version bump: no build before it exchanged file messages at all, so
 no deployed peer can meet a value it does not know.
+
+### What a desk says about itself
+
+Each side sends `desk-info` once, as soon as the channels open:
+
+```json
+{"kind":"desk-info","os":"windows","unattended":true}
+```
+
+`os` is `macos`, `windows`, `linux` or `other`; a name the receiver does not know decodes as `other`.
+The controller needs it because a shortcut only means something to the system it is pressed on: Remu's
+Keys menu, which sends the combinations the controller's own system would act on, lists the host's.
+`unattended` is the host saying it let this session in without asking anyone. A controller sends
+`false`, and a host ignores it.
+
+The keys themselves are ordinary `input` events: a `release-all`, each `key-down` in order, and
+60 ms later each `key-up` in reverse. Ctrl+Alt+Del is not offered for a Windows host: Windows takes it
+from a keyboard or a service holding the right privilege and discards it from anything else.
+
+Win+L is refused the same way, so locking has a message of its own. On `lock-screen` a host whose user
+allows input locks itself, with `LockWorkStation` on Windows, `loginctl lock-session` on Linux and
+Ctrl+Cmd+Q on macOS, and answers only if it could not, with `lock-screen-failed`. Both are bare kinds.
+
+A host that never sends `desk-info` predates all of this and drops `lock-screen` unanswered, so a
+controller must not offer it there. Adding the kinds needed no version bump; see
+[Versioning](#8-versioning).
 
 ### Clipboard
 
