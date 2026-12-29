@@ -119,14 +119,22 @@ impl Store {
         let history: Vec<ConnectionRecord> = read_json(&dir.join(HISTORY_FILE)).unwrap_or_default();
 
         // Secrets are blank on disk by construction; fill them from the vault.
-        settings.unattended_password =
-            read_secret(dir, secrets, KEY_UNATTENDED).unwrap_or_default();
-        settings.relay_token = read_secret(dir, secrets, KEY_RELAY_TOKEN).unwrap_or_default();
+        let unattended = read_secret(dir, secrets, KEY_UNATTENDED);
+        let relay_token = read_secret(dir, secrets, KEY_RELAY_TOKEN);
+        let vault_unreadable = unattended.is_err() || relay_token.is_err();
+        settings.unattended_password = secret_or_blank(unattended, KEY_UNATTENDED);
+        settings.relay_token = secret_or_blank(relay_token, KEY_RELAY_TOKEN);
 
-        // After the secrets, because a migration step may depend on whether a
-        // relay token is set.
-        let has_relay_token = !settings.relay_token.is_empty();
-        let migrations = remu_proto::migrate(&mut settings, has_relay_token);
+        // After the secrets, because a migration step depends on whether a
+        // relay token is set. A secret that failed to read is not known to be
+        // absent, so nothing is migrated until the vault answers; the schema
+        // stays old and the next launch tries again.
+        let migrations = if vault_unreadable {
+            Vec::new()
+        } else {
+            let has_relay_token = !settings.relay_token.is_empty();
+            remu_proto::migrate(&mut settings, has_relay_token)
+        };
 
         let store = Self {
             dir: dir.to_path_buf(),
@@ -137,9 +145,11 @@ impl Store {
         };
         // Saved at once rather than at the next edit, so the notice that goes
         // with a migration is shown on one launch, not on every launch until
-        // the user happens to press Save.
+        // the user happens to press Save. Only the file: no migration touches
+        // a secret, and writing the vault back here would turn any secret that
+        // read as blank into a deletion nobody asked for.
         if !store.migrations.is_empty() {
-            if let Err(err) = store.save_settings() {
+            if let Err(err) = store.save_settings_file() {
                 tracing::warn!(%err, "could not save the migrated settings");
             }
         }
@@ -185,7 +195,11 @@ impl Store {
             KEY_RELAY_TOKEN,
             &self.settings.relay_token,
         )?;
+        self.save_settings_file()
+    }
 
+    /// Writes the config file alone, leaving the vault as it is.
+    fn save_settings_file(&self) -> Result<(), StoreError> {
         // The on-disk copy never carries the secrets.
         let mut redacted = self.settings.clone();
         redacted.unattended_password = String::new();
@@ -316,19 +330,47 @@ fn restrict_permissions(path: &Path) {
     let _ = path;
 }
 
-fn read_secret(dir: &Path, backend: SecretBackend, key: &str) -> Option<String> {
-    match backend {
-        SecretBackend::Keychain => keyring::Entry::new(KEYCHAIN_SERVICE, key)
-            .ok()?
-            .get_password()
-            .ok(),
+/// Reads one secret: `Ok(None)` when there is none, `Err` when the vault could
+/// not say.
+///
+/// The two are kept apart because they call for opposite actions. A missing
+/// secret may be written fresh; one that failed to read (a refused keychain
+/// prompt, Secret Service down, an unreadable file) still exists, and treating
+/// it as blank would let the next write delete it.
+fn read_secret(dir: &Path, backend: SecretBackend, key: &str) -> Result<Option<String>, String> {
+    let value = match backend {
+        SecretBackend::Keychain => {
+            let entry =
+                keyring::Entry::new(KEYCHAIN_SERVICE, key).map_err(|err| err.to_string())?;
+            match entry.get_password() {
+                Ok(value) => Some(value),
+                Err(keyring::Error::NoEntry) => None,
+                Err(err) => return Err(err.to_string()),
+            }
+        }
         SecretBackend::File => {
+            let path = dir.join(FALLBACK_SECRETS_FILE);
+            let raw = match fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.to_string()),
+            };
             let all: std::collections::BTreeMap<String, String> =
-                read_json(&dir.join(FALLBACK_SECRETS_FILE))?;
+                serde_json::from_str(&raw).map_err(|err| err.to_string())?;
             all.get(key).cloned()
         }
+    };
+    Ok(value.filter(|s| !s.is_empty()))
+}
+
+fn secret_or_blank(read: Result<Option<String>, String>, key: &str) -> String {
+    match read {
+        Ok(value) => value.unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!(key, %err, "could not read a stored secret; it is left in place");
+            String::new()
+        }
     }
-    .filter(|s| !s.is_empty())
 }
 
 fn write_secret(
@@ -458,6 +500,72 @@ mod tests {
         assert!(store.migrations().is_empty());
         assert_eq!(store.settings().relay_url, "ws://localhost:8765");
         assert_eq!(store.settings().relay_token, "s3cret");
+    }
+
+    #[test]
+    fn the_migration_save_leaves_the_vault_untouched() {
+        let dir = temp_dir("legacy-relay-vault");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"relayUrl":"ws://localhost:8765"}"#,
+        )
+        .unwrap();
+        // Compact on purpose: any rewrite through the store pretty-prints it,
+        // so unchanged bytes prove the file was not written at all.
+        let vault = r#"{"unattended-password":"hunter2"}"#;
+        fs::write(dir.join(FALLBACK_SECRETS_FILE), vault).unwrap();
+
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert_eq!(store.migrations(), &[Migration::RelayDefaultMovedToPublic]);
+        assert_eq!(store.settings().unattended_password, "hunter2");
+        assert_eq!(
+            fs::read_to_string(dir.join(FALLBACK_SECRETS_FILE)).unwrap(),
+            vault
+        );
+    }
+
+    #[test]
+    fn an_unreadable_vault_holds_back_the_migration_and_loses_nothing() {
+        let dir = temp_dir("legacy-relay-unreadable");
+        let settings = r#"{"relayUrl":"ws://localhost:8765"}"#;
+        fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        // A token may be in there; the store cannot tell, so it must neither
+        // move the relay nor rewrite anything.
+        let vault = r#"{"relay-token":"s3cret","#;
+        fs::write(dir.join(FALLBACK_SECRETS_FILE), vault).unwrap();
+
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert!(store.migrations().is_empty());
+        assert_eq!(store.settings().relay_url, "ws://localhost:8765");
+        assert_eq!(
+            fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap(),
+            settings
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(FALLBACK_SECRETS_FILE)).unwrap(),
+            vault
+        );
+    }
+
+    #[test]
+    fn a_vault_that_cannot_be_opened_is_an_error_not_an_empty_secret() {
+        let dir = temp_dir("vault-is-a-directory");
+        fs::create_dir(dir.join(FALLBACK_SECRETS_FILE)).unwrap();
+        assert!(read_secret(&dir, SecretBackend::File, KEY_RELAY_TOKEN).is_err());
+    }
+
+    #[test]
+    fn a_missing_vault_or_key_reads_as_no_secret() {
+        let dir = temp_dir("vault-missing");
+        assert_eq!(
+            read_secret(&dir, SecretBackend::File, KEY_RELAY_TOKEN),
+            Ok(None)
+        );
+        write_secret(&dir, SecretBackend::File, KEY_UNATTENDED, "hunter2").unwrap();
+        assert_eq!(
+            read_secret(&dir, SecretBackend::File, KEY_RELAY_TOKEN),
+            Ok(None)
+        );
     }
 
     #[test]
