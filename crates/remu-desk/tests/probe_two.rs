@@ -6,11 +6,16 @@ use remu_proto::{InputEvent, Settings};
 use remu_relay::{Relay, RelayConfig};
 use std::time::{Duration, Instant};
 
+static PICTURED: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
+
 fn until<T>(engine: &Runtime, what: &str, seconds: u64, mut want: impl FnMut(&Update) -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut seen = Vec::new();
     loop {
         for update in engine.drain() {
+            if let Update::FrameReady { width, height } = update {
+                *PICTURED.lock().unwrap() = Some((width, height));
+            }
             if !matches!(update, Update::FrameReady { .. } | Update::Stats(_)) {
                 println!("    {update:?}");
             }
@@ -78,7 +83,7 @@ fn every_monitor_is_seen_and_controlled() {
             let size = (shown.width, shown.height);
             // A still screen may have sent its only picture already.
             let deadline = Instant::now() + Duration::from_secs(5);
-            let mut pictured = None;
+            let mut pictured = *PICTURED.lock().unwrap();
             while pictured != Some(size) && Instant::now() < deadline {
                 for u in controller.drain() {
                     if let Update::FrameReady { width, height } = u {
