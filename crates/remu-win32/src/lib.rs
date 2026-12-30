@@ -17,11 +17,13 @@
 mod dpi;
 mod foreground;
 mod monitor;
+mod names;
 mod pointer;
 mod watch;
 
 pub use foreground::{in_front, own_level, InFront};
 pub use monitor::monitor_rect;
+pub use names::{monitor_names, Named};
 pub use pointer::{place_pointer, virtual_desk};
 pub use watch::{Key, Mouse, MouseKind, Seen, Watch};
 

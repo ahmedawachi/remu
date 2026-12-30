@@ -51,8 +51,13 @@ pub struct DisplayTarget {
     /// may reassign when monitors are plugged or unplugged — treat a stored id
     /// as a hint and re-list if it no longer resolves.
     pub id: String,
-    /// What the OS calls this monitor, for the display picker.
+    /// What the OS calls this monitor, for the display picker. Empty where it
+    /// has no name for it, or only one that means nothing to a person.
     pub name: String,
+    /// What finds the display again once its number has changed: on Windows the
+    /// device name of the output it hangs from, like `\\.\DISPLAY1`. `None`
+    /// where a number is for good. For [`locate`], and never for the screen.
+    pub output: Option<String>,
     /// Captured width in pixels, which on a scaled display is larger than the
     /// logical desktop width. `0` when the size is not knowable until capture
     /// starts (the Linux portal); it is corrected after the first frame.
@@ -217,11 +222,11 @@ pub fn list_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
 /// the one display and nothing else, so it is cheap enough to ask again while
 /// input is flowing, which [`list_displays`] is not.
 ///
-/// `name` is the [`DisplayTarget::name`] it was listed with. Windows may give a
-/// monitor a new handle when the desktop is rearranged, and the name, which is
-/// the one of the output it hangs from, then finds it again.
-pub fn locate(display_id: &str, name: &str) -> Located {
-    backend::locate(display_id, name)
+/// `output` is the [`DisplayTarget::output`] it was listed with. Windows may
+/// give a monitor a new handle when the desktop is rearranged, and the output
+/// then finds it again.
+pub fn locate(display_id: &str, output: Option<&str>) -> Located {
+    backend::locate(display_id, output)
 }
 
 /// Starts capturing `display_id`, as taken from [`list_displays`] or from a
@@ -315,6 +320,7 @@ mod tests {
         DisplayTarget {
             id: "display:3".to_string(),
             name: "Studio Display".to_string(),
+            output: None,
             width: 5120,
             height: 2880,
             primary: true,

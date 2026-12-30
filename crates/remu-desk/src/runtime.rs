@@ -4461,6 +4461,7 @@ mod tests {
             target: remu_capture::DisplayTarget {
                 id: "display:1".into(),
                 name: "Still".into(),
+                output: None,
                 width: 160,
                 height: 96,
                 primary: true,

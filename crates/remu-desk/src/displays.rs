@@ -35,7 +35,7 @@ pub enum InputTarget {
     /// listed. The other two are for asking where it is now.
     Display {
         id: String,
-        name: String,
+        output: Option<String>,
         listed: ScreenGeometry,
     },
     /// The primary display, measured by the input backend itself.
@@ -61,7 +61,7 @@ fn target_among(
     match target.desktop_rect {
         Some(rect) => InputTarget::Display {
             id: target.id.clone(),
-            name: target.name.clone(),
+            output: target.output.clone(),
             listed: geometry(rect),
         },
         None if target.id == remu_capture::PORTAL_DISPLAY_ID => {
@@ -88,7 +88,7 @@ fn picked_in_portal(shown: &DisplayTarget, monitors: &[ScreenGeometry]) -> Input
     };
     let at = |monitor: ScreenGeometry| InputTarget::Display {
         id: shown.id.clone(),
-        name: shown.name.clone(),
+        output: shown.output.clone(),
         listed: monitor,
     };
     let mut alike = monitors.iter().filter(same);
@@ -281,6 +281,7 @@ mod tests {
         DisplayTarget {
             id: format!("display:{n}"),
             name: format!("Display {n}"),
+            output: None,
             width,
             height,
             primary,
@@ -557,7 +558,7 @@ mod tests {
             input_target(&with_rect),
             InputTarget::Display {
                 id: "display:2".into(),
-                name: "Display 2".into(),
+                output: None,
                 listed: ScreenGeometry {
                     width: 1920,
                     height: 1080,
@@ -585,6 +586,7 @@ mod tests {
         DisplayTarget {
             id: remu_capture::PORTAL_DISPLAY_ID.into(),
             name: "Screen".into(),
+            output: None,
             width,
             height,
             primary: true,

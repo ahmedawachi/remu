@@ -119,6 +119,7 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
     Ok(vec![DisplayTarget {
         id: PORTAL_DISPLAY_ID.to_string(),
         name: "Screen (chosen when sharing starts)".to_string(),
+        output: None,
         width: 0,
         height: 0,
         primary: true,
@@ -141,6 +142,15 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
     })
     .ok()
     .flatten();
+    #[cfg(target_os = "windows")]
+    let monitors: Vec<Monitor> = remu_win32::monitor_names()
+        .into_iter()
+        .map(|named| Monitor {
+            output: named.output,
+            name: named.monitor,
+            built_in: named.built_in,
+        })
+        .collect();
 
     let mut displays = Vec::new();
     for target in targets {
@@ -156,9 +166,15 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
         #[cfg(target_os = "windows")]
         let primary = primary_raw == Some(raw_id);
         let (width, height) = display_size(scap::Target::Display(display), raw_id);
+        // On Windows scap's title is the device path of the output.
+        #[cfg(target_os = "windows")]
+        let (name, output) = (name_on(&title, &monitors), Some(title));
+        #[cfg(target_os = "macos")]
+        let (name, output) = (title, None);
         displays.push(DisplayTarget {
             id: format_display_id(raw_id),
-            name: title,
+            name,
+            output,
             width,
             height,
             primary,
@@ -172,10 +188,33 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
     Ok(displays)
 }
 
-pub(crate) fn locate(display_id: &str, name: &str) -> Located {
+/// A monitor in use: what it hangs from, and what it calls itself.
+#[cfg(any(target_os = "windows", test))]
+struct Monitor {
+    output: String,
+    name: String,
+    built_in: bool,
+}
+
+/// What to call the display on this output, or nothing where all there is
+/// would be the output's device path. Of several that show the same picture,
+/// the first that has a name.
+#[cfg(any(target_os = "windows", test))]
+fn name_on(output: &str, monitors: &[Monitor]) -> String {
+    let here = || monitors.iter().filter(|m| m.output == output);
+    let named = here().map(|m| m.name.trim()).find(|name| !name.is_empty());
+    match named {
+        Some(name) => name.to_owned(),
+        // Many a laptop's own screen has no name to give.
+        None if here().any(|m| m.built_in) => "Built-in display".to_owned(),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn locate(display_id: &str, output: Option<&str>) -> Located {
     #[cfg(target_os = "linux")]
     {
-        let _ = name;
+        let _ = output;
         if display_id == PORTAL_DISPLAY_ID {
             Located::Unknown
         } else {
@@ -186,26 +225,24 @@ pub(crate) fn locate(display_id: &str, name: &str) -> Located {
     {
         parse_display_id(display_id)
             .ok()
-            .and_then(|raw| desktop_rect(raw).or_else(|| renumbered(name)))
+            .and_then(|raw| desktop_rect(raw).or_else(|| renumbered(output?)))
             .map_or(Located::Gone, Located::At)
     }
 }
 
-/// Where the monitor on the output called `name` is, whatever its handle is
-/// now.
+/// Where the monitor on this output is, whatever its handle is now.
 #[cfg(target_os = "windows")]
-fn renumbered(name: &str) -> Option<DesktopRect> {
+fn renumbered(output: &str) -> Option<DesktopRect> {
     windows_capture::monitor::Monitor::enumerate()
         .ok()?
         .into_iter()
-        .find(|monitor| monitor.device_name().is_ok_and(|found| found == name))
+        .find(|monitor| monitor.device_name().is_ok_and(|found| found == output))
         .and_then(|monitor| desktop_rect(monitor.as_raw_hmonitor() as u32))
 }
 
-/// A Mac keeps a display's number for good, and its names are not unique: two
-/// monitors of one model share theirs.
+/// A Mac keeps a display's number for good.
 #[cfg(target_os = "macos")]
-fn renumbered(_name: &str) -> Option<DesktopRect> {
+fn renumbered(_output: &str) -> Option<DesktopRect> {
     None
 }
 
@@ -940,11 +977,34 @@ mod tests {
         DisplayTarget {
             id: format!("display:{n}"),
             name: format!("Display {n}"),
+            output: None,
             width: 1920,
             height: 1080,
             primary,
             desktop_rect: None,
         }
+    }
+
+    #[test]
+    fn a_display_goes_by_the_monitors_name_and_never_by_its_device_path() {
+        let monitor = |output: &str, name: &str, built_in| Monitor {
+            output: output.into(),
+            name: name.into(),
+            built_in,
+        };
+        let monitors = [
+            monitor(r"\\.\DISPLAY1", "", true),
+            monitor(r"\\.\DISPLAY2", "DELL U2720Q", false),
+            monitor(r"\\.\DISPLAY3", " ", false),
+            monitor(r"\\.\DISPLAY3", "EPSON PJ", false),
+            monitor(r"\\.\DISPLAY4", "", false),
+        ];
+        let name = |n: u32| name_on(&format!(r"\\.\DISPLAY{n}"), &monitors);
+        assert_eq!(name(1), "Built-in display");
+        assert_eq!(name(2), "DELL U2720Q", "its own, and not the first one's");
+        assert_eq!(name(3), "EPSON PJ", "one of the two showing the picture");
+        assert_eq!(name(4), "", "the picker numbers it");
+        assert_eq!(name(5), "", "Windows said nothing of it");
     }
 
     #[test]
@@ -1006,7 +1066,11 @@ mod tests {
     #[test]
     fn a_display_that_is_not_there_is_gone_and_not_somewhere() {
         for id in ["display:4294967295", "display:", "../../etc/passwd", ""] {
-            assert_eq!(crate::locate(id, "Studio Display"), Located::Gone, "{id:?}");
+            assert_eq!(
+                crate::locate(id, Some(r"\\.\DISPLAY9")),
+                Located::Gone,
+                "{id:?}"
+            );
         }
     }
 
@@ -1017,7 +1081,7 @@ mod tests {
         for display in list_displays().expect("a desktop session has displays") {
             let rect = display.desktop_rect.expect("the system says where it is");
             assert_eq!(
-                crate::locate(&display.id, &display.name),
+                crate::locate(&display.id, display.output.as_deref()),
                 Located::At(rect),
                 "{display:?}"
             );

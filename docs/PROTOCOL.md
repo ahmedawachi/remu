@@ -547,6 +547,11 @@ that does not accept input can be watched and not controlled; a controller holds
 there rather than have it land on another screen. Hosts that predate the field only ever shared
 their primary display, so an absent field means yes.
 
+`name` is what the host's system calls the monitor, for a person to read. It is empty where there is
+no such name, and the controller then goes by the display's place in the list. A Windows host before
+0.4 sends the device path of the output instead, `\\.\DISPLAY1`; a controller takes a name that
+starts with `\\.\` for no name.
+
 A display that does not accept input also carries `inputBlock`, the reason, for the controller to
 show:
 

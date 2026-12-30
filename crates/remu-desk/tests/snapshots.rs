@@ -854,6 +854,26 @@ fn session_displays() {
     shots([pointed, going, counted].map(|mut h| h.take_snapshot_results()));
 }
 
+/// A Windows host before 0.4 gives its screens by their device paths, which are
+/// nothing to show anybody.
+#[test]
+fn displays_named_by_their_device_paths() {
+    use egui_kittest::kittest::Queryable;
+    let mut listed = window(
+        egui::vec2(640.0, 640.0),
+        with_session(controlling(), |s| {
+            for (n, display) in s.displays.iter_mut().enumerate() {
+                display.name = format!(r"\\.\DISPLAY{}", n + 4);
+            }
+        }),
+    );
+    listed.get_by_label("Display 1 of 3").click();
+    listed.run_steps(4);
+    assert!(listed.query_by_label_contains("DISPLAY").is_none());
+    listed.snapshot("session_displays_paths");
+    shots([listed.take_snapshot_results()]);
+}
+
 /// The toolbar is away, and what must not be missed is on the handle.
 #[test]
 fn session_with_the_toolbar_away() {

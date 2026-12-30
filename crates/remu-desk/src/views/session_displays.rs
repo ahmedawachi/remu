@@ -55,13 +55,22 @@ fn choose_display(
     out.push(Action::SwitchDisplay(display.id.clone()));
 }
 
-/// A host that reported no name for a monitor still needs one in the list.
+/// The name of a display, if it has one for a person to read. A Windows host
+/// before 0.4 gives the device path instead, `\\.\DISPLAY1`.
+fn own_name(display: &DisplayInfo) -> Option<&str> {
+    let name = display.name.trim();
+    (!name.is_empty() && !name.starts_with(r"\\.\")).then_some(name)
+}
+
+/// What to call a display: by its number, if it has no name.
 pub(super) fn display_name(all: &[DisplayInfo], display: &DisplayInfo) -> String {
-    if !display.name.trim().is_empty() {
-        return display.name.clone();
-    }
-    let index = all.iter().position(|d| d.id == display.id).unwrap_or(0);
-    format!("Display {}", index + 1)
+    own_name(display).map_or_else(
+        || {
+            let index = all.iter().position(|d| d.id == display.id).unwrap_or(0);
+            format!("Display {}", index + 1)
+        },
+        str::to_owned,
+    )
 }
 
 fn display_details(session: &SessionUi, display: &DisplayInfo) -> String {
@@ -122,10 +131,10 @@ fn screen(
     // A little more than is drawn, being small.
     let response = ui.interact(rect.expand(1.5), id, sense);
     let number = index + 1;
-    let name = format!(
-        "Display {number}: {}",
-        display_name(&session.displays, display)
-    );
+    let name = match own_name(display) {
+        Some(name) => format!("Display {number}: {name}"),
+        None => format!("Display {number}"),
+    };
     response.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, usable, active, &name));
 
     let pulse = if pending {
@@ -253,7 +262,10 @@ pub(super) fn button(
             let active = display.id == session.active_display;
             let choice = display_choice(session, display);
             let name = display_name(&session.displays, display);
-            let label = format!("{}  {name}", index + 1);
+            let label = match own_name(display) {
+                Some(name) => format!("{}  {name}", index + 1),
+                None => name.clone(),
+            };
             let entry = MenuRow::new(&label)
                 .name(&name)
                 .ticked(active)
@@ -481,6 +493,9 @@ mod tests {
         displays[1].name = "  ".into();
         assert_eq!(display_name(&displays, &displays[0]), "Display 1");
         assert_eq!(display_name(&displays, &displays[1]), "Display 2");
+        // As 0.3 on Windows says it, which numbers them its own way.
+        displays[2].name = r"\\.\DISPLAY1".into();
+        assert_eq!(display_name(&displays, &displays[2]), "Display 3");
     }
 
     /// The three of [`with_displays`], standing side by side with the last one

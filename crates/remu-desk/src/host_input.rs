@@ -59,7 +59,7 @@ trait Desktop {
     /// Lifts every key and button still held down for the controller.
     fn release_all(&mut self) -> Result<(), InputError>;
     fn primary(&mut self) -> Result<ScreenGeometry, InputError>;
-    fn locate(&mut self, display: &str, name: &str) -> Located;
+    fn locate(&mut self, display: &str, output: Option<&str>) -> Located;
     /// Starts telling `sink` what the hardware does, until what is returned is
     /// dropped.
     fn watch(&mut self, sink: Sink) -> Result<Watching, WatchError>;
@@ -91,8 +91,8 @@ impl Desktop for ThisDesktop {
         remu_input::primary_geometry()
     }
 
-    fn locate(&mut self, display: &str, name: &str) -> Located {
-        remu_capture::locate(display, name)
+    fn locate(&mut self, display: &str, output: Option<&str>) -> Located {
+        remu_capture::locate(display, output)
     }
 
     fn watch(&mut self, sink: Sink) -> Result<Watching, WatchError> {
@@ -294,9 +294,9 @@ impl Placement {
                 .is_none_or(|at| now.saturating_duration_since(at) >= age)
         };
         match &self.target {
-            InputTarget::Display { id, name, listed } if older_than(RELOCATE) => {
+            InputTarget::Display { id, output, listed } if older_than(RELOCATE) => {
                 self.asked = Some(now);
-                self.at = match desktop.locate(id, name) {
+                self.at = match desktop.locate(id, output.as_deref()) {
                     Located::At(rect) => Some(geometry(rect)),
                     Located::Unknown => Some(*listed),
                     // Unplugged. The capture side finds out as well and shows
@@ -577,7 +577,7 @@ mod tests {
             })
         }
 
-        fn locate(&mut self, display: &str, _name: &str) -> Located {
+        fn locate(&mut self, display: &str, _output: Option<&str>) -> Located {
             self.located += 1;
             match self.places.iter().find(|(id, _)| id == display) {
                 Some((_, Some(at))) => Located::At(DesktopRect {
@@ -673,7 +673,7 @@ mod tests {
     fn display(id: &str, listed: ScreenGeometry) -> InputTarget {
         InputTarget::Display {
             id: id.into(),
-            name: "HP E24".into(),
+            output: None,
             listed,
         }
     }
