@@ -41,6 +41,7 @@ instead of to a browser engine.
 - **A relay you host** — a single static binary that sees SDP and ICE and nothing else
 - **Unattended access** that is replay-resistant, not a hash replayed on every connection
 - **Streaming file transfer** on its own data channel, so a big file never freezes the cursor
+- **Sound** — hear what the other computer plays, in stereo, with your own volume and mute
 - **Native input injection**, physical keycodes, so a Linux desk can drive a Windows one
 - **One binary, no runtime** — no Node, no Chromium, no 200 MB bundle
 
@@ -85,6 +86,7 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 | ✅ | **Runtime** | Capture → encode → send and receive → decode → present, wired both ways. |
 | ✅ | **File transfer** | Both directions: a prompt on the receiving side, progress, cancel, drag and drop, verified by SHA-256 before the file is given its name. |
 | ✅ | **Clipboard sync** | Text, pictures, files and folders, both directions, with the keyboard or with either desk's own menus. Each desk enforces its own setting. |
+| ✅ | **Sound** | What the shared computer plays is heard on the controller's: Opus on a track of its own, with a buffer that follows the network and the two sound cards' clocks. The shared desk can switch it off at any time; the controller has a mute and a volume, and Remu remembers both. No microphone, on either side. |
 | ✅ | **Multi-monitor** | The controller picks which of the host's displays it sees, when the host allows it, and controls any of them, wherever it stands and at whatever scale. A display the host cannot place input on can still be watched, and the toolbar says which it is and why. |
 | ✅ | **Shortcuts for the other system** | Command+C on a Mac copies on Windows, Ctrl+C on Windows copies on a Mac, and nothing opens the Start menu by accident. A Keys menu sends what the controller's own system would act on: Alt+Tab, the Windows key, Cmd+Space, Print Screen, locking the screen. It lists the host's shortcuts, and every key is released again. |
 | ✅ | **The person there comes first** | Remote input stops as soon as somebody uses the mouse or keyboard of the computer being controlled, lets go of what it was holding, and goes on a second after they stop. The controller's toolbar says so. Their setting, on by default. |
@@ -183,6 +185,13 @@ Without one of its own, a second copy only brings the first one's window forward
 <td align="center"><em>Light theme, from the same tokens</em></td>
 </tr>
 </table>
+
+**Sound.** The controller hears what the shared computer plays, a little over a tenth of a second
+behind. The prompt says so before anyone accepts, the screen of the desk being controlled says so for
+as long as it lasts, and a switch there stops it at once; **Settings → Who can connect → Share this
+computer's sound** is the same switch for every session. The controller's **Sound** button mutes it or turns it
+down, there only. It never uses a microphone, so Bluetooth headphones stay in their good quality, and a
+Mac asks for nothing beyond the Screen Recording permission that sharing the screen needs anyway.
 
 Set `REMU_LOG=debug` for verbose logging.
 
@@ -285,7 +294,7 @@ Found something? [SECURITY.md](SECURITY.md).
 
 ## How it's built
 
-A Cargo workspace of ten crates. The split is not cosmetic: `remu-proto` depends on nothing so
+A Cargo workspace of eleven crates. The split is not cosmetic: `remu-proto` depends on nothing so
 that one definition of the wire format serves every client, and `remu-session` knows nothing about
 codecs so that transport and media can be reasoned about separately.
 
@@ -295,6 +304,7 @@ codecs so that transport and media can be reasoned about separately.
 | `remu-relay` | The signalling server. axum + tokio-tungstenite. |
 | `remu-capture` | Screen capture: ScreenCaptureKit, Windows.Graphics.Capture, PipeWire. |
 | `remu-codec` | H.264 via openh264, plus BT.601 colour conversion. |
+| `remu-audio` | The system's sound captured, Opus, a jitter buffer, and playing it: ScreenCaptureKit and Core Audio, WASAPI, or the PulseAudio protocol. No C library. |
 | `remu-input` | Input injection via enigo, keymap, OS permission checks. |
 | `remu-win32` | The few Win32 calls no safe crate offers. Empty elsewhere. |
 | `remu-autostart` | The per-user entry that starts Remu at sign-in, on each system. |
@@ -305,10 +315,10 @@ codecs so that transport and media can be reasoned about separately.
 ```
               remu-proto  ← everything compiles against this
         ┌─────────┬────────┴──┬──────────┐
-    remu-relay  -capture   -input   -session
-                     │                  │
-                  -codec                │
-                     └────── remu-desk ─┘
+    remu-relay  -capture   -input   -session      remu-audio
+                     │                  │              │
+                  -codec                │              │
+                     └────── remu-desk ─┴──────────────┘
 ```
 
 Notable choices, with their costs stated in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): **egui,
@@ -352,11 +362,11 @@ head-of-line blocked every mouse move behind it).
 
 ## Platform notes
 
-| | Capture | Input | Notes |
-|---|---|---|---|
-| **macOS** | ScreenCaptureKit | CGEvent | macOS 13.1+. The shared Mac needs Screen Recording **and** Accessibility; Settings requests both and shows live status. |
-| **Windows** | Windows.Graphics.Capture | SendInput | Windows 10 2004+. No permission to grant; input cannot reach elevated windows unless Remu is elevated too. |
-| **Linux** | PipeWire | XTest | Capture works on Wayland; **input injection needs X11** — the compositor blocks it otherwise. |
+| | Capture | Sound | Input | Notes |
+|---|---|---|---|---|
+| **macOS** | ScreenCaptureKit | ScreenCaptureKit | CGEvent | macOS 13.1+. The shared Mac needs Screen Recording **and** Accessibility; Settings requests both and shows live status. |
+| **Windows** | Windows.Graphics.Capture | WASAPI loopback | SendInput | Windows 10 2004+. No permission to grant; input cannot reach elevated windows unless Remu is elevated too. |
+| **Linux** | PipeWire | PulseAudio or PipeWire | XTest | Capture works on Wayland; **input injection needs X11** — the compositor blocks it otherwise. |
 
 Fonts come from the OS at runtime — SF Pro on macOS, Segoe UI on Windows, Inter/Cantarell/DejaVu on
 Linux — so the app looks native and no proprietary font ships in the binary.
@@ -386,7 +396,13 @@ Linux — so the app looks native and no proprietary font ships in the binary.
 - **A Mac may ask** before Remu can look at what another app copied. Until Remu is allowed to always do
   it, in System Settings → Privacy & Security → Paste from Other Apps, what you copy crosses when you
   press the paste shortcut and not before.
-- **No LAN discovery** and **no audio forwarding**.
+- **No LAN discovery**.
+- **Sound goes one way**, from the shared computer to the one controlling it; there are no microphones
+  and there is no talking. It trails the picture by up to about a tenth of a second and is not kept in
+  exact step with it. On Windows, a program that takes the sound device for itself (exclusive mode) is
+  not heard. On Linux the desktop needs PulseAudio or PipeWire's stand-in for it, which every mainstream
+  one has. Both desks need a version of Remu that knows sound; with an older one the session works as it
+  always did, without it.
 - **Wayland input injection is blocked** by the compositor. Capture works; control needs X11.
 - **On Wayland remote control does not pause** for the person at the computer: Wayland tells no
   application when the mouse and keyboard are used. Settings says so where it applies.

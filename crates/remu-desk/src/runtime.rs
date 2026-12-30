@@ -50,6 +50,7 @@ use crate::keyframes::{ForcedKeyframes, KeyframeRequests};
 use crate::lock_screen;
 use crate::reconnect::{Reconnect, Redial, Step};
 use crate::shelf::Shelf;
+use crate::sound::{SessionSound, SoundEvent, SoundEvents, SoundUi};
 use crate::special_keys;
 use crate::state::{LinkStatus, TransferFailure, TransferPhase, TransferRow};
 use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Transfers};
@@ -133,6 +134,11 @@ pub enum Command {
     SendKeys(&'static [KeyCode]),
     /// Controller side: ask the host to lock its screen.
     LockScreen,
+    /// Controller side: how loud the other desk is here, in percent.
+    SetSound {
+        volume: u8,
+        muted: bool,
+    },
     Shutdown,
 }
 
@@ -167,6 +173,8 @@ pub enum Update {
         alias: Option<String>,
         session_id: SessionId,
         authenticated: bool,
+        /// Whether its Remu is new enough to play this computer's sound.
+        hears_sound: bool,
     },
     IncomingWithdrawn(Withdrawn),
     SessionStarted {
@@ -199,6 +207,8 @@ pub enum Update {
     /// What became of the clipboard. Never a row or a toast, which have
     /// updates of their own.
     Clipboard(Note),
+    /// Whether the host's computer is heard on the controller's.
+    Sound(SoundUi),
     /// Controller side: the host did not switch to `source_id`, and why, in
     /// words for the user.
     DisplaySwitchFailed {
@@ -316,6 +326,7 @@ impl std::fmt::Debug for Update {
             Update::InputHeld(_) => write!(f, "InputHeld"),
             Update::InputBlocked(why) => write!(f, "InputBlocked({why:?})"),
             Update::Clipboard(note) => write!(f, "Clipboard({note:?})"),
+            Update::Sound(sound) => write!(f, "Sound({sound:?})"),
             Update::DisplaySwitchFailed { reason, .. } => {
                 write!(f, "DisplaySwitchFailed({reason})")
             }
@@ -360,6 +371,7 @@ impl Update {
             | Update::Displays { .. }
             | Update::Permissions(_)
             | Update::InputHeld(_)
+            | Update::Sound(_)
             | Update::ScreenRecordingRefused
             | Update::ControlAsked => Some(Shed::Other),
             // The only answer a pending switch will get, so it must arrive.
@@ -720,6 +732,7 @@ struct Active {
     /// taken without asking either. There may be nobody there to answer.
     auto_accept_files: bool,
     transfers: Transfers,
+    sound: SessionSound,
 }
 
 impl Active {
@@ -747,6 +760,7 @@ impl Active {
             answered: false,
             auto_accept_files: false,
             transfers: Transfers::new(),
+            sound: SessionSound::new(session_id, controller),
         }
     }
 
@@ -945,6 +959,10 @@ async fn drive(
     // one switch is ever in flight, so it cannot grow.
     let (capture_tx, mut capture_rx) = mpsc::unbounded_channel::<(SessionId, CaptureEvent)>();
 
+    // What the sound threads report, tagged the same way. Only changes are
+    // reported, and those a few seconds apart at most.
+    let (sound_tx, mut sound_rx) = mpsc::unbounded_channel::<(SessionId, SoundEvent)>();
+
     // Per-session channel, recreated for each session.
     let (mut session_tx, mut session_rx) = mpsc::channel::<SessionEvent>(64);
     let mut active: Option<Active> = None;
@@ -1037,6 +1055,10 @@ async fn drive(
                                     .send_control(&ControlMessage::Permissions(settings.host_permissions()))
                                     .await;
                             }
+                        }
+                        if let Some(a) = active.as_mut() {
+                            a.sound.apply(&a.peer, &settings, &sound_tx);
+                            announce_sound(a, &ui).await;
                         }
                     }
                     Command::Connect { peer, password } => {
@@ -1158,6 +1180,13 @@ async fn drive(
                             if let Err(err) = a.peer.send_control(&ControlMessage::LockScreen).await {
                                 ui.toast(true, format!("Could not ask the other desk to lock ({err})"));
                             }
+                        }
+                    }
+                    Command::SetSound { volume, muted } => {
+                        settings.sound_volume = volume;
+                        settings.sound_muted = muted;
+                        if let Some(a) = active.as_mut().filter(|a| a.controller) {
+                            a.sound.apply(&a.peer, &settings, &sound_tx);
                         }
                     }
                     Command::SendChat(text) => {
@@ -1315,7 +1344,7 @@ async fn drive(
                                 redial.up(Instant::now());
                             }
                             ui.send(Update::ChannelsOpen);
-                            on_channels_open(a, &settings, &ui).await;
+                            on_channels_open(a, &settings, &ui, &sound_tx).await;
                         }
                     }
                     SessionEvent::KeyframeWanted => {
@@ -1450,6 +1479,13 @@ async fn drive(
             Some((session_id, event)) = capture_rx.recv() => {
                 if let Some(a) = active.as_mut().filter(|a| a.session_id == session_id && !a.controller) {
                     on_capture_event(a, event, &ui).await;
+                }
+            }
+
+            Some((session_id, event)) = sound_rx.recv() => {
+                if let Some(a) = active.as_mut().filter(|a| a.session_id == session_id) {
+                    a.sound.on_event(event);
+                    announce_sound(a, &ui).await;
                 }
             }
 
@@ -1950,6 +1986,7 @@ async fn handle_relay_message(
                     alias: from_alias,
                     session_id,
                     authenticated,
+                    hears_sound: remu_session::offers_sound(&waiting.sdp),
                 });
                 ui.send(Update::Link(LinkStatus::Incoming));
                 *pending = Some(waiting);
@@ -2781,7 +2818,12 @@ fn recover(
 
 /// The host announces what it allows and which displays it has; the
 /// controller asks for a keyframe, unless a picture has already decoded.
-async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter) {
+async fn on_channels_open(
+    active: &mut Active,
+    settings: &Settings,
+    ui: &Emitter,
+    sound: &SoundEvents,
+) {
     let info = ControlMessage::DeskInfo {
         os: DeskOs::current(),
         unattended: !active.controller && active.auto_accept_files,
@@ -2795,12 +2837,16 @@ async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter
         if active.keyframes.tick(Instant::now(), decoded_any) {
             request_keyframe(active).await;
         }
+        active.sound.open(&active.peer, settings, sound);
+        announce_sound(active, ui).await;
         return;
     }
     let _ = active
         .peer
         .send_control(&ControlMessage::Permissions(settings.host_permissions()))
         .await;
+    active.sound.open(&active.peer, settings, sound);
+    announce_sound(active, ui).await;
     if let Some(host) = active.host.as_ref() {
         // The opening keyframe may have gone out before the media path was
         // keyed, and been dropped. It is keyed by the time the channels open,
@@ -2809,6 +2855,23 @@ async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter
         announce_displays(&active.peer, &host.displays, ui).await;
         // The person here has most likely just pressed Accept.
         host.input.announce();
+    }
+}
+
+/// Tells this desk's user, and from a host the controller, what has become of
+/// the sound, if anything has.
+async fn announce_sound(active: &mut Active, ui: &Emitter) {
+    let Some(news) = active.sound.news() else {
+        return;
+    };
+    ui.send(Update::Sound(news.shown));
+    if let Some(toast) = news.toast {
+        ui.toast(true, toast);
+    }
+    if let Some(message) = news.message {
+        if let Err(err) = active.peer.send_control(&message).await {
+            tracing::debug!(%err, "could not say what became of the sound");
+        }
     }
 }
 
@@ -3073,6 +3136,8 @@ async fn handle_control(
         ControlMessage::Permissions(permissions) if active.controller => {
             active.remote_permissions = permissions;
             ui.send(Update::Permissions(permissions));
+            active.sound.permitted(permissions.sound);
+            announce_sound(active, ui).await;
             // The first of these comes as the session opens, after the host
             // has said what it understands.
             let rules = active.rules(settings);
@@ -3083,6 +3148,13 @@ async fn handle_control(
             exchange(active, todo, io, ui).await;
         }
         ControlMessage::Permissions(_) => {}
+        // Only a host has sound to speak of; what a controller says of its own
+        // is nothing to this desk.
+        ControlMessage::Sound { state, reason } if active.controller => {
+            active.sound.host_says(state, reason);
+            announce_sound(active, ui).await;
+        }
+        ControlMessage::Sound { .. } => {}
         ControlMessage::CursorPos { .. } => {}
         // Routed to `on_file_control` before this is reached.
         ControlMessage::FileMeta { .. }
@@ -3602,8 +3674,9 @@ async fn stop_session(active: &Active) {
     active.peer.close().await;
 }
 
-/// Stops the capture thread and the transfers.
+/// Stops the capture threads, the sound and the transfers.
 fn stop_sharing(active: &Active) {
+    active.sound.stop();
     if let Some(host) = active.host.as_ref() {
         host.capture.stop.store(true, Ordering::Relaxed);
     }

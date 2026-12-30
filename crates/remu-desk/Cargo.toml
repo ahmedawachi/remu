@@ -22,6 +22,7 @@ rfd = { workspace = true }
 remu-input = { workspace = true }
 remu-clipboard = { workspace = true }
 remu-autostart = { workspace = true }
+remu-audio = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui-phosphor = { workspace = true }

@@ -20,6 +20,7 @@ pub mod reveal;
 pub mod runtime;
 pub mod screens;
 pub mod shelf;
+pub mod sound;
 pub mod special_keys;
 pub mod stage_view;
 pub mod state;

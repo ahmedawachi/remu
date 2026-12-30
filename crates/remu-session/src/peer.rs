@@ -12,7 +12,8 @@
 //!
 //! The controller is always the offerer: it creates both data channels and a
 //! receive-only video transceiver. The host answers, receives the channels
-//! through `on_data_channel`, and owns the single H.264 track. Mirrors the
+//! through `on_data_channel`, and owns the H.264 track and, for a controller
+//! that offers a place for it, the sound track (see [`crate::sound`]). Mirrors the
 //! predecessor's `startAsController` / `acceptAsHost` split, which the relay
 //! handshake in `remu_proto::signaling` already assumes.
 //!
@@ -61,11 +62,13 @@ use webrtc::rtp_transceiver::RtpSender;
 
 use crate::error::SessionError;
 use crate::sdp::{from_webrtc_ice, from_webrtc_sdp, to_webrtc_ice, to_webrtc_sdp};
+use crate::sound::{has_sound, opus_codec, SoundTrack, MAX_SOUND_PACKET};
+use crate::tap::{MediaTap, TapEvent};
 use crate::video::H264Assembler;
 
 /// Payload type offered for H.264.
 ///
-/// Only one codec is registered, so negotiation cannot pick anything else and
+/// Only one video codec is registered, so negotiation cannot pick anything else and
 /// the controller's depacketizer never has to ask what it is looking at. The
 /// number is still read back from the answer before sending
 /// (see [`PeerSession::write_video`]) rather than assumed.
@@ -224,6 +227,10 @@ pub struct PeerSession {
     shared: Arc<Shared>,
     /// `Some` on the host only.
     video: Option<VideoTrack>,
+    /// `Some` on a host whose controller offered a place for sound.
+    sound: Mutex<Option<Arc<SoundTrack>>>,
+    /// Whether the answer has the host sending sound.
+    sound_negotiated: AtomicBool,
     /// Last stats sample, for turning a byte counter into a rate.
     last_sample: Mutex<Option<(Instant, u64)>>,
     /// Guards the teardown in [`PeerSession::close`], separately from
@@ -241,6 +248,7 @@ impl std::fmt::Debug for PeerSession {
             .field("role", &self.role)
             .field("remote", &self.remote)
             .field("video", &self.video)
+            .field("sound", &self.sound.lock())
             .field("closed", &self.shared.closed.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -269,7 +277,12 @@ impl std::fmt::Debug for VideoTrack {
 /// Separate from [`PeerSession`] because webrtc-rs wants the handler at build
 /// time, before the connection — and therefore the session — exists.
 struct Shared {
+    role: Role,
     events: Sender<SessionEvent>,
+    tap: Mutex<Option<MediaTap>>,
+    /// The host's sound track is being read. There is only ever one, so a
+    /// second is a host up to something.
+    hearing: AtomicBool,
     control: Mutex<Option<Arc<dyn DataChannel>>>,
     bulk: Mutex<Option<Arc<dyn DataChannel>>>,
     channels_open: AtomicU8,
@@ -287,9 +300,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(events: Sender<SessionEvent>) -> Self {
+    fn new(role: Role, events: Sender<SessionEvent>) -> Self {
         Self {
+            role,
             events,
+            tap: Mutex::new(None),
+            hearing: AtomicBool::new(false),
             control: Mutex::new(None),
             bulk: Mutex::new(None),
             channels_open: AtomicU8::new(0),
@@ -458,17 +474,53 @@ impl Shared {
         }
     }
 
+    fn tap(&self, event: TapEvent) {
+        // Cloned out: whoever is called must not hold up a tap being changed.
+        let tap = self.tap.lock().clone();
+        if let Some(tap) = tap {
+            tap(event);
+        }
+    }
+
+    /// Hands the host's sound to the tap, packet by packet.
+    async fn pump_sound(self: Arc<Self>, track: Arc<dyn TrackRemote>) {
+        while let Some(event) = track.poll().await {
+            let TrackRemoteEvent::OnRtpPacket(packet) = event else {
+                continue;
+            };
+            if packet.payload.is_empty() || packet.payload.len() > MAX_SOUND_PACKET {
+                tracing::trace!(len = packet.payload.len(), "dropping a sound packet");
+                continue;
+            }
+            self.tap(TapEvent::Sound {
+                sequence: packet.header.sequence_number,
+                timestamp: packet.header.timestamp,
+                payload: packet.payload,
+                arrived: Instant::now(),
+            });
+        }
+        self.hearing.store(false, Ordering::Release);
+    }
+
     /// Reassembles the host's screen and asks for a keyframe after loss.
     async fn pump_video(self: Arc<Self>, track: Arc<dyn TrackRemote>) {
         let mut assembler = H264Assembler::default();
         let mut last_pli: Option<Instant> = None;
+        let mut after_loss = false;
 
         while let Some(event) = track.poll().await {
             let TrackRemoteEvent::OnRtpPacket(packet) = event else {
                 continue;
             };
 
-            if let Some(frame) = assembler.push(&packet) {
+            let frame = assembler.push(&packet);
+            after_loss |= assembler.lost_data();
+            if let Some(frame) = frame {
+                self.tap(TapEvent::Video {
+                    data: frame.data.clone(),
+                    arrived: Instant::now(),
+                    after_loss: std::mem::take(&mut after_loss),
+                });
                 self.emit(SessionEvent::VideoFrame {
                     data: frame.data,
                     timestamp_us: frame.timestamp_us,
@@ -553,19 +605,30 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        if track.kind().await != RtpCodecKind::Video {
-            tracing::warn!("ignoring a non-video remote track");
+        // A host only ever sends. Its controller has nothing to show it.
+        if self.shared.role == Role::Host {
+            tracing::warn!("ignoring a track from the controller");
             return;
         }
         let shared = Arc::clone(&self.shared);
-        self.shared.spawn(tokio::spawn(async move {
-            shared.pump_video(track).await;
-        }));
+        let pump = match track.kind().await {
+            RtpCodecKind::Video => tokio::spawn(shared.pump_video(track)),
+            RtpCodecKind::Audio if !shared.hearing.swap(true, Ordering::AcqRel) => {
+                tokio::spawn(shared.pump_sound(track))
+            }
+            kind => {
+                tracing::warn!(%kind, "ignoring an unexpected remote track");
+                return;
+            }
+        };
+        self.shared.spawn(pump);
     }
 }
 
 impl PeerSession {
     /// Builds the connection, its channels and — on the host — its video track.
+    /// The host's sound track waits for the offer, in
+    /// [`accept_offer`](Self::accept_offer).
     ///
     /// Returns as soon as the local sockets are bound; nothing has been
     /// negotiated yet. Drive the handshake with
@@ -578,10 +641,26 @@ impl PeerSession {
         ice: IceConfig,
         events: Sender<SessionEvent>,
     ) -> Result<Self, SessionError> {
-        let shared = Arc::new(Shared::new(events));
+        Self::build(session_id, role, remote, ice, events, true).await
+    }
+
+    /// `knows_sound` is false in tests only, for a desk as 0.3 and before
+    /// built one: no codec for sound and no place offered for it.
+    async fn build(
+        session_id: SessionId,
+        role: Role,
+        remote: PeerId,
+        ice: IceConfig,
+        events: Sender<SessionEvent>,
+        knows_sound: bool,
+    ) -> Result<Self, SessionError> {
+        let shared = Arc::new(Shared::new(role, events));
 
         let mut media_engine = MediaEngine::default();
         media_engine.register_codec(h264_codec(), RtpCodecKind::Video)?;
+        if knows_sound {
+            media_engine.register_codec(opus_codec(), RtpCodecKind::Audio)?;
+        }
         // Brings in the NACK responder, the receiver/sender reports the stats
         // report is built from, and TWCC. Without it `stats()` has nothing to
         // read and lost packets are never retransmitted.
@@ -617,14 +696,19 @@ impl PeerSession {
                     .await?;
                 shared.attach_channel(BULK_CHANNEL, bulk);
 
-                pc.add_transceiver_from_kind(
-                    RtpCodecKind::Video,
-                    Some(RTCRtpTransceiverInit {
-                        direction: RTCRtpTransceiverDirection::Recvonly,
-                        ..Default::default()
-                    }),
-                )
-                .await?;
+                // The picture first: a desk older than sound reads the
+                // section it knows where it has always been.
+                let sound = knows_sound.then_some(RtpCodecKind::Audio);
+                for kind in std::iter::once(RtpCodecKind::Video).chain(sound) {
+                    pc.add_transceiver_from_kind(
+                        kind,
+                        Some(RTCRtpTransceiverInit {
+                            direction: RTCRtpTransceiverDirection::Recvonly,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                }
                 None
             }
             Role::Host => {
@@ -657,6 +741,8 @@ impl PeerSession {
             pc,
             shared,
             video,
+            sound: Mutex::new(None),
+            sound_negotiated: AtomicBool::new(false),
             last_sample: Mutex::new(None),
             torn_down: AtomicBool::new(false),
         })
@@ -674,18 +760,32 @@ impl PeerSession {
         &self,
         sdp: SessionDescription,
     ) -> Result<SessionDescription, SessionError> {
+        // Only for a controller that offers a place for it: with one that does
+        // not, the connection is exactly what it was before there was sound.
+        if has_sound(&sdp.sdp, false) && self.sound.lock().is_none() {
+            match SoundTrack::add(&self.pc).await {
+                Ok(track) => *self.sound.lock() = Some(Arc::new(track)),
+                // The picture does not depend on it.
+                Err(err) => tracing::warn!(%err, "this session will have no sound"),
+            }
+        }
         self.pc.set_remote_description(to_webrtc_sdp(&sdp)?).await?;
         self.forget_negotiated_payload_type();
         self.drain_pending_ice().await;
 
         let answer = self.pc.create_answer(None).await?;
         self.pc.set_local_description(answer.clone()).await?;
-        from_webrtc_sdp(&answer)
+        let answer = from_webrtc_sdp(&answer)?;
+        let sound = self.sound.lock().is_some() && has_sound(&answer.sdp, true);
+        self.sound_negotiated.store(sound, Ordering::Release);
+        Ok(answer)
     }
 
     /// Applies the host's answer. Controller side.
     pub async fn accept_answer(&self, sdp: SessionDescription) -> Result<(), SessionError> {
         self.pc.set_remote_description(to_webrtc_sdp(&sdp)?).await?;
+        self.sound_negotiated
+            .store(has_sound(&sdp.sdp, true), Ordering::Release);
         self.forget_negotiated_payload_type();
         self.drain_pending_ice().await;
         Ok(())
@@ -723,6 +823,9 @@ impl PeerSession {
     fn forget_negotiated_payload_type(&self) {
         if let Some(video) = self.video.as_ref() {
             *video.payload_type.lock() = None;
+        }
+        if let Some(sound) = self.sound.lock().as_ref() {
+            sound.forget_payload_type();
         }
     }
 
@@ -835,6 +938,42 @@ impl PeerSession {
         Ok(())
     }
 
+    /// Whether the host can send sound in this session: whether both desks are
+    /// new enough to have agreed on a track for it. Not whether it does, which
+    /// is the host's to say. False until the answer is in.
+    pub fn sound_negotiated(&self) -> bool {
+        self.sound_negotiated.load(Ordering::Acquire)
+    }
+
+    /// Sends one Opus packet on the sound track. Host side.
+    ///
+    /// `timestamp` counts frames at 48 kHz and moves on through pauses in which
+    /// nothing is sent; `marker` is set on the first packet after one.
+    pub async fn write_sound(
+        &self,
+        payload: Bytes,
+        timestamp: u32,
+        marker: bool,
+    ) -> Result<(), SessionError> {
+        if self.role != Role::Host {
+            return Err(SessionError::NotSendingSound);
+        }
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(SessionError::Closed);
+        }
+        let track = self.sound.lock().clone();
+        match track.filter(|_| self.sound_negotiated()) {
+            Some(track) => track.write(payload, timestamp, marker).await,
+            None => Err(SessionError::SoundNotNegotiated),
+        }
+    }
+
+    /// Has everything the host sends from here on handed to `tap` as well, or
+    /// to nobody. Controller side. See [`crate::tap`].
+    pub fn set_media_tap(&self, tap: Option<MediaTap>) {
+        *self.shared.tap.lock() = tap;
+    }
+
     /// Bytes handed to the bulk channel that SCTP has not released yet.
     ///
     /// Sampled every [`BUFFER_SAMPLE_INTERVAL`], so it lags reality slightly —
@@ -864,7 +1003,12 @@ impl PeerSession {
             .unwrap_or(0);
 
         let (fps, bytes, dropped_frames) = match self.role {
-            Role::Host => match report.outbound_rtp_streams().next() {
+            // The picture's, among them: sound has a stream of its own, with
+            // no frames in it.
+            Role::Host => match report
+                .outbound_rtp_streams()
+                .find(|out| out.sent_rtp_stream_stats.rtp_stream_stats.kind == RtpCodecKind::Video)
+            {
                 Some(out) => (
                     out.frames_per_second as f32,
                     out.sent_rtp_stream_stats.bytes_sent,
@@ -873,7 +1017,9 @@ impl PeerSession {
                 ),
                 None => (0.0, 0, 0),
             },
-            Role::Controller => match report.inbound_rtp_streams().next() {
+            Role::Controller => match report.inbound_rtp_streams().find(|inbound| {
+                inbound.received_rtp_stream_stats.rtp_stream_stats.kind == RtpCodecKind::Video
+            }) {
                 Some(inbound) => (
                     inbound.frames_per_second as f32,
                     inbound.bytes_received,
@@ -1034,7 +1180,7 @@ fn reliable_channel() -> RTCDataChannelInit {
     }
 }
 
-/// The single codec this build offers.
+/// The single video codec this build offers.
 fn h264_codec() -> RTCRtpCodecParameters {
     RTCRtpCodecParameters {
         rtp_codec: h264_rtp_codec(),
@@ -1209,6 +1355,114 @@ mod tests {
         host.close().await;
     }
 
+    /// A desk as it was before there was sound.
+    async fn older(role: Role) -> (PeerSession, Receiver<SessionEvent>) {
+        let (tx, rx) = event_channel();
+        let id = SessionId::random();
+        let session = PeerSession::build(id, role, peer(123_456_789), local_ice(), tx, false)
+            .await
+            .expect("a peer connection binds on an ephemeral local port");
+        (session, rx)
+    }
+
+    /// Both descriptions, once both sides have taken them.
+    async fn negotiated(controller: &PeerSession, host: &PeerSession) -> (String, String) {
+        let offer = controller.create_offer().await.expect("offer");
+        let answer = host.accept_offer(offer.clone()).await.expect("answer");
+        controller
+            .accept_answer(answer.clone())
+            .await
+            .expect("answer applied");
+        (offer.sdp, answer.sdp)
+    }
+
+    fn sections(sdp: &str) -> Vec<&str> {
+        sdp.lines()
+            .filter_map(|line| line.strip_prefix("m="))
+            .map(|line| line.rsplit_once(' ').map_or(line, |(section, _)| section))
+            .collect()
+    }
+
+    const SOUND: &str = "audio 9 UDP/TLS/RTP/SAVPF";
+
+    #[tokio::test]
+    async fn two_desks_agree_on_a_track_for_sound_beside_the_picture() {
+        let (controller, _c) = session(Role::Controller).await;
+        let (host, _h) = session(Role::Host).await;
+        assert!(!host.sound_negotiated() && !controller.sound_negotiated());
+
+        let (offer, answer) = negotiated(&controller, &host).await;
+        assert!(sections(&offer).contains(&SOUND), "{offer}");
+        assert!(answer.contains("a=rtpmap:111 opus/48000/2"), "{answer}");
+        assert_eq!(answer.matches("a=sendonly").count(), 2, "{answer}");
+        assert!(host.sound_negotiated() && controller.sound_negotiated());
+
+        host.write_sound(Bytes::from_static(&[0xFC]), 960, true)
+            .await
+            .expect("a negotiated track takes a packet");
+        controller.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_controller_older_than_sound_gets_the_answer_it_always_got() {
+        let (controller, _c) = older(Role::Controller).await;
+        let (host, _h) = session(Role::Host).await;
+        let (offer, answer) = negotiated(&controller, &host).await;
+
+        assert_eq!(sections(&offer).len(), 2, "{offer}");
+        assert_eq!(sections(&answer), sections(&offer), "{answer}");
+        assert!(!answer.contains("m=audio"), "{answer}");
+        assert!(answer.contains("a=group:BUNDLE 0 1"), "{answer}");
+        assert!(!host.sound_negotiated());
+        let refused = host
+            .write_sound(Bytes::from_static(&[0xFC]), 960, false)
+            .await;
+        assert!(
+            matches!(refused, Err(SessionError::SoundNotNegotiated)),
+            "{refused:?}"
+        );
+        controller.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_host_older_than_sound_refuses_the_place_offered_and_nothing_else() {
+        let (controller, _c) = session(Role::Controller).await;
+        let (host, _h) = older(Role::Host).await;
+        let (offer, answer) = negotiated(&controller, &host).await;
+
+        assert_eq!(sections(&offer).len(), 3, "{offer}");
+        assert!(answer.contains("m=audio 0 "), "{answer}");
+        assert!(answer.contains("a=group:BUNDLE 0 2"), "{answer}");
+        assert!(answer.contains("a=sendonly"), "the picture: {answer}");
+        assert!(!controller.sound_negotiated());
+        controller.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_host_can_write_sound_and_only_once_it_is_agreed() {
+        let packet = Bytes::from_static(&[0xFC, 0xFF, 0xFE]);
+        let (controller, _c) = session(Role::Controller).await;
+        let (host, _h) = session(Role::Host).await;
+        assert!(matches!(
+            controller.write_sound(packet.clone(), 0, false).await,
+            Err(SessionError::NotSendingSound)
+        ));
+        assert!(matches!(
+            host.write_sound(packet.clone(), 0, false).await,
+            Err(SessionError::SoundNotNegotiated)
+        ));
+        negotiated(&controller, &host).await;
+        host.close().await;
+        assert!(matches!(
+            host.write_sound(packet, 0, false).await,
+            Err(SessionError::Closed)
+        ));
+        controller.close().await;
+    }
+
     /// The bug the predecessor had to fix: candidates outrun the SDP, and
     /// webrtc-rs refuses a candidate before the remote description exists.
     #[tokio::test]
@@ -1343,7 +1597,7 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_application_sheds_video_frames_instead_of_queueing_them() {
         let (tx, rx) = mpsc::channel(2);
-        let shared = Arc::new(Shared::new(tx));
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
 
         let frame = |n: u64| SessionEvent::VideoFrame {
             data: Bytes::from_static(&[0, 0, 0, 1, 0x41, 0xAA, 0x00]),
@@ -1385,7 +1639,7 @@ mod tests {
         // refused it.
         const CHUNKS: u64 = 2_000;
         let (tx, mut rx) = mpsc::channel(1);
-        let shared = Arc::new(Shared::new(tx));
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
         let id = Uuid::new_v4();
 
         let pump = Arc::clone(&shared);
@@ -1422,7 +1676,7 @@ mod tests {
     async fn control_messages_keep_their_order_when_the_queue_is_full() {
         const MESSAGES: u64 = 1_000;
         let (tx, mut rx) = mpsc::channel(1);
-        let shared = Arc::new(Shared::new(tx));
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
         let id = Uuid::new_v4();
 
         let control = Arc::clone(&shared);
@@ -1476,7 +1730,7 @@ mod tests {
     #[tokio::test]
     async fn a_control_message_waits_for_room_rather_than_being_dropped() {
         let (tx, mut rx) = mpsc::channel(1);
-        let shared = Arc::new(Shared::new(tx));
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
         shared
             .emit(SessionEvent::VideoFrame {
                 data: Bytes::from_static(&[0]),
@@ -1521,7 +1775,7 @@ mod tests {
     #[tokio::test]
     async fn no_event_follows_the_terminal_closed_event() {
         let (tx, mut rx) = event_channel();
-        let shared = Arc::new(Shared::new(tx));
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
         let handler = Handler {
             shared: Arc::clone(&shared),
         };

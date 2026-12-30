@@ -25,6 +25,7 @@ use crate::stage_view::ViewMode;
 use crate::state::{input_blocked_text, Action, AppState, SessionUi, SidePanel};
 use crate::theme::{ease, motion, radius, Face, Palette};
 use crate::views::session::{can_send_files, end_session};
+use crate::views::session_sound;
 use crate::widgets;
 
 /// Below this there is no room for a word under every icon.
@@ -348,7 +349,7 @@ fn hanging(corner: u8) -> CornerRadius {
 }
 
 /// One button of the toolbar.
-struct Tool<'a> {
+pub(super) struct Tool<'a> {
     glyph: &'a str,
     label: &'a str,
     /// What a screen reader says where the label is not enough.
@@ -362,7 +363,7 @@ struct Tool<'a> {
 }
 
 impl<'a> Tool<'a> {
-    fn new(glyph: &'a str, label: &'a str, tip: impl Into<String>) -> Self {
+    pub fn new(glyph: &'a str, label: &'a str, tip: impl Into<String>) -> Self {
         Self {
             glyph,
             label,
@@ -373,6 +374,11 @@ impl<'a> Tool<'a> {
             dim: false,
             off: false,
         }
+    }
+
+    pub fn dimmed(mut self, dim: bool) -> Self {
+        self.dim = dim;
+        self
     }
 
     fn width(ctx: &egui::Context, label: &str, squeeze: Squeeze) -> f32 {
@@ -591,7 +597,7 @@ impl Bar {
     }
 
     const TOOLS: [&'static [&'static str]; 3] = [
-        &["Actual", "Keys", "Clipboard"],
+        &["Actual", "Keys", "Clipboard", "Muted"],
         &["Files", "Chat"],
         &["View only", "Full screen", "Pin"],
     ];
@@ -691,6 +697,8 @@ impl Bar {
             )
         });
         clipboard_menu(&clipboard, p, session, shared, out);
+        let sound = row.tool_as("sound", "Muted", session_sound::tool(state, session));
+        session_sound::menu(&sound, p, state, session, out);
         row.divider();
 
         let offers = session.pending_offers();
@@ -908,7 +916,18 @@ fn panel_tool(
 }
 
 fn menu(tool: &Response, p: &Palette, add: impl FnOnce(&mut Ui)) {
-    egui::Popup::menu(tool)
+    show_menu(egui::Popup::menu(tool), p, add);
+}
+
+/// A menu that stays open for what is done in it, until a click outside.
+pub(super) fn lasting_menu(tool: &Response, p: &Palette, add: impl FnOnce(&mut Ui)) {
+    let popup =
+        egui::Popup::menu(tool).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    show_menu(popup, p, add);
+}
+
+fn show_menu(popup: egui::Popup<'_>, p: &Palette, add: impl FnOnce(&mut Ui)) {
+    popup
         .gap(10.0)
         .width(MENU_WIDTH)
         .frame(menu_frame(p))
@@ -920,7 +939,7 @@ fn menu(tool: &Response, p: &Palette, add: impl FnOnce(&mut Ui)) {
 }
 
 /// A line of a menu that is read, not chosen.
-fn aside(ui: &mut Ui, p: &Palette, words: &str) {
+pub(super) fn aside(ui: &mut Ui, p: &Palette, words: &str) {
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
@@ -1431,6 +1450,7 @@ mod tests {
                 "Fit",
                 "Keys",
                 "Clipboard",
+                "Sound",
                 "Files",
                 "Chat",
                 "View only",

@@ -213,6 +213,7 @@ impl DeskApp {
                     alias,
                     session_id,
                     authenticated,
+                    hears_sound,
                 } => {
                     // A question nobody can see goes unanswered.
                     if ctx.input(|i| i.viewport().minimized == Some(true)) {
@@ -231,6 +232,7 @@ impl DeskApp {
                         // The dialog warns when the caller did not prove the
                         // password, so invert: "needs" means "did not present".
                         needs_password: !authenticated,
+                        hears_sound,
                     });
                 }
                 Update::IncomingWithdrawn(why) => {
@@ -283,6 +285,11 @@ impl DeskApp {
                     if let Some(session) = self.state.session.as_mut() {
                         session.held_by_person =
                             *person.lock().unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+                Update::Sound(sound) => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.sound = sound;
                     }
                 }
                 Update::InputBlocked(why) => {
@@ -817,6 +824,39 @@ impl DeskApp {
                 if let Some(session) = self.state.session.as_mut() {
                     session.view_mode = mode;
                 }
+            }
+            Action::SetSound {
+                volume,
+                muted,
+                keep,
+            } => {
+                for settings in [&mut self.state.settings, &mut self.state.saved] {
+                    settings.sound_volume = volume;
+                    settings.sound_muted = muted;
+                }
+                self.engine.send(Command::SetSound { volume, muted });
+                if keep {
+                    let kept = self.store.update_plain_settings(|s| {
+                        s.sound_volume = volume;
+                        s.sound_muted = muted;
+                    });
+                    if let Err(err) = kept {
+                        tracing::warn!(%err, "could not remember the volume");
+                    }
+                }
+            }
+            Action::ShareSound(on) => {
+                // Only this field: the draft may hold edits nobody has saved.
+                self.state.settings.share_sound = on;
+                if let Err(err) = self.store.update_plain_settings(|s| s.share_sound = on) {
+                    self.toast(ToastKind::Error, format!("Could not save: {err}"));
+                }
+                self.state.saved = self.store.settings().clone();
+                if let Some(session) = self.state.session.as_mut() {
+                    session.permissions.sound = on;
+                }
+                self.engine
+                    .send(Command::ApplySettings(Box::new(self.state.saved.clone())));
             }
             Action::PinToolbar(on) => {
                 if let Some(session) = self.state.session.as_mut() {

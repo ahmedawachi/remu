@@ -52,7 +52,7 @@ pub fn show(ui: &mut Ui, state: &AppState, out: &mut Vec<Action>) {
             ui.painter()
                 .hline(line, ui.cursor().top(), Stroke::new(1.0, p.line));
             ui.add_space(17.0);
-            abilities(ui, state);
+            abilities(ui, state, incoming);
             ui.add_space(24.0);
             note(ui, p, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -139,7 +139,7 @@ fn caller(ui: &mut Ui, state: &AppState, incoming: &IncomingRequest) {
 }
 
 /// What accepting hands over, in two columns.
-fn abilities(ui: &mut Ui, state: &AppState) {
+fn abilities(ui: &mut Ui, state: &AppState, incoming: &IncomingRequest) {
     const GAP: f32 = 20.0;
     const LEAD: f32 = 26.0;
     let p = &state.palette;
@@ -152,12 +152,17 @@ fn abilities(ui: &mut Ui, state: &AppState) {
         (true, false) => Ok(()),
     };
     let setting = |on: bool| if on { Ok(()) } else { Err("off in Settings") };
+    let sound = match (allowed.sound, incoming.hears_sound) {
+        (false, _) => Err("off in Settings"),
+        (true, false) => Err("not with the older Remu they run"),
+        (true, true) => Ok(()),
+    };
     let rows = [
-        [
+        vec![
             (icons::MONITOR, "See your screen", Ok(())),
             (icons::CURSOR_CLICK, "Use your mouse and keyboard", input),
         ],
-        [
+        vec![
             (
                 icons::CLIPBOARD_TEXT,
                 "Share the clipboard",
@@ -165,6 +170,7 @@ fn abilities(ui: &mut Ui, state: &AppState) {
             ),
             (icons::FILE, "Send files", setting(allowed.files)),
         ],
+        vec![(icons::SPEAKER_HIGH, "Hear this computer", sound)],
     ];
 
     // The right column has the longer words.

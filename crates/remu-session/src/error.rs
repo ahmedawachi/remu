@@ -57,6 +57,16 @@ pub enum SessionError {
     #[error("the video track has no negotiated codec yet; write after the answer is applied")]
     VideoNotNegotiated,
 
+    /// [`crate::PeerSession::write_sound`] was called on a controller, which
+    /// only ever listens.
+    #[error("only the host sends sound; this session's role is controller")]
+    NotSendingSound,
+
+    /// The two desks agreed on no track for sound: the offer had no place for
+    /// it, because the controller is older, or no answer has been made yet.
+    #[error("this session has no sound track")]
+    SoundNotNegotiated,
+
     /// Reading a file to send, or writing a received one, failed.
     #[error("file {path}: {source}")]
     Io {

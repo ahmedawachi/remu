@@ -55,5 +55,8 @@ tempfile = "3"
 # tests/tls_relay.rs: a real relay behind a TLS terminator, with certificates
 # from a throwaway authority. Both on ring, never the aws-lc defaults.
 remu-relay = { path = "../remu-relay" }
+# tests/sound.rs: the codec and the pretend sound cards a session carries a
+# tone between.
+remu-audio = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

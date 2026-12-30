@@ -580,6 +580,14 @@ fn access(ui: &mut Ui, state: &AppState, draft: &mut Settings) {
             &mut draft.allow_clipboard,
         );
         g.switch(
+            "Share this computer's sound",
+            hint(
+                p,
+                "What it plays, such as videos, alerts and calls. Never your microphone.",
+            ),
+            &mut draft.share_sound,
+        );
+        g.switch(
             "Send files",
             hint(
                 p,

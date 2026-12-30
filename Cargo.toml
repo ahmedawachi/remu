@@ -19,6 +19,7 @@ remu-session = { path = "crates/remu-session" }
 remu-autostart = { path = "crates/remu-autostart" }
 remu-win32 = { path = "crates/remu-win32" }
 remu-clipboard = { path = "crates/remu-clipboard" }
+remu-audio = { path = "crates/remu-audio" }
 
 # --- serialization / errors ---
 serde = { version = "1", features = ["derive"] }

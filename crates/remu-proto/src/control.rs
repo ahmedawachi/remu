@@ -95,6 +95,10 @@ pub struct HostPermissions {
     /// displays. Absent from hosts that predate it, which ignored the request.
     #[serde(default = "yes")]
     pub display_switch: bool,
+    /// Whether the controller hears what this computer plays. Absent from
+    /// hosts that predate it, which had no sound to send.
+    #[serde(default)]
+    pub sound: bool,
 }
 
 impl Default for HostPermissions {
@@ -104,8 +108,47 @@ impl Default for HostPermissions {
             files: true,
             clipboard: true,
             display_switch: true,
+            sound: true,
         }
     }
+}
+
+/// Whether the host's sound is on its way to the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SoundState {
+    /// Captured and sent. A host with nothing playing sends nothing, and is
+    /// still on.
+    On,
+    /// The host's user switched it off.
+    Off,
+    /// Allowed, but the host cannot capture it now. It keeps trying, and says
+    /// [`On`](Self::On) when that works.
+    Failed,
+    /// A state from a newer host that this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// Why a host that shares its sound is not sending any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "kebab-case")]
+pub enum SoundError {
+    #[error("the system has not allowed Remu to capture sound")]
+    PermissionDenied,
+    /// Linux without PulseAudio or PipeWire's stand-in for it.
+    #[error("no sound server is running")]
+    NoSoundServer,
+    #[error("there is no sound output device")]
+    NoDevice,
+    #[error("the sound device uses a format Remu cannot read")]
+    UnsupportedFormat,
+    #[error("capturing the sound failed")]
+    CaptureFailed,
+    /// A reason from a newer host that this build does not know.
+    #[error("the sound could not be shared")]
+    #[serde(other)]
+    Other,
 }
 
 /// Why the host did not switch to the display the controller asked for. The
@@ -318,6 +361,17 @@ pub enum ControlMessage {
     Goodbye,
     /// Host to controller, whenever the host's toggles change.
     Permissions(HostPermissions),
+    /// Host to controller: what became of the host's sound. `Permissions` says
+    /// what the host is willing to do; this says whether it is happening. Sent
+    /// once capturing has started or failed, and whenever that changes, and
+    /// only in a session whose offer had a place for sound. Controllers that
+    /// predate it drop it as an unknown kind, and never offered one.
+    Sound {
+        state: SoundState,
+        /// Only with [`SoundState::Failed`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<SoundError>,
+    },
     Stats(SessionStats),
     /// Announces an incoming file. The receiver answers `FileAccept` or `FileRefuse`.
     #[serde(rename_all = "camelCase")]
@@ -578,8 +632,17 @@ mod tests {
             ControlMessage::Permissions(HostPermissions::default()),
             ControlMessage::Permissions(HostPermissions {
                 display_switch: false,
+                sound: false,
                 ..HostPermissions::default()
             }),
+            ControlMessage::Sound {
+                state: SoundState::On,
+                reason: None,
+            },
+            ControlMessage::Sound {
+                state: SoundState::Failed,
+                reason: Some(SoundError::NoDevice),
+            },
             ControlMessage::Stats(SessionStats {
                 fps: 58.5,
                 bitrate_kbps: 4200,
@@ -794,6 +857,64 @@ mod tests {
                 assert!(!p.files);
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_that_predates_sound_is_not_taken_to_share_any() {
+        let json = r#"{"kind":"permissions","input":true,"files":true,"clipboard":true,"displaySwitch":true}"#;
+        match serde_json::from_str::<ControlMessage>(json).unwrap() {
+            ControlMessage::Permissions(p) => assert!(!p.sound),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_sound_message_is_spelled_the_way_the_protocol_document_says() {
+        let wire = |state, reason| {
+            serde_json::to_string(&ControlMessage::Sound { state, reason }).unwrap()
+        };
+        assert_eq!(
+            wire(SoundState::On, None),
+            r#"{"kind":"sound","state":"on"}"#
+        );
+        assert_eq!(
+            wire(SoundState::Off, None),
+            r#"{"kind":"sound","state":"off"}"#
+        );
+        assert_eq!(
+            wire(SoundState::Failed, Some(SoundError::NoSoundServer)),
+            r#"{"kind":"sound","state":"failed","reason":"no-sound-server"}"#
+        );
+    }
+
+    #[test]
+    fn a_sound_state_or_reason_from_a_newer_host_still_decodes() {
+        let json = r#"{"kind":"sound","state":"paused","reason":"device-in-use","since":4}"#;
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(json).unwrap(),
+            ControlMessage::Sound {
+                state: SoundState::Other,
+                reason: Some(SoundError::Other),
+            }
+        );
+    }
+
+    #[test]
+    fn every_reason_for_no_sound_round_trips_and_ends_a_sentence() {
+        for reason in [
+            SoundError::PermissionDenied,
+            SoundError::NoSoundServer,
+            SoundError::NoDevice,
+            SoundError::UnsupportedFormat,
+            SoundError::CaptureFailed,
+            SoundError::Other,
+        ] {
+            let json = serde_json::to_string(&reason).unwrap();
+            assert_eq!(serde_json::from_str::<SoundError>(&json).unwrap(), reason);
+            let text = reason.to_string();
+            assert!(text.starts_with(|c: char| c.is_lowercase()), "{text}");
+            assert!(!text.ends_with('.'), "{text}");
         }
     }
 

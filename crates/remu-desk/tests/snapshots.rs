@@ -23,6 +23,7 @@ use remu_desk::autostart::Autostart;
 use remu_desk::mac_setup::AppLocation;
 use remu_desk::reconnect::Reconnect;
 use remu_desk::runtime::EndedBy;
+use remu_desk::sound::SoundUi;
 use remu_desk::state::{
     Action, AppState, CallingUi, ChatLine, DeskForm, EndedUi, IdStanding, IncomingRequest,
     LinkStatus, RefusedField, RefusedUi, Route, Section, SessionUi, SidePanel, Toast, ToastKind,
@@ -470,6 +471,7 @@ fn asked_by(id: u32, claims: Option<&str>) -> AppState {
         from_alias: claims.map(str::to_owned),
         session_id: SessionId::random(),
         needs_password: false,
+        hears_sound: true,
     });
     state
 }
@@ -517,6 +519,7 @@ fn controlling() -> AppState {
     session.channels_open = true;
     session.pinned = true;
     session.host_os = Some(remu_proto::DeskOs::Windows);
+    session.sound = SoundUi::On;
     session.stats = Some(remu_proto::SessionStats {
         fps: 58.0,
         bitrate_kbps: 4200,
@@ -769,9 +772,34 @@ fn session_menus() {
         ("Keys", "session_keys"),
         ("Fit", "session_view"),
         ("Clipboard", "session_clipboard"),
+        ("Sound", "session_sound"),
     ]
     .map(|(tool, name)| {
         let mut harness = window(SIZE, controlling());
+        harness.get_by_label(tool).click();
+        harness.run_steps(4);
+        harness.snapshot(name);
+        harness.take_snapshot_results()
+    });
+    shots(results);
+}
+
+/// Muted, and with a reason not to hear anything in the first place.
+#[test]
+fn session_that_is_not_heard() {
+    use egui_kittest::kittest::Queryable;
+    let mut muted = controlling();
+    muted.saved.sound_muted = true;
+    muted.saved.sound_volume = 40;
+    let deaf = with_session(controlling(), |s| {
+        s.sound = SoundUi::Failed(remu_proto::SoundError::NoDevice);
+    });
+    let results = [
+        ("Muted", "session_sound_muted", muted),
+        ("Sound", "session_sound_none", deaf),
+    ]
+    .map(|(tool, name, state)| {
+        let mut harness = window(SIZE, state);
         harness.get_by_label(tool).click();
         harness.run_steps(4);
         harness.snapshot(name);
@@ -869,6 +897,7 @@ fn being_controlled() -> AppState {
     session.remote_alias = Some("Site office".to_owned());
     session.channels_open = true;
     session.permissions = state.saved.host_permissions();
+    session.sound = SoundUi::On;
     session.apply_display_list(
         vec![display(1, "Built-in display", true)],
         "display:1".into(),

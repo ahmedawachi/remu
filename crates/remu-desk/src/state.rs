@@ -28,6 +28,7 @@ use crate::hold::Hold;
 use crate::mac_setup::{MacSetup, Permission};
 use crate::reconnect::Reconnect;
 use crate::runtime::{EndedBy, SessionEnd};
+use crate::sound::SoundUi;
 use crate::special_keys;
 use crate::stage_view::ViewMode;
 use crate::theme::Palette;
@@ -309,6 +310,8 @@ pub struct IncomingRequest {
     /// password in without asking, so the prompt can say the peer did not
     /// present one.
     pub needs_password: bool,
+    /// Whether the peer's Remu can play this computer's sound.
+    pub hears_sound: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -663,6 +666,8 @@ pub struct SessionUi {
     pub clipboard: ClipboardUi,
     /// Controller side: nothing sent takes effect there, and why.
     pub input_blocked: Option<InputBlock>,
+    /// Whether the host's computer is heard on the controller's.
+    pub sound: SoundUi,
     /// Controller side: the system the host runs, once it has said. A host
     /// that predates saying so never does.
     pub host_os: Option<DeskOs>,
@@ -709,6 +714,7 @@ impl SessionUi {
             permissions: HostPermissions::default(),
             clipboard: ClipboardUi::default(),
             input_blocked: None,
+            sound: SoundUi::default(),
             host_os: None,
             held_by_person: None,
             view_only: false,
@@ -866,6 +872,7 @@ impl std::fmt::Debug for SessionUi {
             .field("panel", &self.panel)
             .field("stats", &self.stats)
             .field("permissions", &self.permissions)
+            .field("sound", &self.sound)
             .field("host_os", &self.host_os)
             .field("held_by_person", &self.held_by_person)
             .field("view_only", &self.view_only)
@@ -1330,6 +1337,15 @@ pub enum Action {
     /// held ahead of it.
     SetViewOnly(bool),
     SetViewMode(ViewMode),
+    /// How loud the other desk is here. `keep` once the user is done, which is
+    /// when it is written down.
+    SetSound {
+        volume: u8,
+        muted: bool,
+        keep: bool,
+    },
+    /// The desk being controlled: share this computer's sound, or stop.
+    ShareSound(bool),
     PinToolbar(bool),
     /// Something from the Keys menu. See [`crate::special_keys`].
     SendSpecialKey(special_keys::Send),

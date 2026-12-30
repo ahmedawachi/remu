@@ -45,6 +45,9 @@ recording" and allow Remu in the list that opens, then do the same with
 again: macOS only hands screen recording to an app when it next starts. The
 two status pills turn green once each permission is in effect.
 
+The other side also hears what this Mac plays, unless you switch that off.
+That needs no permission of its own, and Remu never uses the microphone.
+
 Clipboard sharing needs no permission to set up. The first time Remu looks at
 something you or the other person copied on this Mac, macOS may ask whether
 Remu may paste from another app: allow it, or it will not reach the other side.

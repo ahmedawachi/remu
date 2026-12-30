@@ -210,6 +210,17 @@ impl Store {
         self.save_settings()
     }
 
+    /// Changes settings that are no secret in the middle of a session. Only the
+    /// file, so that the keychain is not touched and the OS has no reason to
+    /// ask for a password over whatever the user is doing.
+    pub fn update_plain_settings(
+        &mut self,
+        edit: impl FnOnce(&mut Settings),
+    ) -> Result<(), StoreError> {
+        edit(&mut self.settings);
+        self.save_settings_file()
+    }
+
     /// Remembers which ID a relay gave this desk, to ask for it again.
     ///
     /// Only the file: this happens on connecting, which must not touch the

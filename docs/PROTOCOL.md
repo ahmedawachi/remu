@@ -11,8 +11,8 @@ Remu speaks three separate protocols, and it is worth being clear about which is
 | **Control** | peer ↔ peer | WebRTC data channel `remu.ctrl` | JSON |
 | **Bulk** | peer ↔ peer | WebRTC data channel `remu.bulk` | binary |
 
-Media travels as a WebRTC video track, encrypted by DTLS-SRTP, and is never described here because
-neither the relay nor this document ever sees it.
+Media travels as WebRTC tracks, encrypted by DTLS-SRTP: the host's screen as H.264, and its
+[sound](#sound) as Opus. The relay never sees either.
 
 ---
 
@@ -305,6 +305,7 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | `input-held` | host → controller | The person at the host is using it, or has stopped; see [Whose turn it is](#whose-turn-it-is). |
 | `goodbye` | either | This side is ending the session on purpose; see [Ending a session](#ending-a-session). |
 | `permissions` | host → controller | What the host currently allows. |
+| `sound` | host → controller | Whether the host's sound is on its way; see [Sound](#sound). |
 | `stats` | host → controller | fps, bitrate, RTT, dropped frames. |
 | `file-meta` | either | Announces an incoming file. |
 | `file-accept` / `file-refuse` | either | Answer to `file-meta`. |
@@ -583,6 +584,58 @@ two either way. It forces at most one keyframe every 500 ms, holding a request t
 until then, so a peer that asks continuously costs it two keyframes a second and no more. A host also
 asks itself once when the channels open. A host that predates the message drops it as an unknown
 kind, and the controller's requests then go unanswered, as they did before.
+
+### Sound
+
+The controller can hear what the host plays. It is one way: a host never plays anything a controller
+sends, and there is no message with which a controller could ask for sound. Microphones are not
+involved on either side.
+
+The controller's offer carries one more section, after the picture's and in the same BUNDLE group, so
+sound needs no port and no ICE of its own:
+
+```
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+a=rtpmap:111 opus/48000/2
+a=fmtp:111 minptime=10;useinbandfec=1
+a=recvonly
+```
+
+The host answers it with `a=sendonly` whether or not its user shares sound, so that switching it on or
+off in the middle of a session needs no second negotiation. Two versions that differ meet like this:
+
+| Controller | Host | |
+|---|---|---|
+| has the section | older than sound | answers the section with port 0, and the session has no sound |
+| older than sound | knows sound | the offer has no such section, and the answer is what it was before there was sound |
+
+Each packet carries one Opus frame of 20 ms: 960 samples at 48 kHz, two channels, at most 1275 bytes.
+A controller drops anything else, and holds at most 64 packets however fast they come. The timestamp
+counts samples. A host sends nothing while its computer is silent; through such a pause the timestamp
+moves on with the clock and the sequence numbers do not, so a pause is not mistaken for loss, and the
+first packet after one has the marker bit. Lost packets are concealed and never sent again.
+
+`permissions.sound` says whether the host's user shares sound. A host that predates it leaves it out,
+which means no. What became of it is a message of its own, sent when capturing has started or failed
+and again whenever that changes:
+
+```json
+{"kind":"sound","state":"on"}
+{"kind":"sound","state":"off"}
+{"kind":"sound","state":"failed","reason":"no-device"}
+```
+
+| Reason | Meaning |
+|---|---|
+| `permission-denied` | The host's system has not allowed Remu to capture sound. |
+| `no-sound-server` | Linux with neither PulseAudio nor PipeWire's stand-in for it. |
+| `no-device` | The host has no sound output. |
+| `unsupported-format` | Its sound device uses a sample format Remu cannot read. |
+| `capture-failed` | Anything else. |
+
+A host that says `failed` keeps trying, and says `on` when a device comes back. A state or a reason
+this build does not know decodes as a generic one. Muting and the volume are the controller's own
+business and are not sent.
 
 ---
 

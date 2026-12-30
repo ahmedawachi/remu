@@ -46,6 +46,9 @@ stays inside one process, in one language, with no serialization boundary anywhe
                                └────────────────┘
 ```
 
+`remu-audio`, `remu-clipboard` and `remu-autostart` are left out of the picture because they touch none of
+it: they depend on no crate here, and only the app depends on them.
+
 Three constraints keep this graph honest:
 
 **`remu-proto` depends on nothing.** No async runtime, no platform crates, no I/O. It is the one
@@ -136,6 +139,40 @@ is down there.
 The host decides at `challenge` time whether it will require a password, before the controller
 spends anything on ICE gathering. A busy host declines there too.
 
+## Sound beside the picture
+
+Sound is a second WebRTC track on the same connection, and not messages on a data channel: both channels
+are ordered and reliable, so one lost datagram would hold back all the sound behind it. The controller
+always offers a place for the track and the host always answers it, whatever its setting says, so the
+switch works in the middle of a session without a second negotiation.
+
+It lives in `remu-audio`, which knows nothing of sessions or sockets, and has one thread on each side
+between a callback of the operating system's that may never wait and a network that keeps nobody's time:
+
+```
+host         system mix ─callback→ ring → resample, 20 ms packets, silence left out, Opus → reactor
+controller   reactor → jitter buffer → Opus → resample → ring ─callback→ default output device
+```
+
+Three decisions shape it:
+
+- **The device's clock is the only clock.** The player keeps the device a few milliseconds ahead and
+  decodes when it runs low. Two sound cards never run at quite the same speed, so it also plays up to half
+  a percent faster or slower to hold the delay where the network needs it. Nobody hears that; everybody
+  hears a buffer that runs dry every few minutes.
+- **Silence costs nothing.** A quiet host sends no packets, and a controller with nothing to play closes
+  its output device, which would otherwise keep the computer awake and wireless headphones to itself.
+- **Failing is quiet.** A missing, unplugged or replaced device is silence, one sentence where the user
+  looks for sound, and another try every few seconds. No sound problem ends a session or slows the picture.
+
+Received packets skip the engine's event queue, which waits for slow disks and sheds when it is full: a
+tap in the session hands them to the player straight from the socket.
+
+`cpal`, the usual crate for this, is used on Windows only. On Linux it needs ALSA's headers. On macOS it
+names Core Audio functions that came with 14.2, and a program that names them does not start on 13.1,
+which Remu supports; there the default-output audio unit is used directly, and follows the user from
+speakers to headphones by itself.
+
 ## What runs where
 
 | | Host | Controller |
@@ -143,10 +180,13 @@ spends anything on ICE gathering. A busy host declines there too.
 | Screen capture | ✅ `remu-capture` | |
 | H.264 encode | ✅ `remu-codec` | |
 | H.264 decode | | ✅ `remu-codec` |
+| Sound capture, Opus encode | ✅ `remu-audio` | |
+| Opus decode, playing | | ✅ `remu-audio` |
 | Input injection | ✅ `remu-input` | |
 | Input capture | | ✅ egui event loop |
 | Start at sign-in | ✅ `remu-autostart` | |
 | Video track | sends | receives |
+| Sound track | sends, when its user shares it | receives |
 | Control channel | both | both |
 
 A single running app can be either, and can be a host to one peer while it is a controller of
@@ -155,9 +195,9 @@ another — the roles are per-session, not per-install.
 ## Threading
 
 The GUI runs on the main thread; egui redraws on demand and continuously while a session is live.
-The capture-encode loop runs on its own thread so a slow encode never stalls a frame of UI. The
-tokio runtime owns the WebSocket and all WebRTC I/O. These three talk over channels, never over
-shared locks on the frame path — a decoded frame is moved, not shared.
+The capture-encode loop runs on its own thread so a slow encode never stalls a frame of UI, and so do
+capturing and playing sound. The tokio runtime owns the WebSocket and all WebRTC I/O. These talk over
+channels, never over shared locks on the frame path — a decoded frame is moved, not shared.
 
 A hosted session has two more. One applies the controller's input, in order, and asks four times a
 second at most where the shared display is, so that a monitor moved mid-session is still where the

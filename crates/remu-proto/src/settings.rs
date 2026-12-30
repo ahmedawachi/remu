@@ -121,6 +121,13 @@ pub struct Settings {
     /// this desk's displays. Off, it sees only the display the session
     /// started on.
     pub allow_display_switch: bool,
+    /// Whether a connected controller hears what this computer plays.
+    pub share_sound: bool,
+    /// How loud the other desk's sound is played here, in percent. Whole
+    /// numbers, so that settings can still be compared exactly.
+    pub sound_volume: u8,
+    /// The other desk's sound is muted here.
+    pub sound_muted: bool,
     pub turn: TurnConfig,
     pub quality: Quality,
     pub theme: Theme,
@@ -160,6 +167,9 @@ impl Default for Settings {
             allow_files: true,
             allow_clipboard: true,
             allow_display_switch: true,
+            share_sound: true,
+            sound_volume: 100,
+            sound_muted: false,
             turn: TurnConfig::default(),
             quality: Quality::default(),
             theme: Theme::default(),
@@ -217,6 +227,7 @@ impl Settings {
             files: self.allow_files,
             clipboard: self.allow_clipboard,
             display_switch: self.allow_display_switch,
+            sound: self.share_sound,
         }
     }
 }
@@ -302,6 +313,8 @@ mod tests {
         assert!(s.pauses_for_local_input(), "on without having been asked");
         assert!(s.allow_display_switch);
         assert!(s.match_shortcuts);
+        assert!(s.share_sound, "sound is shared unless it is switched off");
+        assert_eq!((s.sound_volume, s.sound_muted), (100, false));
         assert_eq!(s.accept_policy, AcceptPolicy::Prompt);
         assert!(
             s.mac_setup_auto_open,
@@ -493,6 +506,13 @@ mod tests {
             ..Settings::default()
         };
         assert!(!s.host_permissions().display_switch);
+        assert!(s.host_permissions().sound);
+
+        let s = Settings {
+            share_sound: false,
+            ..Settings::default()
+        };
+        assert!(!s.host_permissions().sound);
     }
 
     #[test]

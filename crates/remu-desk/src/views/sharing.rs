@@ -11,7 +11,7 @@ use crate::state::{Action, AppState, SessionUi, SidePanel};
 use crate::theme::Face;
 use crate::views::session::{end_session, stage_in, PANEL_WIDTH};
 use crate::views::session_toolbar::display_name;
-use crate::views::{centred, session_panels};
+use crate::views::{centred, session_panels, session_sound};
 
 /// The height of what stays along the top while a panel takes the room.
 const STRIP: f32 = 64.0;
@@ -40,6 +40,7 @@ pub(super) fn show(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut
             for line in facts(session, blocked(state), yours_first(state)) {
                 text(ui, Face::Body, p.text_2, line);
             }
+            session_sound::share_switch(ui, p, session, out);
             ui.add_space(20.0);
             let (chat, files) = panel_labels(session);
             let buttons = button_row(ui, p, panel_buttons(&chat, &files));
@@ -175,6 +176,7 @@ fn whole(ui: &mut Ui, state: &AppState, session: &SessionUi, area: Rect, out: &m
                 }
             });
         }
+        session_sound::share_switch(ui, p, session, out);
         ui.add_space(24.0);
 
         let (chat, files) = panel_labels(session);
@@ -214,6 +216,7 @@ fn facts(session: &SessionUi, no_input_yet: bool, yours_first: bool) -> Vec<Stri
     std::iter::once(first)
         .chain((controls && yours_first).then(|| yours.to_owned()))
         .chain([second.to_owned()])
+        .chain(session_sound::fact(session))
         .collect()
 }
 

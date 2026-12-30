@@ -15,6 +15,7 @@ pub mod mac_setup;
 pub mod rail;
 pub mod session;
 mod session_panels;
+mod session_sound;
 mod session_toolbar;
 pub mod settings;
 pub mod sharing;
@@ -339,6 +340,7 @@ pub(crate) mod test_support {
                 from_alias: Some("Ahmed's Mac".into()),
                 session_id: SessionId::random(),
                 needs_password: true,
+                hears_sound: true,
             }),
             session: Some(session),
             connect_id: "987 654 321".into(),
