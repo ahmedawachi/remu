@@ -468,6 +468,29 @@ fn autostart(g: &mut Group<'_>, state: &AppState, out: &mut Vec<Action>) {
     });
 }
 
+const LOCAL_FIRST: &str = "Pause remote control while I use this computer";
+
+/// Shown off and greyed out where the system never says when it is being used:
+/// a switch that is on and does nothing would be worse than none.
+fn local_first(g: &mut Group<'_>, state: &AppState, setting: &mut bool) {
+    let p = g.p;
+    let about = match state.local_input_unseen {
+        Some(why) => Some((format!("Not possible here. {why}"), p.text_2)),
+        None => hint(
+            p,
+            "They lose the mouse and keyboard when you touch them, and get them back a second after \
+             you stop.",
+        ),
+    };
+    g.row(LOCAL_FIRST, about, 40.0, |ui| {
+        if state.local_input_unseen.is_some() {
+            switch(ui, p, LOCAL_FIRST, &mut false, false);
+        } else {
+            switch(ui, p, LOCAL_FIRST, setting, true);
+        }
+    });
+}
+
 fn access(ui: &mut Ui, state: &AppState, draft: &mut Settings) {
     let p = &state.palette;
     group(ui, p, "When someone asks to connect", |g| {
@@ -531,6 +554,7 @@ fn access(ui: &mut Ui, state: &AppState, draft: &mut Settings) {
     }
     group(ui, p, "What they can do", |g| {
         g.switch("Use the mouse and keyboard", None, &mut draft.allow_input);
+        local_first(g, state, &mut draft.local_input_first);
         g.switch(
             "Share the clipboard",
             hint(p, "Text only, both ways."),

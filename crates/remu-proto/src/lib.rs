@@ -29,7 +29,8 @@ pub mod signaling;
 pub use bulk::{decode_chunk, encode_chunk, BulkChunk, BULK_CHUNK_BYTES};
 pub use control::{
     sanitize_filename, ControlMessage, DeskOs, DisplayInfo, DisplaySwitchError, HostPermissions,
-    SessionStats, TransferError, BULK_CHANNEL, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
+    InputBlock, InputDevice, SessionStats, TransferError, BULK_CHANNEL, CONTROL_CHANNEL,
+    MAX_CONTROL_MESSAGE_BYTES,
 };
 pub use identity::{
     register_message, relay_audience, DeskKey, DeskSecret, IdentityError, RegisterNonce, Sig,

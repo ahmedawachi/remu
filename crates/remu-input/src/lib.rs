@@ -21,10 +21,19 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 
+#[cfg(any(target_os = "windows", test))]
+mod desk_units;
+pub mod gate;
 pub mod keymap;
 pub mod permissions;
+pub mod priority;
+pub mod watch;
+#[cfg(target_os = "linux")]
+mod x11;
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse};
+#[cfg(not(target_os = "windows"))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Keyboard, Mouse};
 use remu_proto::{InputEvent, KeyCode, MouseButton};
 
 /// Longest [`InputEvent::Text`] payload accepted in one event.
@@ -41,6 +50,8 @@ pub enum InputError {
     Backend(#[from] enigo::NewConError),
     #[error("the desktop input system rejected the event: {0}")]
     Inject(#[from] enigo::InputError),
+    #[error("the pointer could not be moved: {0}")]
+    Move(std::io::Error),
     #[error("{0:?} cannot be injected on this platform")]
     UnsupportedKey(KeyCode),
     #[error("text event of {0} bytes is over the host limit")]
@@ -55,9 +66,7 @@ pub enum InputError {
 /// `origin_x`/`origin_y` place the rectangle in the desktop's global coordinate
 /// space, so a session sharing a monitor to the left of the primary one — a
 /// negative origin — lands its clicks on that monitor rather than on the
-/// primary. That only works where the backend addresses the whole desktop:
-/// macOS does, while on Windows absolute moves are scaled to the primary
-/// monitor and cannot reach another.
+/// primary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScreenGeometry {
     pub width: u32,
@@ -191,6 +200,8 @@ impl Held {
 pub struct InputInjector {
     enigo: Enigo,
     held: Held,
+    /// Where the peer last put the pointer.
+    pointed: Option<(f32, f32)>,
 }
 
 impl InputInjector {
@@ -217,6 +228,7 @@ impl InputInjector {
         Ok(Self {
             enigo: Enigo::new(&settings)?,
             held: Held::default(),
+            pointed: None,
         })
     }
 
@@ -269,6 +281,7 @@ impl InputInjector {
                 Ok(())
             }
             InputEvent::Wheel { dx, dy } => {
+                self.return_to(screen)?;
                 // Protocol and enigo agree on sign: positive is down and right.
                 let dy = dy.round() as i32;
                 let dx = dx.round() as i32;
@@ -340,11 +353,64 @@ impl InputInjector {
         self.held.len()
     }
 
+    /// Where the pointer is, in the units of [`ScreenGeometry`].
+    ///
+    /// # Errors
+    ///
+    /// [`InputError::Inject`] when the OS does not say.
+    pub fn pointer(&self) -> Result<(i32, i32), InputError> {
+        Ok(self.enigo.location()?)
+    }
+
     fn move_to(&mut self, x: f32, y: f32, screen: ScreenGeometry) -> Result<(), InputError> {
-        let (px, py) = absolute_position(x, y, screen);
-        self.enigo.move_mouse(px, py, Coordinate::Abs)?;
+        self.pointed = Some((x, y));
+        self.place(absolute_position(x, y, screen))
+    }
+
+    /// Puts the pointer back where the peer has it before something that acts
+    /// on whatever is under it and does not say where that is.
+    ///
+    /// A wheel turn carries no position. The pointer can have moved since the
+    /// peer last placed it — the person here used the mouse, or the session
+    /// went over to another display — and the turn would scroll a window the
+    /// peer is not looking at.
+    fn return_to(&mut self, screen: ScreenGeometry) -> Result<(), InputError> {
+        let (x, y) = self.pointed.unwrap_or((0.5, 0.5));
+        let at = absolute_position(x, y, screen);
+        match self.pointer() {
+            Ok(now) if near(now, at) => Ok(()),
+            // Unknown counts as elsewhere: a move to where it already is
+            // changes nothing.
+            _ => self.move_to(x, y, screen),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn place(&mut self, at: (i32, i32)) -> Result<(), InputError> {
+        let desk = remu_win32::virtual_desk().ok_or(enigo::InputError::Simulate(
+            "Windows does not say how large the desktop is",
+        ))?;
+        let desk = ScreenGeometry {
+            width: desk.width,
+            height: desk.height,
+            origin_x: desk.x,
+            origin_y: desk.y,
+        };
+        remu_win32::place_pointer(desk_units::units(at, desk), enigo::EVENT_MARKER as usize)
+            .map_err(InputError::Move)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn place(&mut self, at: (i32, i32)) -> Result<(), InputError> {
+        self.enigo.move_mouse(at.0, at.1, Coordinate::Abs)?;
         Ok(())
     }
+}
+
+/// Whether two places are the same one, give or take the rounding between the
+/// units a pointer is set in and the ones it is read back in.
+fn near(a: (i32, i32), b: (i32, i32)) -> bool {
+    a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2
 }
 
 /// Rejects a text payload the host should not type.
@@ -368,9 +434,26 @@ fn to_enigo_button(button: MouseButton) -> Button {
     }
 }
 
+/// Every monitor of an X11 desktop, the primary first, in the units input is
+/// placed in.
+///
+/// `None` everywhere else, Wayland included: there the capture side says where
+/// each display is, or nobody does. X11 is the odd one because its screens are
+/// captured through the desktop portal, which hands over a picture and not
+/// where it is from.
+pub fn x11_monitors() -> Option<Vec<ScreenGeometry>> {
+    #[cfg(target_os = "linux")]
+    {
+        x11::monitors()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// The primary display's size in the units input is injected in: points on
-/// macOS, the primary monitor's physical pixels on Windows, and the first
-/// screen mode's pixels on X11.
+/// macOS, and the primary monitor's physical pixels on Windows and X11.
 ///
 /// This is the *input* backend's view of the display, and it is what
 /// [`InputInjector::inject`] wants. The capture backend's frame size is not a
@@ -386,6 +469,11 @@ pub fn primary_geometry() -> Result<ScreenGeometry, InputError> {
     // Without this the size below is the DPI-scaled one on Windows, which is
     // exactly the mismatch that misplaces every injected click.
     enable_high_dpi_awareness();
+    // Enigo answers with the first mode X11 lists, in use or not, and never
+    // says where the monitor is.
+    if let Some(primary) = x11_monitors().and_then(|all| all.first().copied()) {
+        return Ok(primary);
+    }
     let settings = enigo::Settings {
         open_prompt_to_get_permissions: false,
         // Nothing was pressed through this short-lived connection, and it must
@@ -564,6 +652,15 @@ mod tests {
         held.press_key(enigo::Key::LShift);
         held.release_key(enigo::Key::RShift);
         assert_eq!(held.len(), 1);
+    }
+
+    #[test]
+    fn a_pointer_a_rounding_away_is_where_it_was_left_and_one_on_another_screen_is_not() {
+        assert!(near((960, 540), (960, 540)));
+        assert!(near((959, 541), (960, 540)));
+        assert!(!near((960, 543), (960, 540)));
+        assert!(!near((-960, 540), (960, 540)));
+        assert!(!near((i32::MIN, 0), (i32::MAX, 0)));
     }
 
     #[test]

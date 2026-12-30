@@ -52,6 +52,27 @@ pub struct DisplayInfo {
     /// and never offered another, so an absent field means yes.
     #[serde(default = "yes")]
     pub accepts_input: bool,
+    /// Why not, when it does not accept input. A host from before the field
+    /// says nothing, and so does one that does accept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_block: Option<InputBlock>,
+}
+
+/// Why a display can be watched and not controlled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputBlock {
+    /// The host's system does not say where on its desktop the display is, so
+    /// there is nowhere to put a click meant for it.
+    PlaceUnknown,
+    /// More than one of the host's screens could be the one shown, and its
+    /// system does not say which it is.
+    TwoAlike,
+    /// What is shown is a window, or part of a screen, and not a whole one.
+    NotAScreen,
+    /// A reason from a newer host that this build does not know.
+    #[serde(other)]
+    Other,
 }
 
 fn yes() -> bool {
@@ -135,6 +156,17 @@ impl DeskOs {
             _ => DeskOs::Other,
         }
     }
+}
+
+/// What the person at the host is using.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputDevice {
+    Mouse,
+    Keyboard,
+    /// Something a newer host tells apart and this build does not.
+    #[serde(other)]
+    Other,
 }
 
 /// Periodic link telemetry, host to controller, for the session status line.
@@ -247,6 +279,16 @@ pub enum ControlMessage {
     LockScreen,
     /// Host to controller: the lock asked for did not happen.
     LockScreenFailed,
+    /// Host to controller: the person at the host is using its mouse or
+    /// keyboard, `by` which, so the controller's input is being dropped until
+    /// they stop. Without `by` they have stopped, and it counts again.
+    ///
+    /// Only so that the controller can say so: the host enforces it either
+    /// way, and a controller that predates it drops it as an unknown kind.
+    InputHeld {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<InputDevice>,
+    },
     /// Either direction: the user on this side ended the session. What tells
     /// a deliberate end from a desk that dropped off the network, for which
     /// the relay sends the same `bye`.
@@ -429,6 +471,7 @@ mod tests {
                         height: 2234,
                         primary: true,
                         accepts_input: true,
+                        input_block: None,
                     },
                     DisplayInfo {
                         id: "display:2".into(),
@@ -437,6 +480,7 @@ mod tests {
                         height: 2160,
                         primary: false,
                         accepts_input: false,
+                        input_block: Some(InputBlock::TwoAlike),
                     },
                 ],
                 active: "display:1".into(),
@@ -455,6 +499,10 @@ mod tests {
             },
             ControlMessage::LockScreen,
             ControlMessage::LockScreenFailed,
+            ControlMessage::InputHeld {
+                by: Some(InputDevice::Mouse),
+            },
+            ControlMessage::InputHeld { by: None },
             ControlMessage::Goodbye,
             ControlMessage::Permissions(HostPermissions::default()),
             ControlMessage::Permissions(HostPermissions {
@@ -609,6 +657,58 @@ mod tests {
             ControlMessage::DisplayList { displays, .. } => assert!(displays[0].accepts_input),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn input_held_says_by_what_and_nothing_once_it_is_over() {
+        let read = |json: &str| serde_json::from_str::<ControlMessage>(json).unwrap();
+        for (json, by) in [
+            (
+                r#"{"kind":"input-held","by":"mouse"}"#,
+                Some(InputDevice::Mouse),
+            ),
+            (
+                r#"{"kind":"input-held","by":"keyboard"}"#,
+                Some(InputDevice::Keyboard),
+            ),
+            (r#"{"kind":"input-held"}"#, None),
+        ] {
+            let message = ControlMessage::InputHeld { by };
+            assert_eq!(read(json), message);
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+        }
+        assert_eq!(
+            read(r#"{"kind":"input-held","by":"pen","pressure":3}"#),
+            ControlMessage::InputHeld {
+                by: Some(InputDevice::Other)
+            },
+            "held, whatever by"
+        );
+    }
+
+    #[test]
+    fn a_reason_a_display_takes_no_input_is_optional_and_a_new_one_is_not_an_error() {
+        let json = |block: &str| {
+            format!(
+                r#"{{"id":"display:2","name":"","width":0,"height":0,"acceptsInput":false{block}}}"#
+            )
+        };
+        let read = |block: &str| serde_json::from_str::<DisplayInfo>(&json(block)).unwrap();
+        assert_eq!(read("").input_block, None);
+        assert_eq!(
+            read(r#","inputBlock":"place-unknown""#).input_block,
+            Some(InputBlock::PlaceUnknown)
+        );
+        assert_eq!(
+            read(r#","inputBlock":"behind-a-curtain""#).input_block,
+            Some(InputBlock::Other)
+        );
+        // A display that takes input says nothing about it, as before.
+        let mut plain = read("");
+        plain.accepts_input = true;
+        assert!(!serde_json::to_string(&plain)
+            .unwrap()
+            .contains("inputBlock"));
     }
 
     #[test]

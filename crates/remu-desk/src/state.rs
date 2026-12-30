@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 
 use remu_input::permissions::PermissionState;
 use remu_proto::{
-    ConnectionRecord, DeskOs, DisplayInfo, HostPermissions, IdStatus, InputEvent, PeerId,
-    RejectReason, SessionId, SessionStats, Settings, TransferError,
+    ConnectionRecord, DeskOs, DisplayInfo, HostPermissions, IdStatus, InputDevice, InputEvent,
+    PeerId, RejectReason, SessionId, SessionStats, Settings, TransferError,
 };
 use uuid::Uuid;
 
 use crate::autostart::Autostart;
+use crate::hold::Hold;
 use crate::mac_setup::{MacSetup, Permission};
 use crate::reconnect::Reconnect;
 use crate::runtime::{EndedBy, SessionEnd};
@@ -547,6 +548,9 @@ pub struct SessionUi {
     /// Controller side: the system the host runs, once it has said. A host
     /// that predates saying so never does.
     pub host_os: Option<DeskOs>,
+    /// Controller side: what the person at the host is using. They go first,
+    /// so nothing pressed here counts there until they stop.
+    pub held_by_person: Option<InputDevice>,
     /// Controller side: this user is only watching, so nothing they press or
     /// type is sent.
     pub view_only: bool,
@@ -586,6 +590,7 @@ impl SessionUi {
             stats: None,
             permissions: HostPermissions::default(),
             host_os: None,
+            held_by_person: None,
             view_only: false,
             view_mode: ViewMode::default(),
             channels_open: false,
@@ -685,28 +690,31 @@ impl SessionUi {
         None
     }
 
-    /// Whether the controller's input should go to the host now: this user is
-    /// not only watching, the host allows it, no switch is under way — a click would land on whichever
-    /// screen won the race — and the display shown can take it.
+    /// Whether the controller's input should go to the host now.
     pub fn input_reaches_host(&self) -> bool {
-        !self.view_only
-            && self.permissions.input
-            && self.pending_display.is_none()
-            && self.active_display_info().is_none_or(|d| d.accepts_input)
+        Hold::of(self).is_none()
+    }
+
+    /// Whether `event` is to be sent now.
+    ///
+    /// Everything while input reaches the host, and a release of everything
+    /// whatever happens: it clears a key that was already held when that
+    /// changed. While the person there has the mouse a single release goes too.
+    /// The host does nothing with it, but it follows what is down over here, to
+    /// know which half of a shortcut to ignore once they stop.
+    pub fn sends(&self, event: &InputEvent) -> bool {
+        let lifts_one = matches!(event, InputEvent::KeyUp { .. } | InputEvent::MouseUp { .. });
+        match Hold::of(self) {
+            None => true,
+            Some(Hold::PersonThere(_)) if lifts_one => true,
+            Some(_) => matches!(event, InputEvent::ReleaseAll),
+        }
     }
 
     /// Why [`input_reaches_host`](Self::input_reaches_host) is false, for the
     /// controls that need it.
     pub fn why_no_input(&self) -> &'static str {
-        if self.view_only {
-            "View only is on"
-        } else if !self.permissions.input {
-            "The other desk does not allow keyboard and mouse"
-        } else if self.pending_display.is_some() {
-            "Waiting for the other desk to switch displays"
-        } else {
-            "The other desk cannot take input on this display"
-        }
+        Hold::of(self).map_or("", Hold::sentence)
     }
 
     /// Offers waiting on this desk's user.
@@ -736,6 +744,7 @@ impl std::fmt::Debug for SessionUi {
             .field("stats", &self.stats)
             .field("permissions", &self.permissions)
             .field("host_os", &self.host_os)
+            .field("held_by_person", &self.held_by_person)
             .field("view_only", &self.view_only)
             .field("view_mode", &self.view_mode)
             .field("channels_open", &self.channels_open)
@@ -876,6 +885,9 @@ pub struct AppState {
     pub mac_setup: MacSetup,
     /// Whether the system starts Remu at sign-in, as last read from it.
     pub autostart: Autostart,
+    /// Why this computer cannot tell when its own mouse and keyboard are being
+    /// used, in words, on a system that never says. `None` where it can.
+    pub local_input_unseen: Option<&'static str>,
     /// False means secrets fell back to a `0600` file, which the status bar
     /// says out loud rather than downgrading silently.
     pub secret_backend_is_keychain: bool,
@@ -912,6 +924,7 @@ impl Default for AppState {
             permissions: PermissionsUi::default(),
             mac_setup: MacSetup::default(),
             autostart: Autostart::default(),
+            local_input_unseen: None,
             secret_backend_is_keychain: false,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             platform: std::env::consts::OS.to_owned(),
@@ -1682,6 +1695,7 @@ mod tests {
             height: 1080,
             primary: n == 1,
             accepts_input,
+            input_block: None,
         }
     }
 
@@ -1786,6 +1800,39 @@ mod tests {
         session.apply_display_list(vec![screen(1, true), screen(2, false)], "display:1".into());
         session.permissions.input = false;
         assert!(!session.input_reaches_host(), "the host turned input off");
+    }
+
+    #[test]
+    fn while_the_person_there_has_the_mouse_only_releases_are_sent() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        let moved = InputEvent::MouseMove { x: 0.5, y: 0.5 };
+        let press = InputEvent::MouseDown {
+            button: remu_proto::MouseButton::Left,
+            x: 0.5,
+            y: 0.5,
+        };
+        let lift = InputEvent::MouseUp {
+            button: remu_proto::MouseButton::Left,
+            x: 0.5,
+            y: 0.5,
+        };
+        let sent = |session: &SessionUi| {
+            [&moved, &press, &lift, &InputEvent::ReleaseAll].map(|event| session.sends(event))
+        };
+        assert_eq!(sent(&session), [true; 4]);
+
+        session.held_by_person = Some(InputDevice::Mouse);
+        assert!(!session.input_reaches_host());
+        assert_eq!(
+            session.why_no_input(),
+            "The person there is using the mouse"
+        );
+        assert_eq!(sent(&session), [false, false, true, true]);
+
+        // Anything else that stops input stops a single release as well: it
+        // says where the pointer is, which may be on another screen by now.
+        session.view_only = true;
+        assert_eq!(sent(&session), [false, false, false, true]);
     }
 
     #[test]

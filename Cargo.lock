@@ -4263,7 +4263,9 @@ dependencies = [
 name = "remu-capture"
 version = "0.3.0"
 dependencies = [
+ "core-graphics 0.25.0",
  "remu-proto",
+ "remu-win32",
  "scap",
  "serde_json",
  "sysinfo",
@@ -4321,11 +4323,15 @@ dependencies = [
 name = "remu-input"
 version = "0.3.0"
 dependencies = [
+ "core-foundation 0.10.1",
  "core-graphics 0.25.0",
  "enigo",
+ "objc2-core-graphics",
  "remu-proto",
+ "remu-win32",
  "thiserror 2.0.20",
  "tracing",
+ "x11rb",
 ]
 
 [[package]]
@@ -4400,6 +4406,13 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "webrtc",
+]
+
+[[package]]
+name = "remu-win32"
+version = "0.3.0"
+dependencies = [
+ "windows 0.61.3",
 ]
 
 [[package]]

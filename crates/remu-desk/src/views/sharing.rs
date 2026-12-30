@@ -37,7 +37,7 @@ pub(super) fn show(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut
         strip(ui, state, session, top, out);
         let (rest, side) = below.split_left_right_at_x(below.right() - PANEL_WIDTH);
         centred(ui, Id::new("remu-sharing-rest"), rest, 520.0, |ui| {
-            for line in facts(session, blocked(state)) {
+            for line in facts(session, blocked(state), yours_first(state)) {
                 text(ui, Face::Body, p.text_2, line);
             }
             ui.add_space(20.0);
@@ -52,6 +52,11 @@ pub(super) fn show(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut
 /// Whether macOS keeps the other desk's mouse and keyboard out for now.
 fn blocked(state: &AppState) -> bool {
     state.platform == "macos" && needs_granting(state.permissions.accessibility)
+}
+
+/// Whether theirs waits while this computer's own mouse and keyboard are used.
+fn yours_first(state: &AppState) -> bool {
+    state.saved.pauses_for_local_input() && state.local_input_unseen.is_none()
 }
 
 /// What a desk that is not saved calls itself, said as the claim it is.
@@ -149,7 +154,7 @@ fn whole(ui: &mut Ui, state: &AppState, session: &SessionUi, area: Rect, out: &m
         }
         ui.add_space(8.0);
         let blocked = blocked(state);
-        for line in facts(session, blocked) {
+        for line in facts(session, blocked, yours_first(state)) {
             text(ui, Face::Body, p.text_2, line);
         }
         if blocked && session.permissions.input {
@@ -184,13 +189,14 @@ fn whole(ui: &mut Ui, state: &AppState, session: &SessionUi, area: Rect, out: &m
 }
 
 /// What the other desk can do right now, in sentences.
-fn facts(session: &SessionUi, no_input_yet: bool) -> [String; 2] {
+fn facts(session: &SessionUi, no_input_yet: bool, yours_first: bool) -> Vec<String> {
     let allowed = session.permissions;
     let shown = session.active_display_info().map_or_else(
         || "this screen".to_owned(),
         |d| display_name(&session.displays, d),
     );
-    let mut first = if allowed.input && !no_input_yet {
+    let controls = allowed.input && !no_input_yet;
+    let mut first = if controls {
         format!("They can see {shown} and use the mouse and keyboard.")
     } else {
         format!("They can only see {shown}.")
@@ -204,7 +210,11 @@ fn facts(session: &SessionUi, no_input_yet: bool) -> [String; 2] {
         (false, true) => "They can send files. The clipboard is not shared.",
         (false, false) => "The clipboard is not shared, and they cannot send files.",
     };
-    [first, second.to_owned()]
+    let yours = "While you use this computer yourself, they have to wait.";
+    std::iter::once(first)
+        .chain((controls && yours_first).then(|| yours.to_owned()))
+        .chain([second.to_owned()])
+        .collect()
 }
 
 #[cfg(test)]
@@ -245,15 +255,26 @@ mod tests {
     fn what_they_can_do_follows_the_settings_and_what_macos_allows() {
         let mut session = SessionUi::new(peer(555_666_777), false);
         assert_eq!(
-            facts(&session, false)[0],
+            facts(&session, false, false)[0],
             "They can see this screen and use the mouse and keyboard."
         );
-        assert_eq!(facts(&session, true)[0], "They can only see this screen.");
+        let waits = |said: &[String]| said.iter().any(|line| line.contains("have to wait"));
+        assert!(waits(&facts(&session, false, true)));
+        assert!(!waits(&facts(&session, false, false)));
+        assert!(
+            !waits(&facts(&session, true, true)),
+            "nothing of theirs to wait"
+        );
+        assert_eq!(
+            facts(&session, true, true)[0],
+            "They can only see this screen."
+        );
         session.permissions.input = false;
         session.permissions.files = false;
-        let said = facts(&session, false);
+        let said = facts(&session, false, true);
         assert_eq!(said[0], "They can only see this screen.");
         assert!(said[1].contains("cannot send files"), "{said:?}");
+        assert_eq!(said.len(), 2, "{said:?}");
     }
 
     #[test]

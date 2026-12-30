@@ -296,6 +296,7 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | `desk-info` | either | What this desk runs; see [What a desk says about itself](#what-a-desk-says-about-itself). |
 | `lock-screen` | controller → host | Lock the host's screen. |
 | `lock-screen-failed` | host → controller | The lock asked for did not happen. |
+| `input-held` | host → controller | The person at the host is using it, or has stopped; see [Whose turn it is](#whose-turn-it-is). |
 | `goodbye` | either | This side is ending the session on purpose; see [Ending a session](#ending-a-session). |
 | `permissions` | host → controller | What the host currently allows. |
 | `stats` | host → controller | fps, bitrate, RTT, dropped frames. |
@@ -356,6 +357,36 @@ A host that never sends `desk-info` predates all of this and drops `lock-screen`
 controller must not offer it there. Adding the kinds needed no version bump; see
 [Versioning](#8-versioning).
 
+### Whose turn it is
+
+The person at the host comes first. While they use its mouse or keyboard, the host drops the
+controller's `input`, and tells it so:
+
+```json
+{"kind":"input-held","by":"mouse"}
+{"kind":"input-held"}
+```
+
+`by` is `mouse` or `keyboard`; a value the receiver does not know still means held. Without `by` the
+person has stopped, and input counts again. The host sends it on every change, and once more when the
+channels open if it is held then, since the person has often just pressed Accept.
+
+What the host does about it does not depend on the controller, or on it knowing the message:
+
+- When the person starts, the host releases every key and button the controller holds there. Events
+  that arrive from then on are dropped, not queued.
+- It takes 8 pixels of movement within 400 ms, a click, a turn of the wheel or a key to start, so a
+  knock on the desk does not. It ends one second after the last of them, or ten while a mouse button
+  is still down. Only the hardware counts, never what the host injects.
+- Afterwards a `key-up` or `mouse-up` for something that is not down is dropped, so a drag that was
+  under way is over and not half pressed. A `key-down` that says it comes with a modifier the
+  controller has not pressed again is dropped as well: half of Ctrl+W is a `w`.
+
+So a controller goes on sending `key-up` and `mouse-up` while its input is held, and need not send
+anything else. A controller that predates `input-held` drops it and its input is held all the same; a
+host that predates it never sends it. The host's user can switch this off, and a host on Wayland cannot
+do it: Wayland tells no application when the hardware is used.
+
 ### Ending a session
 
 A relay `bye` does not say why. The relay sends the same one when a desk hangs up and when its
@@ -409,6 +440,18 @@ and `acceptsInput`: whether the host can place input on that display while it is
 that does not accept input can be watched and not controlled; a controller holds its input back
 there rather than have it land on another screen. Hosts that predate the field only ever shared
 their primary display, so an absent field means yes.
+
+A display that does not accept input also carries `inputBlock`, the reason, for the controller to
+show:
+
+| `inputBlock` | Meaning |
+|---|---|
+| `place-unknown` | The host's system does not say where on its desktop the display is. |
+| `two-alike` | More than one of the host's screens could be the one shown. The Linux portal hands over a picture and not which screen it is of, so an X11 host goes by its size. |
+| `not-a-screen` | It is a window, or part of a screen. |
+
+A reason this build does not know decodes as a generic one. A host before 0.4 sends none, and one of
+those on Windows cannot place input on any display but its primary.
 
 `switch-display` carries a `sourceId` from the last `display-list`. The host acts on it only when
 its own "Let the other desk choose which display it sees" setting allows it —

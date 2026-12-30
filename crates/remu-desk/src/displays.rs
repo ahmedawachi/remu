@@ -10,9 +10,9 @@
 
 use std::time::{Duration, Instant};
 
-use remu_capture::{DisplayTarget, FitWithin};
+use remu_capture::{DesktopRect, DisplayTarget, FitWithin};
 use remu_input::ScreenGeometry;
-use remu_proto::{DisplayInfo, DisplaySwitchError};
+use remu_proto::{DisplayInfo, DisplaySwitchError, InputBlock};
 
 /// Longest display id a request may carry. Real ones are `display:<u32>`.
 pub const MAX_DISPLAY_ID_BYTES: usize = 64;
@@ -29,43 +29,106 @@ pub const ENCODER_FIT: FitWithin = FitWithin {
 };
 
 /// Where input for a display goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputTarget {
-    /// The display's own rectangle, which the OS reported.
-    Rect(ScreenGeometry),
+    /// The display's own rectangle, as the OS reported it when the display was
+    /// listed. The other two are for asking where it is now.
+    Display {
+        id: String,
+        name: String,
+        listed: ScreenGeometry,
+    },
     /// The primary display, measured by the input backend itself.
     Primary,
     /// Somewhere input cannot be placed: the display can be watched only.
-    Unreachable,
+    Unreachable(InputBlock),
 }
 
 /// Where input goes while `target` is shared.
 ///
-/// Only a display whose rectangle the OS reported, or the primary one, can
-/// take input. Anything else — a secondary monitor on Windows, where
-/// absolute moves are scaled to the primary — is announced as view only
-/// rather than taking clicks meant for it onto the wrong screen.
+/// Only a display whose rectangle is known, or the primary one, can take
+/// input. Anything else is announced as view only, and why, rather than taking
+/// clicks meant for it onto another screen.
 pub fn input_target(target: &DisplayTarget) -> InputTarget {
+    target_among(target, remu_input::x11_monitors)
+}
+
+/// [`input_target`], given what X11 says its monitors are, where there is one.
+fn target_among(
+    target: &DisplayTarget,
+    monitors: impl FnOnce() -> Option<Vec<ScreenGeometry>>,
+) -> InputTarget {
     match target.desktop_rect {
-        Some(rect) => InputTarget::Rect(ScreenGeometry {
-            width: rect.width,
-            height: rect.height,
-            origin_x: rect.x,
-            origin_y: rect.y,
-        }),
+        Some(rect) => InputTarget::Display {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            listed: geometry(rect),
+        },
+        None if target.id == remu_capture::PORTAL_DISPLAY_ID => {
+            monitors().map_or(InputTarget::Primary, |all| picked_in_portal(target, &all))
+        }
         None if target.primary => InputTarget::Primary,
-        None => InputTarget::Unreachable,
+        None => InputTarget::Unreachable(InputBlock::PlaceUnknown),
+    }
+}
+
+/// Which of `monitors` the user picked in the desktop portal's dialog.
+///
+/// The portal hands over a picture and not where it is from, so its size is
+/// all there is to go by. That settles it unless two monitors are the same
+/// size, and it catches the user having picked a window instead, where every
+/// click would land beside what it was aimed at.
+fn picked_in_portal(shown: &DisplayTarget, monitors: &[ScreenGeometry]) -> InputTarget {
+    if shown.width == 0 || shown.height == 0 {
+        // Nothing has been captured yet; it is asked again at the first frame.
+        return InputTarget::Primary;
+    }
+    let same = |monitor: &&ScreenGeometry| {
+        monitor.width.abs_diff(shown.width) <= 1 && monitor.height.abs_diff(shown.height) <= 1
+    };
+    let at = |monitor: ScreenGeometry| InputTarget::Display {
+        id: shown.id.clone(),
+        name: shown.name.clone(),
+        listed: monitor,
+    };
+    let mut alike = monitors.iter().filter(same);
+    match (alike.next(), alike.next(), monitors) {
+        (Some(only), None, _) => at(*only),
+        (Some(_), Some(_), _) => InputTarget::Unreachable(InputBlock::TwoAlike),
+        // The only monitor there is, streamed at a scale of its own.
+        (None, _, [only]) if same_shape(shown, only) => at(*only),
+        (None, _, _) => InputTarget::Unreachable(InputBlock::NotAScreen),
+    }
+}
+
+fn same_shape(shown: &DisplayTarget, monitor: &ScreenGeometry) -> bool {
+    let shape = |width: u32, height: u32| f64::from(width) / f64::from(height.max(1));
+    let (a, b) = (
+        shape(shown.width, shown.height),
+        shape(monitor.width, monitor.height),
+    );
+    (a - b).abs() <= 0.01 * b
+}
+
+/// A rectangle from the capture side, in the injector's terms. Both are in the
+/// units pointer events are placed in.
+pub fn geometry(rect: DesktopRect) -> ScreenGeometry {
+    ScreenGeometry {
+        width: rect.width,
+        height: rect.height,
+        origin_x: rect.x,
+        origin_y: rect.y,
     }
 }
 
 /// `target` as the controller is told about it: at the size it will be
 /// streamed at, and whether it takes input.
 pub fn display_info(target: &DisplayTarget) -> DisplayInfo {
-    remu_capture::to_display_info(
-        target,
-        Some(ENCODER_FIT),
-        input_target(target) != InputTarget::Unreachable,
-    )
+    let blocked = match input_target(target) {
+        InputTarget::Unreachable(why) => Some(why),
+        InputTarget::Display { .. } | InputTarget::Primary => None,
+    };
+    remu_capture::to_display_info(target, Some(ENCODER_FIT), blocked)
 }
 
 /// Whether frames of this size can be streamed. A size of zero is one not
@@ -213,7 +276,6 @@ impl HostDisplays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remu_capture::DesktopRect;
 
     fn display(n: u32, width: u32, height: u32, primary: bool) -> DisplayTarget {
         DisplayTarget {
@@ -421,7 +483,7 @@ mod tests {
         );
         assert!(
             !list[2].accepts_input,
-            "a secondary with no rectangle is view only"
+            "a secondary the system did not place is view only"
         );
         assert_eq!(
             displays.active_target().map(|t| t.id.as_str()),
@@ -431,14 +493,6 @@ mod tests {
 
     #[test]
     fn a_relisted_placeholder_keeps_the_size_the_first_frame_revealed() {
-        let portal = |w, h| DisplayTarget {
-            id: "portal".into(),
-            name: "Screen".into(),
-            width: w,
-            height: h,
-            primary: true,
-            desktop_rect: None,
-        };
         let mut displays = HostDisplays::new(vec![portal(0, 0)], "portal".into());
         displays.showing(portal(2560, 1440), Some(vec![portal(0, 0)]));
         let (list, _) = displays.announcement();
@@ -447,15 +501,7 @@ mod tests {
 
     #[test]
     fn a_linux_host_never_reopens_the_portal_for_a_peer() {
-        let portal = DisplayTarget {
-            id: "portal".into(),
-            name: "Screen".into(),
-            width: 0,
-            height: 0,
-            primary: true,
-            desktop_rect: None,
-        };
-        let mut displays = HostDisplays::new(vec![portal], "portal".into());
+        let mut displays = HostDisplays::new(vec![portal(0, 0)], "portal".into());
         let now = start();
         assert_eq!(
             displays.request("portal", true, now),
@@ -509,20 +555,102 @@ mod tests {
         });
         assert_eq!(
             input_target(&with_rect),
-            InputTarget::Rect(ScreenGeometry {
-                width: 1920,
-                height: 1080,
-                origin_x: -1920,
-                origin_y: 0
-            })
+            InputTarget::Display {
+                id: "display:2".into(),
+                name: "Display 2".into(),
+                listed: ScreenGeometry {
+                    width: 1920,
+                    height: 1080,
+                    origin_x: -1920,
+                    origin_y: 0
+                }
+            }
         );
+        assert!(display_info(&with_rect).accepts_input);
         assert_eq!(
             input_target(&display(1, 1920, 1080, true)),
             InputTarget::Primary
         );
         let secondary = display(2, 1920, 1080, false);
-        assert_eq!(input_target(&secondary), InputTarget::Unreachable);
-        assert!(!display_info(&secondary).accepts_input);
+        assert_eq!(
+            input_target(&secondary),
+            InputTarget::Unreachable(InputBlock::PlaceUnknown)
+        );
+        let told = display_info(&secondary);
+        assert!(!told.accepts_input);
+        assert_eq!(told.input_block, Some(InputBlock::PlaceUnknown));
+    }
+
+    fn portal(width: u32, height: u32) -> DisplayTarget {
+        DisplayTarget {
+            id: remu_capture::PORTAL_DISPLAY_ID.into(),
+            name: "Screen".into(),
+            width,
+            height,
+            primary: true,
+            desktop_rect: None,
+        }
+    }
+
+    fn monitor(width: u32, height: u32, origin_x: i32) -> ScreenGeometry {
+        ScreenGeometry {
+            width,
+            height,
+            origin_x,
+            origin_y: 0,
+        }
+    }
+
+    fn among(shown: &DisplayTarget, monitors: &[ScreenGeometry]) -> InputTarget {
+        target_among(shown, || Some(monitors.to_vec()))
+    }
+
+    #[test]
+    fn a_screen_picked_on_x11_is_found_by_its_size() {
+        let two = [monitor(1920, 1080, 0), monitor(2560, 1440, 1920)];
+        let at = |target: InputTarget| match target {
+            InputTarget::Display { listed, .. } => listed.origin_x,
+            other => panic!("not placed: {other:?}"),
+        };
+        assert_eq!(at(among(&portal(2560, 1440), &two)), 1920, "the second");
+        assert_eq!(at(among(&portal(1920, 1080), &two)), 0, "the first");
+        // A driver that hands over an even-sized picture of an odd panel.
+        assert_eq!(
+            at(among(
+                &portal(1366, 768),
+                &[monitor(1367, 768, 7), two[0], two[1]]
+            )),
+            7
+        );
+        // The one monitor there is, streamed at half its size.
+        assert_eq!(at(among(&portal(1920, 1080), &[monitor(3840, 2160, 0)])), 0);
+    }
+
+    #[test]
+    fn a_picture_that_could_be_of_two_screens_or_of_none_takes_no_input() {
+        let twins = [monitor(1920, 1080, 0), monitor(1920, 1080, 1920)];
+        assert_eq!(
+            among(&portal(1920, 1080), &twins),
+            InputTarget::Unreachable(InputBlock::TwoAlike)
+        );
+        for monitors in [&twins[..], &twins[..1]] {
+            assert_eq!(
+                among(&portal(800, 600), monitors),
+                InputTarget::Unreachable(InputBlock::NotAScreen),
+                "a window"
+            );
+        }
+    }
+
+    #[test]
+    fn a_screen_picked_in_the_portal_goes_by_the_primary_until_it_is_measured() {
+        let two = [monitor(1920, 1080, 0), monitor(1920, 1080, 1920)];
+        assert_eq!(among(&portal(0, 0), &two), InputTarget::Primary);
+        // No X11 to ask, which is Wayland: nothing better is known.
+        assert_eq!(
+            target_among(&portal(1920, 1080), || None),
+            InputTarget::Primary
+        );
     }
 
     #[test]
@@ -546,12 +674,39 @@ mod tests {
         let rect = main
             .desktop_rect
             .expect("macOS reports the main display's bounds");
-        let geometry = remu_input::primary_geometry().expect("the injector measures the primary");
+        let measured = remu_input::primary_geometry().expect("the injector measures the primary");
         assert_eq!(
             (rect.x, rect.y),
             (0, 0),
             "the main display holds the origin"
         );
-        assert_eq!((rect.width, rect.height), (geometry.width, geometry.height));
+        assert_eq!((rect.width, rect.height), (measured.width, measured.height));
+    }
+
+    /// The test to run on a Windows PC with two monitors: every display that
+    /// is announced as taking input is one the pointer really gets to.
+    #[test]
+    #[ignore = "moves the real pointer over every display; run with --ignored"]
+    fn the_pointer_reaches_the_corners_of_every_display() {
+        use remu_proto::InputEvent;
+        let mut injector = remu_input::InputInjector::new().expect("permission to inject input");
+        for target in remu_capture::list_displays().expect("displays") {
+            let InputTarget::Display { listed, .. } = input_target(&target) else {
+                panic!("{target:?} cannot be placed");
+            };
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.5, 0.5)] {
+                injector
+                    .inject(&InputEvent::MouseMove { x, y }, listed)
+                    .expect("the move to be accepted");
+                std::thread::sleep(Duration::from_millis(50));
+                let wanted = remu_input::absolute_position(x, y, listed);
+                let got = injector.pointer().expect("where the pointer is");
+                assert!(
+                    got.0.abs_diff(wanted.0) <= 2 && got.1.abs_diff(wanted.1) <= 2,
+                    "{}: wanted {wanted:?}, got {got:?}",
+                    target.name
+                );
+            }
+        }
     }
 }

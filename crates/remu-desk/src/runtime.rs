@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use remu_proto::{
     auth, ClientToServer, ControlMessage, DeskOs, DeskSecret, DisplayInfo, DisplaySwitchError,
-    HostPermissions, IdStatus, InputEvent, KeyCode, PeerId, RejectReason, ServerToClient,
-    SessionDescription, SessionId, SessionStats, Settings, TransferError,
+    HostPermissions, IdStatus, InputDevice, InputEvent, KeyCode, PeerId, RejectReason,
+    ServerToClient, SessionDescription, SessionId, SessionStats, Settings, TransferError,
 };
 use remu_session::ice::{self, IceConfig, IceOffer};
 use remu_session::peer::{ConnState, PeerSession, Role, SessionEvent};
@@ -40,8 +40,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
-use crate::displays::{self, HostDisplays, InputTarget, SwitchDecision};
+use crate::displays::{self, HostDisplays, SwitchDecision};
 use crate::guard::{self, Challenges, PasswordGuard};
+use crate::host_input::HostInput;
 use crate::keyframes::{ForcedKeyframes, KeyframeRequests};
 use crate::lock_screen;
 use crate::reconnect::{Reconnect, Redial, Step};
@@ -171,6 +172,13 @@ pub enum Update {
     HostOs(DeskOs),
     /// Controller side: what the host currently allows.
     Permissions(HostPermissions),
+    /// Controller side: the person at the host is using this, so what is
+    /// pressed here is dropped there. `None` once they have stopped.
+    ///
+    /// Where to read it and not what it says, so that one waiting in the queue
+    /// is never out of date and a host that changes its mind without end fills
+    /// nothing.
+    InputHeld(PersonThere),
     /// Controller side: the host did not switch to `source_id`, and why, in
     /// words for the user.
     DisplaySwitchFailed {
@@ -205,6 +213,9 @@ pub enum Update {
     /// permission can open System Settings while the caller waits.
     ControlAsked,
 }
+
+/// Controller side: what the person at the host is using, as last heard.
+pub type PersonThere = Arc<Mutex<Option<InputDevice>>>;
 
 /// Why an incoming prompt went away without an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +293,7 @@ impl std::fmt::Debug for Update {
             Update::FrameReady { width, height } => write!(f, "FrameReady({width}x{height})"),
             Update::HostOs(os) => write!(f, "HostOs({os:?})"),
             Update::Permissions(p) => write!(f, "Permissions({p:?})"),
+            Update::InputHeld(_) => write!(f, "InputHeld"),
             Update::DisplaySwitchFailed { reason, .. } => {
                 write!(f, "DisplaySwitchFailed({reason})")
             }
@@ -325,6 +337,7 @@ impl Update {
             | Update::Toast { .. }
             | Update::Displays { .. }
             | Update::Permissions(_)
+            | Update::InputHeld(_)
             | Update::ScreenRecordingRefused
             | Update::ControlAsked => Some(Shed::Other),
             // The only answer a pending switch will get, so it must arrive.
@@ -643,6 +656,8 @@ struct Active {
     /// Controller side: what the host last said it allows. Starts from the
     /// protocol default until the host's announcement arrives.
     remote_permissions: HostPermissions,
+    /// Controller side: what the person at the host is using, as last heard.
+    remote_person: PersonThere,
     /// What the other desk said it is, once it has. `None` for good from one
     /// that predates saying so.
     remote_info: Option<RemoteInfo>,
@@ -679,6 +694,7 @@ impl Active {
             decoded_any: Arc::new(AtomicBool::new(false)),
             keyframes: KeyframeRequests::default(),
             remote_permissions: HostPermissions::default(),
+            remote_person: PersonThere::default(),
             remote_info: None,
             clipboard_guard: EchoGuard::default(),
             clipboard_reported: false,
@@ -709,17 +725,13 @@ struct RemoteInfo {
 /// A hosted session's threads, and the displays it can share.
 struct Hosting {
     capture: CaptureHandle,
-    input: InputHandle,
+    input: HostInput,
     displays: HostDisplays,
 }
 
 /// How long a switch waits for the new display's first picture before giving
 /// up on it and keeping the old one.
 const SWITCH_FIRST_FRAME: Duration = Duration::from_secs(5);
-
-/// Input events queued for the injector before new ones are dropped. A
-/// release is never dropped: it is what lifts a key or button already down.
-const INPUT_QUEUE: usize = 256;
 
 /// Why the capture thread says a display is now on the video track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -817,41 +829,6 @@ struct CaptureHandle {
     keyframe: Arc<AtomicBool>,
     /// Display ids to switch to, one at a time.
     switch: std::sync::mpsc::Sender<String>,
-}
-
-enum InjectCommand {
-    Event(InputEvent),
-    /// Where input goes from here on: the display now shared.
-    Target(InputTarget),
-}
-
-/// The engine's end of an input thread. Dropping it ends the thread, which
-/// releases whatever is still held on the host.
-#[derive(Clone)]
-struct InputHandle {
-    tx: std::sync::mpsc::Sender<InjectCommand>,
-    queued: Arc<AtomicUsize>,
-}
-
-impl InputHandle {
-    fn event(&self, event: InputEvent) {
-        let lifts = matches!(
-            event,
-            InputEvent::ReleaseAll | InputEvent::KeyUp { .. } | InputEvent::MouseUp { .. }
-        );
-        if !lifts && self.queued.load(Ordering::Acquire) >= INPUT_QUEUE {
-            tracing::trace!("the injector is behind; dropping an input event");
-            return;
-        }
-        self.queued.fetch_add(1, Ordering::AcqRel);
-        if self.tx.send(InjectCommand::Event(event)).is_err() {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    fn target(&self, target: InputTarget) {
-        let _ = self.tx.send(InjectCommand::Target(target));
-    }
 }
 
 /// An offer waiting on a human.
@@ -965,6 +942,9 @@ async fn drive(
                         let permissions_changed =
                             settings.host_permissions() != next.host_permissions();
                         settings = *next;
+                        if let Some(host) = active.as_ref().and_then(|a| a.host.as_ref()) {
+                            host.input.person_first(settings.pauses_for_local_input());
+                        }
                         if relay_changed {
                             if active.is_some() || pending.is_some() {
                                 relay_reconnect_pending = true;
@@ -1035,7 +1015,7 @@ async fn drive(
                     }
                     Command::AcceptIncoming => {
                         if let Some(p) = pending.take() {
-                            match begin_host(&p, &settings, &session_tx, &capture_tx, &relay).await {
+                            match begin_host(&p, &settings, &session_tx, &capture_tx, &relay, &ui).await {
                                 Ok(a) => {
                                     ui.send(Update::SessionStarted {
                                         remote: a.remote,
@@ -1553,6 +1533,8 @@ fn lock_host_screen(peer: &Arc<PeerSession>, host: &Hosting) {
                 command,
                 trust_status,
             } => lock_screen::run(*command, trust_status).await,
+            // Injected like any other, and so dropped like any other.
+            lock_screen::Method::Keys(_) if input.held_back() => false,
             lock_screen::Method::Keys(codes) => {
                 let (down, up) = special_keys::chord(codes);
                 down.into_iter().for_each(|event| input.event(event));
@@ -1894,7 +1876,7 @@ async fn handle_relay_message(
                 expires: tokio::time::Instant::now() + PROMPT_TIMEOUT,
             };
             if auto {
-                match begin_host(&waiting, settings, session_tx, capture_tx, relay).await {
+                match begin_host(&waiting, settings, session_tx, capture_tx, relay, ui).await {
                     Ok(mut a) => {
                         a.auto_accept_files = true;
                         ui.send(Update::SessionStarted {
@@ -2262,6 +2244,7 @@ async fn begin_host(
     events: &mpsc::Sender<SessionEvent>,
     capture_events: &mpsc::UnboundedSender<(SessionId, CaptureEvent)>,
     relay: &RelayClient,
+    ui: &Emitter,
 ) -> Result<Active, HostStartError> {
     let targets = remu_capture::list_displays()?;
     let display = displays::initial_display(&targets)
@@ -2299,8 +2282,10 @@ async fn begin_host(
         waiting.session_id,
         capture_events.clone(),
     )?;
-    let input = spawn_injector()?;
+    let complain = ui.clone();
+    let input = HostInput::start(Arc::clone(&peer), move |why| complain.toast(true, why))?;
     input.target(displays::input_target(&display));
+    input.person_first(settings.pauses_for_local_input());
 
     relay.send(ClientToServer::Answer {
         to: waiting.from,
@@ -2476,6 +2461,7 @@ fn capture_loop(
     let mut last: Option<remu_capture::Frame> = None;
     let mut forced = ForcedKeyframes::default();
     let track = Track { frames, budget };
+    let sized = capturer.target().width > 0 && capturer.target().height > 0;
     report(CaptureEvent::Showing {
         target: capturer.target().clone(),
         listed: None,
@@ -2572,6 +2558,8 @@ fn capture_loop(
         let resized = encoder
             .as_ref()
             .is_some_and(|e| e.config().width != width || e.config().height != height);
+        // A Linux screen has no size, and so no place, until it is seen.
+        let measured = encoder.is_none() && !sized;
         if encoder.is_none() || resized {
             match remu_codec::encoder(remu_codec::EncoderConfig {
                 width,
@@ -2585,10 +2573,12 @@ fn capture_loop(
                     break;
                 }
             }
-            if resized {
+            if resized || measured {
                 report(CaptureEvent::Showing {
                     target: capturer.target().clone(),
-                    listed: remu_capture::list_displays().ok(),
+                    listed: resized
+                        .then(|| remu_capture::list_displays().ok())
+                        .flatten(),
                     cause: ShowCause::Resized,
                 });
             }
@@ -2741,108 +2731,6 @@ fn recover(
     }
 }
 
-/// Starts the thread that injects a hosted session's input.
-fn spawn_injector() -> Result<InputHandle, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&queued);
-    std::thread::Builder::new()
-        .name("remu-input".into())
-        .spawn(move || run_injector(&rx, &counter))
-        .map_err(|e| format!("could not start the input thread: {e}"))?;
-    Ok(InputHandle { tx, queued })
-}
-
-/// How often a primary display the input backend could not measure is
-/// measured again, so granting the permission mid-session is enough.
-const GEOMETRY_RETRY: Duration = Duration::from_millis(500);
-
-fn run_injector(commands: &std::sync::mpsc::Receiver<InjectCommand>, queued: &AtomicUsize) {
-    let mut injector: Option<remu_input::InputInjector> = None;
-    let mut target = InputTarget::Unreachable;
-    let mut geometry: Option<remu_input::ScreenGeometry> = None;
-    let mut measured_at: Option<Instant> = None;
-    let mut said_unplaceable = false;
-
-    while let Ok(command) = commands.recv() {
-        let event = match command {
-            InjectCommand::Target(next) => {
-                target = next;
-                geometry = resolve_geometry(target, remu_input::primary_geometry);
-                measured_at = Some(Instant::now());
-                said_unplaceable = false;
-                continue;
-            }
-            InjectCommand::Event(event) => {
-                queued.fetch_sub(1, Ordering::AcqRel);
-                event
-            }
-        };
-        if injector.is_none() {
-            match remu_input::InputInjector::new() {
-                Ok(i) => injector = Some(i),
-                Err(err) => {
-                    tracing::warn!(%err, "cannot inject input");
-                    continue;
-                }
-            }
-        }
-        let Some(injector) = injector.as_mut() else {
-            continue;
-        };
-        if matches!(event, InputEvent::ReleaseAll) {
-            if let Err(err) = injector.release_all() {
-                tracing::debug!(%err, "releasing held input failed");
-            }
-            continue;
-        }
-        if geometry.is_none()
-            && target == InputTarget::Primary
-            && measured_at.is_none_or(|at| at.elapsed() >= GEOMETRY_RETRY)
-        {
-            geometry = resolve_geometry(target, remu_input::primary_geometry);
-            measured_at = Some(Instant::now());
-        }
-        let Some(screen) = geometry else {
-            if !said_unplaceable {
-                said_unplaceable = true;
-                tracing::debug!(
-                    ?target,
-                    "no geometry for the shared display; dropping input"
-                );
-            }
-            continue;
-        };
-        if let Err(err) = injector.inject(&event, screen) {
-            tracing::debug!(%err, "input injection failed");
-        }
-    }
-    // The session is over. Enigo releases on drop as well; saying it here
-    // does not depend on that default.
-    if let Some(mut injector) = injector {
-        let _ = injector.release_all();
-    }
-}
-
-/// The rectangle input is placed in for `target`. A rectangle the OS already
-/// reported is used as it is, without asking the input backend.
-fn resolve_geometry(
-    target: InputTarget,
-    primary: impl FnOnce() -> Result<remu_input::ScreenGeometry, remu_input::InputError>,
-) -> Option<remu_input::ScreenGeometry> {
-    match target {
-        InputTarget::Rect(geometry) => Some(geometry),
-        InputTarget::Primary => match primary() {
-            Ok(geometry) => Some(geometry),
-            Err(err) => {
-                tracing::debug!(%err, "cannot measure the primary display");
-                None
-            }
-        },
-        InputTarget::Unreachable => None,
-    }
-}
-
 /// The host announces what it allows and which displays it has; the
 /// controller asks for a keyframe, unless a picture has already decoded.
 async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter) {
@@ -2870,6 +2758,8 @@ async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter
         // so a host asks itself once here, for a controller too old to ask.
         host.capture.keyframe.store(true, Ordering::Relaxed);
         announce_displays(&active.peer, &host.displays, ui).await;
+        // The person here has most likely just pressed Accept.
+        host.input.announce();
     }
 }
 
@@ -2991,8 +2881,11 @@ async fn handle_control(
             if active.controller || !settings.allow_input {
                 return;
             }
-            let copy = clipboard::is_copy_shortcut(&event);
+            let mut copy = clipboard::is_copy_shortcut(&event);
             if let Some(host) = active.host.as_ref() {
+                // Dropped, so nothing of it will reach the clipboard: what is
+                // there is the person's own.
+                copy &= !host.input.held_back();
                 host.input.event(event);
             }
             // The copy has only just been injected; the application it went to
@@ -3109,6 +3002,18 @@ async fn handle_control(
             ui.toast(true, "The other desk could not lock its screen");
         }
         ControlMessage::LockScreenFailed => {}
+        ControlMessage::InputHeld { by } if active.controller => {
+            let mut heard = active
+                .remote_person
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = std::mem::replace(&mut *heard, by) != by;
+            drop(heard);
+            if changed {
+                ui.send(Update::InputHeld(Arc::clone(&active.remote_person)));
+            }
+        }
+        ControlMessage::InputHeld { .. } => {}
         ControlMessage::Goodbye => {}
         ControlMessage::Stats(stats) => ui.send(Update::Stats(stats)),
         // Only a controller is told what the host allows; a host that received
@@ -4068,58 +3973,6 @@ mod tests {
         for (failure, reason) in cases {
             assert_eq!(failure.reason(), reason, "{failure}");
         }
-    }
-
-    #[test]
-    fn an_unreachable_display_resolves_to_no_geometry_and_a_rectangle_never_asks_the_os() {
-        let rect = remu_input::ScreenGeometry {
-            width: 1920,
-            height: 1080,
-            origin_x: -1920,
-            origin_y: 0,
-        };
-        let never = || -> Result<remu_input::ScreenGeometry, remu_input::InputError> {
-            panic!("the input backend was asked for a rectangle the OS already gave")
-        };
-        assert_eq!(resolve_geometry(InputTarget::Rect(rect), never), Some(rect));
-        assert_eq!(resolve_geometry(InputTarget::Unreachable, never), None);
-
-        let mut asked = 0;
-        let primary = remu_input::ScreenGeometry::primary(2560, 1440);
-        let measured = resolve_geometry(InputTarget::Primary, || {
-            asked += 1;
-            Ok(primary)
-        });
-        assert_eq!((measured, asked), (Some(primary), 1));
-    }
-
-    #[test]
-    fn a_flooded_injector_still_takes_the_events_that_lift_a_key() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let input = InputHandle {
-            tx,
-            queued: Arc::new(AtomicUsize::new(INPUT_QUEUE)),
-        };
-        input.event(InputEvent::MouseMove { x: 0.5, y: 0.5 });
-        input.event(InputEvent::KeyUp {
-            code: remu_proto::KeyCode::A,
-            modifiers: remu_proto::KeyModifiers::default(),
-        });
-        input.event(InputEvent::ReleaseAll);
-        let got: Vec<_> = rx
-            .try_iter()
-            .map(|c| match c {
-                InjectCommand::Event(e) => e,
-                InjectCommand::Target(_) => panic!("no target was sent"),
-            })
-            .collect();
-        assert_eq!(
-            got.len(),
-            2,
-            "the move is dropped, the release and key-up are not"
-        );
-        assert!(matches!(got[0], InputEvent::KeyUp { .. }));
-        assert!(matches!(got[1], InputEvent::ReleaseAll));
     }
 
     /// Switches the real capture loop from the primary display to itself: on

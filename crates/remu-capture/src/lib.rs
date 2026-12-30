@@ -35,6 +35,10 @@ mod backend;
 mod convert;
 mod ids;
 
+/// The id of the one display a Linux host has: whatever its user picks in the
+/// desktop portal's dialog when capture starts.
+pub const PORTAL_DISPLAY_ID: &str = "portal";
+
 /// A display that can be captured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayTarget {
@@ -58,11 +62,14 @@ pub struct DisplayTarget {
     /// the desktop origin on Windows, and the single placeholder on Linux.
     /// Where the OS will not say, the first listed display.
     pub primary: bool,
-    /// Where the display sits on the desktop, in the units the OS places
-    /// synthesized pointer events in — points on macOS, where the frames are
-    /// backing pixels, so `width` and `height` must never stand in for it.
-    /// `None` where no safe API reports it: Windows, the Linux portal, and a
-    /// macOS query that returned nonsense.
+    /// Where the display sat on the desktop when it was listed, in the units
+    /// the OS places synthesized pointer events in: physical pixels on
+    /// Windows, points on macOS. There the frames are backing pixels, so
+    /// `width` and `height` must never stand in for it. `None` where nothing
+    /// reports it: the Linux portal, and a query that returned nonsense.
+    ///
+    /// Displays get moved while they are shared; [`locate`] says where one is
+    /// now.
     pub desktop_rect: Option<DesktopRect>,
 }
 
@@ -73,6 +80,16 @@ pub struct DesktopRect {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+/// Where a display is at the moment it is asked about. See [`locate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Located {
+    At(DesktopRect),
+    /// There is no such display now.
+    Gone,
+    /// This platform does not say.
+    Unknown,
 }
 
 /// The largest frame a caller can use, by its long and short edge, so it
@@ -193,6 +210,20 @@ pub fn list_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
     backend::list_displays()
 }
 
+/// Where `display_id` is on the desktop now.
+///
+/// Displays are rearranged, turned and rescaled while they are being shared,
+/// and a click placed by where one used to be lands on another. This asks for
+/// the one display and nothing else, so it is cheap enough to ask again while
+/// input is flowing, which [`list_displays`] is not.
+///
+/// `name` is the [`DisplayTarget::name`] it was listed with. Windows may give a
+/// monitor a new handle when the desktop is rearranged, and the name, which is
+/// the one of the output it hangs from, then finds it again.
+pub fn locate(display_id: &str, name: &str) -> Located {
+    backend::locate(display_id, name)
+}
+
 /// Starts capturing `display_id`, as taken from [`list_displays`] or from a
 /// peer's `SwitchDisplay`.
 ///
@@ -251,12 +282,12 @@ pub fn streamed_size(target: &DisplayTarget, fit: Option<FitWithin>) -> (u32, u3
 /// Projects a capture target into the protocol type sent to the controller,
 /// at the size it will be streamed at.
 ///
-/// `accepts_input` is the caller's to decide: whether input can reach a
-/// display belongs to the injector, not to capture.
+/// `blocked` is the caller's to decide, with the reason input cannot reach the
+/// display if it cannot: that belongs to the injector, not to capture.
 pub fn to_display_info(
     target: &DisplayTarget,
     fit: Option<FitWithin>,
-    accepts_input: bool,
+    blocked: Option<remu_proto::InputBlock>,
 ) -> remu_proto::DisplayInfo {
     let (width, height) = streamed_size(target, fit);
     remu_proto::DisplayInfo {
@@ -265,7 +296,8 @@ pub fn to_display_info(
         width,
         height,
         primary: target.primary,
-        accepts_input,
+        accepts_input: blocked.is_none(),
+        input_block: blocked,
     }
 }
 
@@ -291,7 +323,7 @@ mod tests {
 
     #[test]
     fn a_display_target_crosses_into_the_protocol_unchanged() {
-        let info = to_display_info(&target(), None, true);
+        let info = to_display_info(&target(), None, None);
         assert_eq!(info.id, "display:3");
         assert_eq!(info.name, "Studio Display");
         assert_eq!((info.width, info.height), (5120, 2880));
@@ -301,14 +333,15 @@ mod tests {
 
     #[test]
     fn a_display_the_host_cannot_drive_is_announced_as_view_only() {
-        let info = to_display_info(&target(), None, false);
+        let info = to_display_info(&target(), None, Some(remu_proto::InputBlock::PlaceUnknown));
         assert!(!info.accepts_input);
+        assert_eq!(info.input_block, Some(remu_proto::InputBlock::PlaceUnknown));
         assert_eq!(info.id, "display:3");
     }
 
     #[test]
     fn a_display_is_announced_at_the_size_it_will_be_streamed_at() {
-        let info = to_display_info(&target(), Some(ENCODER), true);
+        let info = to_display_info(&target(), Some(ENCODER), None);
         if scales_to_fit() {
             assert!(
                 ENCODER.admits(info.width, info.height),
@@ -352,7 +385,7 @@ mod tests {
         // The controller echoes DisplayInfo.id in SwitchDisplay, so the two
         // sides must agree byte for byte.
         let target = target();
-        let info = to_display_info(&target, None, true);
+        let info = to_display_info(&target, None, None);
         let echoed = remu_proto::ControlMessage::SwitchDisplay {
             source_id: info.id.clone(),
         };

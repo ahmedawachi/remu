@@ -30,7 +30,13 @@ use crate::convert::{nv12_to_bgra8, to_bgra8, PixelLayout};
 use crate::ids::format_display_id;
 #[cfg(not(target_os = "linux"))]
 use crate::ids::parse_display_id;
-use crate::{CaptureError, CaptureOptions, DisplayTarget, FitWithin, Frame, ScreenCapturer};
+#[cfg(any(not(target_os = "linux"), test))]
+use crate::DesktopRect;
+#[cfg(target_os = "linux")]
+use crate::PORTAL_DISPLAY_ID;
+use crate::{
+    CaptureError, CaptureOptions, DisplayTarget, FitWithin, Frame, Located, ScreenCapturer,
+};
 
 /// How long the worker sleeps between checks of the stop flag when no frames
 /// are arriving. Bounds how long `stop()` blocks, nothing else — a frame that
@@ -45,10 +51,6 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) const MIN_FPS: u32 = 1;
 pub(crate) const MAX_FPS: u32 = 240;
-
-/// Id of the synthetic Linux target; see [`resolve_display`].
-#[cfg(target_os = "linux")]
-pub(crate) const PORTAL_DISPLAY_ID: &str = "portal";
 
 const UNSUPPORTED: &str =
     "this system has no supported screen-capture API (macOS 13.1+, Windows 10 2004+, \
@@ -150,20 +152,9 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
         // it cannot be borrowed back out afterwards.
         let (raw_id, title) = (display.id, display.title.clone());
         #[cfg(target_os = "macos")]
-        let (desktop_rect, primary) = {
-            let bounds = display.raw_handle.bounds();
-            (
-                rect_from_points(
-                    bounds.origin.x,
-                    bounds.origin.y,
-                    bounds.size.width,
-                    bounds.size.height,
-                ),
-                display.raw_handle.is_main(),
-            )
-        };
+        let primary = display.raw_handle.is_main();
         #[cfg(target_os = "windows")]
-        let (desktop_rect, primary) = (None, primary_raw == Some(raw_id));
+        let primary = primary_raw == Some(raw_id);
         let (width, height) = display_size(scap::Target::Display(display), raw_id);
         displays.push(DisplayTarget {
             id: format_display_id(raw_id),
@@ -171,7 +162,7 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
             width,
             height,
             primary,
-            desktop_rect,
+            desktop_rect: desktop_rect(raw_id),
         });
     }
     if displays.is_empty() {
@@ -179,6 +170,67 @@ fn platform_displays() -> Result<Vec<DisplayTarget>, CaptureError> {
     }
     ensure_one_primary(&mut displays);
     Ok(displays)
+}
+
+pub(crate) fn locate(display_id: &str, name: &str) -> Located {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = name;
+        if display_id == PORTAL_DISPLAY_ID {
+            Located::Unknown
+        } else {
+            Located::Gone
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        parse_display_id(display_id)
+            .ok()
+            .and_then(|raw| desktop_rect(raw).or_else(|| renumbered(name)))
+            .map_or(Located::Gone, Located::At)
+    }
+}
+
+/// Where the monitor on the output called `name` is, whatever its handle is
+/// now.
+#[cfg(target_os = "windows")]
+fn renumbered(name: &str) -> Option<DesktopRect> {
+    windows_capture::monitor::Monitor::enumerate()
+        .ok()?
+        .into_iter()
+        .find(|monitor| monitor.device_name().is_ok_and(|found| found == name))
+        .and_then(|monitor| desktop_rect(monitor.as_raw_hmonitor() as u32))
+}
+
+/// A Mac keeps a display's number for good, and its names are not unique: two
+/// monitors of one model share theirs.
+#[cfg(target_os = "macos")]
+fn renumbered(_name: &str) -> Option<DesktopRect> {
+    None
+}
+
+/// Where the display with this number is, or `None` once it is unplugged.
+#[cfg(target_os = "macos")]
+fn desktop_rect(raw_id: u32) -> Option<DesktopRect> {
+    // A number no display has is answered with an empty rectangle.
+    let bounds = core_graphics::display::CGDisplay::new(raw_id).bounds();
+    rect_from_points(
+        bounds.origin.x,
+        bounds.origin.y,
+        bounds.size.width,
+        bounds.size.height,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn desktop_rect(raw_id: u32) -> Option<DesktopRect> {
+    let rect = remu_win32::monitor_rect(raw_id)?;
+    (rect.width > 0 && rect.height > 0).then_some(DesktopRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    })
 }
 
 /// Runs a scap call that may panic, turning the panic into an error.
@@ -202,12 +254,12 @@ fn ensure_one_primary(displays: &mut [DisplayTarget]) {
 /// A display's bounds in points, as macOS reports them, or `None` for a size
 /// no real display has. A far-off origin saturates rather than wrapping.
 #[cfg(any(target_os = "macos", test))]
-fn rect_from_points(x: f64, y: f64, width: f64, height: f64) -> Option<crate::DesktopRect> {
+fn rect_from_points(x: f64, y: f64, width: f64, height: f64) -> Option<DesktopRect> {
     if ![x, y, width, height].iter().all(|v| v.is_finite()) || width < 1.0 || height < 1.0 {
         return None;
     }
     // `as` saturates from f64, which is the behaviour wanted at both ends.
-    Some(crate::DesktopRect {
+    Some(DesktopRect {
         x: x.round() as i32,
         y: y.round() as i32,
         width: width.round() as u32,
@@ -427,8 +479,10 @@ impl ScreenCapturer for ScapCapturer {
         drop(state);
 
         // The Linux portal only reveals the stream geometry once frames flow,
-        // so a placeholder target learns its size from the first frame.
-        if self.target.width == 0 || self.target.height == 0 {
+        // so a placeholder target learns its size from the first frame, and a
+        // change of it from the ones after.
+        let measured_by_frames = self.target.id == crate::PORTAL_DISPLAY_ID;
+        if measured_by_frames || self.target.width == 0 || self.target.height == 0 {
             self.target.width = frame.width;
             self.target.height = frame.height;
         }
@@ -853,7 +907,7 @@ mod tests {
     fn rect_from_points_keeps_a_negative_origin_and_rounds() {
         assert_eq!(
             rect_from_points(-1728.0, -300.4, 1728.0, 1117.0),
-            Some(crate::DesktopRect {
+            Some(DesktopRect {
                 x: -1728,
                 y: -300,
                 width: 1728,
@@ -947,6 +1001,27 @@ mod tests {
             err,
             CaptureError::NoSuchDisplay("not-a-display".to_string())
         );
+    }
+
+    #[test]
+    fn a_display_that_is_not_there_is_gone_and_not_somewhere() {
+        for id in ["display:4294967295", "display:", "../../etc/passwd", ""] {
+            assert_eq!(crate::locate(id, "Studio Display"), Located::Gone, "{id:?}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    #[ignore = "needs a real display and screen-recording permission; run with --ignored"]
+    fn every_listed_display_is_found_again_where_it_was_listed() {
+        for display in list_displays().expect("a desktop session has displays") {
+            let rect = display.desktop_rect.expect("the system says where it is");
+            assert_eq!(
+                crate::locate(&display.id, &display.name),
+                Located::At(rect),
+                "{display:?}"
+            );
+        }
     }
 
     #[test]

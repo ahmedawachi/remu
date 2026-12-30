@@ -5,6 +5,8 @@ pub mod controls;
 pub mod displays;
 pub mod fonts;
 pub mod guard;
+pub mod hold;
+pub mod host_input;
 pub mod instance;
 pub mod keyframes;
 pub mod lock_screen;

@@ -261,6 +261,7 @@ pub(crate) mod test_support {
                 height: 1654,
                 primary: true,
                 accepts_input: true,
+                input_block: None,
             },
             DisplayInfo {
                 id: "display:2".into(),
@@ -269,6 +270,7 @@ pub(crate) mod test_support {
                 height: 2160,
                 primary: false,
                 accepts_input: true,
+                input_block: None,
             },
             DisplayInfo {
                 id: "display:3".into(),
@@ -277,6 +279,7 @@ pub(crate) mod test_support {
                 height: 2880,
                 primary: false,
                 accepts_input: false,
+                input_block: None,
             },
         ];
         session.active_display = "display:1".into();

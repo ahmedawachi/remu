@@ -46,11 +46,17 @@ stays inside one process, in one language, with no serialization boundary anywhe
                                └────────────────┘
 ```
 
-Two constraints keep this graph honest:
+Three constraints keep this graph honest:
 
 **`remu-proto` depends on nothing.** No async runtime, no platform crates, no I/O. It is the one
 definition of the wire format that the relay, the desk app and any future third-party client all
 compile against, rather than three copies that drift.
+
+**Remu's own unsafe code for Windows is in `remu-win32`.** Where a monitor is, a pointer move that
+reaches all of them, and telling a hand on the mouse from an injected event are Win32 calls no safe
+crate offers. They are there, with no decisions in them, so that `remu-capture` and `remu-input`, which
+make the decisions, can go on forbidding unsafe code. It is not in the graph above because it exists on
+one platform only.
 
 **`remu-session` is transport only.** It does not depend on `remu-codec` or `remu-capture`;
 it moves opaque encoded samples. The wiring between "a frame was captured" and "bytes went on the
@@ -133,6 +139,14 @@ The GUI runs on the main thread; egui redraws on demand and continuously while a
 The capture-encode loop runs on its own thread so a slow encode never stalls a frame of UI. The
 tokio runtime owns the WebSocket and all WebRTC I/O. These three talk over channels, never over
 shared locks on the frame path — a decoded frame is moved, not shared.
+
+A hosted session has two more. One applies the controller's input, in order, and asks four times a
+second at most where the shared display is, so that a monitor moved mid-session is still where the
+clicks land. The other watches this computer's own mouse and keyboard, because the person at it comes
+first. It exists only while a session is hosted and that setting is on, and it does nothing but pass
+on that something was moved or pressed: on Windows the person's own pointer waits for it. Whose turn it
+is, and what of the controller's input still counts afterwards, are two small state machines in
+`remu-input` that are handed the time and never ask for it.
 
 ## Deliberate non-goals
 

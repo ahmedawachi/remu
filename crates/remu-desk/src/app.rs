@@ -9,6 +9,7 @@
 //! half-applied frame.
 
 use std::path::Path;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -115,6 +116,7 @@ impl DeskApp {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             platform: std::env::consts::OS.to_owned(),
             link: LinkStatus::Offline,
+            local_input_unseen: remu_input::watch::unsupported(),
             mac_setup: mac_setup::MacSetup {
                 location: std::env::current_exe()
                     .map(|exe| mac_setup::locate(&exe))
@@ -271,6 +273,12 @@ impl DeskApp {
                 Update::Permissions(permissions) => {
                     if let Some(session) = self.state.session.as_mut() {
                         session.permissions = permissions;
+                    }
+                }
+                Update::InputHeld(person) => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.held_by_person =
+                            *person.lock().unwrap_or_else(PoisonError::into_inner);
                     }
                 }
                 Update::Displays { displays, active } => {
@@ -736,11 +744,7 @@ impl DeskApp {
                 // The view holds input back as well; asked again here because
                 // an action can be older than the switch that stops it.
                 let goes = event == InputEvent::ReleaseAll
-                    || self
-                        .state
-                        .session
-                        .as_ref()
-                        .is_some_and(SessionUi::input_reaches_host);
+                    || self.state.session.as_ref().is_some_and(|s| s.sends(&event));
                 if goes {
                     self.engine.send(Command::RemoteInput(event));
                 }
@@ -761,16 +765,16 @@ impl DeskApp {
                 }
             }
             Action::SendSpecialKey(send) => {
-                let reaches = self
-                    .state
-                    .session
-                    .as_ref()
-                    .is_some_and(SessionUi::input_reaches_host);
-                if reaches {
-                    self.engine.send(match send {
+                let hold = self.state.session.as_ref().map(crate::hold::Hold::of);
+                match hold {
+                    Some(None) => self.engine.send(match send {
                         special_keys::Send::Keys(codes) => Command::SendKeys(codes),
                         special_keys::Send::LockScreen => Command::LockScreen,
-                    });
+                    }),
+                    // The menu was open already when this came up: say why the
+                    // press did nothing.
+                    Some(Some(hold)) => self.toast(ToastKind::Info, hold.sentence()),
+                    None => {}
                 }
             }
             Action::ReconnectRelay => {

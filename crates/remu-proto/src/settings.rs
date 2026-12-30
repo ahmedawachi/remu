@@ -112,6 +112,9 @@ pub struct Settings {
     /// Empty disables unattended access entirely, whatever the policy says.
     pub unattended_password: String,
     pub allow_input: bool,
+    /// Whether a controller waits while the person at this computer uses its
+    /// mouse or keyboard. On by default, for a file from before the field too.
+    pub local_input_first: bool,
     pub allow_files: bool,
     pub allow_clipboard: bool,
     /// Whether a connected controller may move the session to another of
@@ -149,6 +152,7 @@ impl Default for Settings {
             accept_policy: AcceptPolicy::Prompt,
             unattended_password: String::new(),
             allow_input: true,
+            local_input_first: true,
             allow_files: true,
             allow_clipboard: true,
             allow_display_switch: true,
@@ -192,6 +196,13 @@ impl Settings {
                 self.accept_policy,
                 AcceptPolicy::PasswordOrPrompt | AcceptPolicy::Always
             )
+    }
+
+    /// Whether this computer's own mouse and keyboard have to be watched while
+    /// it is being controlled. There is nothing to go first of when nobody else
+    /// may use them.
+    pub fn pauses_for_local_input(&self) -> bool {
+        self.allow_input && self.local_input_first
     }
 
     /// What the host advertises to a connected controller.
@@ -283,6 +294,7 @@ mod tests {
         assert_eq!(s.alias, "Reception");
         assert_eq!(s.quality, Quality::Balanced);
         assert!(s.allow_input);
+        assert!(s.pauses_for_local_input(), "on without having been asked");
         assert!(s.allow_display_switch);
         assert_eq!(s.accept_policy, AcceptPolicy::Prompt);
         assert!(
@@ -442,6 +454,20 @@ mod tests {
         assert!(low_fps < bal_fps && bal_fps < sharp_fps);
         assert!(Quality::Sharp.max_edge().is_none());
         assert!(Quality::Low.max_edge() < Quality::Balanced.max_edge());
+    }
+
+    #[test]
+    fn the_hardware_is_only_watched_for_somebody_it_could_hold_up() {
+        let of = |allow_input, local_input_first| Settings {
+            allow_input,
+            local_input_first,
+            ..Settings::default()
+        };
+        assert!(of(true, true).pauses_for_local_input());
+        assert!(!of(true, false).pauses_for_local_input());
+        assert!(!of(false, true).pauses_for_local_input());
+        let json = serde_json::to_string(&of(true, false)).unwrap();
+        assert!(json.contains(r#""localInputFirst":false"#), "{json}");
     }
 
     #[test]

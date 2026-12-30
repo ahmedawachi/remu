@@ -17,6 +17,7 @@ remu-codec = { path = "crates/remu-codec" }
 remu-input = { path = "crates/remu-input" }
 remu-session = { path = "crates/remu-session" }
 remu-autostart = { path = "crates/remu-autostart" }
+remu-win32 = { path = "crates/remu-win32" }
 
 # --- serialization / errors ---
 serde = { version = "1", features = ["derive"] }

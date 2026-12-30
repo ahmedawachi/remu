@@ -506,6 +506,7 @@ fn display(n: u32, name: &str, accepts_input: bool) -> DisplayInfo {
         height: 1080,
         primary: n == 1,
         accepts_input,
+        input_block: (!accepts_input).then_some(remu_proto::InputBlock::PlaceUnknown),
     }
 }
 
@@ -634,6 +635,75 @@ fn session_with_the_toolbar_away() {
     // It stays for a few seconds after the first picture.
     harness.run_steps(24);
     harness.snapshot("session_hidden");
+}
+
+/// A screen the other desk cannot place the mouse on: which it is and why, and
+/// never in the words of the View only button.
+fn on_the_projector() -> AppState {
+    with_session(controlling(), |s| {
+        s.active_display = "display:3".to_owned();
+    })
+}
+
+#[test]
+fn session_on_a_screen_that_can_only_be_watched() {
+    shots([
+        shoot("session_watch_only", on_the_projector()),
+        shoot_narrow("session_watch_only", on_the_projector()),
+    ]);
+}
+
+#[test]
+fn session_on_a_screen_that_can_only_be_watched_with_the_toolbar_away() {
+    let away = with_session(on_the_projector(), |s| s.pinned = false);
+    let mut harness = window(SIZE, away);
+    harness.run_steps(24);
+    harness.snapshot("session_watch_only_hidden");
+}
+
+fn with_somebody_there(pinned: bool) -> AppState {
+    with_session(controlling(), |s| {
+        s.held_by_person = Some(remu_proto::InputDevice::Mouse);
+        s.pinned = pinned;
+    })
+}
+
+/// The person at the other desk has the mouse. It comes and goes by the second,
+/// so the toolbar itself must not change size over it.
+#[test]
+fn session_while_the_person_there_uses_the_mouse() {
+    shots([
+        shoot("session_person_there", with_somebody_there(true)),
+        shoot_narrow("session_person_there", with_somebody_there(true)),
+    ]);
+}
+
+#[test]
+fn session_while_the_person_there_uses_the_mouse_with_the_toolbar_away() {
+    let mut harness = window(SIZE, with_somebody_there(false));
+    harness.run_steps(24);
+    harness.snapshot("session_person_there_hidden");
+}
+
+/// The menus open over the line under the toolbar, not beneath it.
+#[test]
+fn session_with_a_menu_open_while_the_person_there_uses_the_mouse() {
+    use egui_kittest::kittest::Queryable;
+    let mut harness = window(SIZE, with_somebody_there(true));
+    harness.get_by_label("Clipboard").click();
+    harness.run_steps(4);
+    harness.snapshot("session_person_there_menu");
+}
+
+/// A system that never says when it is being used: the switch says so instead
+/// of pretending.
+#[test]
+fn settings_where_the_mouse_and_keyboard_cannot_be_watched() {
+    let mut state = settings_section(Section::Access);
+    state.platform = "linux".to_owned();
+    state.local_input_unseen =
+        Some("Wayland does not tell an application when the mouse and keyboard are being used.");
+    shoot("settings_access_wayland", state);
 }
 
 #[test]

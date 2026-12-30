@@ -15,6 +15,7 @@ use egui_phosphor::regular as icons;
 use remu_proto::InputEvent;
 
 use crate::controls::{button_row, icon, text, Button};
+use crate::hold::Hold;
 use crate::screens::screen_pair;
 use crate::stage_view::{self, ViewMode};
 use crate::state::{Action, AppState, SessionUi, SidePanel};
@@ -162,10 +163,11 @@ fn stage(
             (rect, false)
         }
     };
-    let cursor = if session.view_only || session.frame.is_none() {
-        egui::CursorIcon::Default
-    } else {
-        egui::CursorIcon::Crosshair
+    let cursor = match (Hold::of(session), &session.frame) {
+        (None, Some(_)) => egui::CursorIcon::Crosshair,
+        // It will be back in a moment, unlike the others.
+        (Some(Hold::PersonThere(_)), Some(_)) => egui::CursorIcon::NotAllowed,
+        _ => egui::CursorIcon::Default,
     };
     let response = response.on_hover_cursor(cursor);
     forward_input(ui, session, rect, picture, panned, &response, grabbed, out);
@@ -374,14 +376,12 @@ fn forward_input(
     }
 
     for event in translated {
-        // Held back while the host refuses input, while a display switch is
-        // under way, and on a display the host cannot place input on. A
-        // ReleaseAll still goes: it is what clears a key that was already
-        // held when that changed.
-        if !session.input_reaches_host() && !matches!(event, InputEvent::ReleaseAll) {
-            continue;
+        // Held back while the host refuses input, while the person there is
+        // using it, while a display switch is under way, and on a display the
+        // host cannot place input on.
+        if session.sends(&event) {
+            out.push(Action::RemoteInput(event));
         }
-        out.push(Action::RemoteInput(event));
     }
 }
 
@@ -1127,6 +1127,7 @@ mod tests {
                     height: 1964,
                     primary: true,
                     accepts_input: true,
+                    input_block: None,
                 },
                 DisplayInfo {
                     id: "display:2".into(),
@@ -1135,6 +1136,7 @@ mod tests {
                     height: 2160,
                     primary: false,
                     accepts_input: false,
+                    input_block: None,
                 },
                 DisplayInfo {
                     id: "display:3".into(),
@@ -1143,6 +1145,7 @@ mod tests {
                     height: 2880,
                     primary: false,
                     accepts_input: true,
+                    input_block: None,
                 },
             ],
             "display:1".into(),
@@ -1174,6 +1177,65 @@ mod tests {
                 .any(|a| matches!(a, Action::RemoteInput(InputEvent::MouseDown { .. }))),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn while_the_person_there_has_the_mouse_a_drag_is_let_go_and_no_new_one_begins() {
+        let mut state = AppState {
+            session: Some(with_displays()),
+            ..AppState::default()
+        };
+        let ctx = egui::Context::default();
+        let inside = pos2(400.0, 300.0);
+        run_frame(&ctx, &state, Vec::new());
+        let events = vec![egui::Event::PointerMoved(inside), press(inside, true)];
+        let out = run_frame(&ctx, &state, events);
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::RemoteInput(InputEvent::MouseDown { .. }))),
+            "{out:?}"
+        );
+
+        if let Some(session) = state.session.as_mut() {
+            session.held_by_person = Some(remu_proto::InputDevice::Mouse);
+        }
+        // The finger comes up over here, and the host has to hear that it did.
+        let events = vec![
+            egui::Event::PointerMoved(inside + vec2(20.0, 0.0)),
+            press(inside + vec2(20.0, 0.0), false),
+            press(inside + vec2(20.0, 0.0), true),
+        ];
+        let out = run_frame(&ctx, &state, events);
+        let sent: Vec<_> = out
+            .iter()
+            .filter(|a| matches!(a, Action::RemoteInput(_)))
+            .collect();
+        assert!(
+            matches!(sent[..], [Action::RemoteInput(InputEvent::MouseUp { .. })]),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn the_line_under_the_toolbar_leaves_the_picture_its_pointer() {
+        let mut session = with_displays();
+        session.active_display = "display:2".into();
+        session.pinned = true;
+        let state = AppState {
+            session: Some(session),
+            platform: "windows".into(),
+            ..AppState::default()
+        };
+        let ctx = egui::Context::default();
+        // Under the middle of a 52 high toolbar, where the line hangs.
+        let on_the_line = pos2(450.0, 64.0);
+        for _ in 0..4 {
+            run_frame(&ctx, &state, vec![egui::Event::PointerMoved(on_the_line)]);
+        }
+        let owner = ctx.layer_id_at(on_the_line).map(|layer| layer.order);
+        assert_ne!(owner, Some(egui::Order::Foreground), "{owner:?}");
+        let on_the_bar = ctx.layer_id_at(pos2(450.0, 20.0)).map(|layer| layer.order);
+        assert_eq!(on_the_bar, Some(egui::Order::Foreground));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use crate::controls::{
     focus_ring, icon, icon_fill, menu_divider, menu_frame, text, tip, Button, MenuRow, MENU_WIDTH,
 };
+use crate::hold::Hold;
 use crate::screens;
 use crate::special_keys;
 use crate::stage_view::ViewMode;
@@ -201,7 +202,9 @@ pub(super) fn show(
     let away = (1.0 - t) * (top + size.y + PADDING);
     let bar_rect = reveal.bar.translate(vec2(0.0, -away));
 
-    let label = Handle::new(ctx, p, session, stage.width() - 200.0);
+    // Where both are there at once, the line under the toolbar says it better.
+    let said = t > 0.0 && Hold::of(session).is_some_and(Hold::needs_saying);
+    let label = Handle::new(ctx, p, session, stage.width() - 200.0, said);
     let handle = Rect::from_min_size(
         pos2((stage.center().x - label.width / 2.0).round(), window.top()),
         vec2(label.width, HANDLE_HEIGHT),
@@ -230,6 +233,7 @@ pub(super) fn show(
             reveal.focused = false;
             if t > 0.0 {
                 bar.show(ui, p, state, session, bar_rect, top > 0.0, reveal, out);
+                reason(ui, p, session, bar_rect, t);
             }
         });
     reveal.grab = false;
@@ -238,16 +242,8 @@ pub(super) fn show(
 /// The one thing about the session that must not be missed while the toolbar
 /// is away.
 pub(super) fn warning(session: &SessionUi) -> Option<&'static str> {
-    let watching = session.view_only
-        || session
-            .active_display_info()
-            .is_some_and(|d| !d.accepts_input);
-    if !session.permissions.input {
-        Some("They don't allow control")
-    } else if watching {
-        Some("View only")
-    } else if session.pending_display.is_some() {
-        Some("Switching display")
+    if let Some(hold) = Hold::of(session) {
+        Some(hold.short())
     } else if session.pending_offers() > 0 {
         Some("File waiting")
     } else if session.unread > 0 {
@@ -255,6 +251,27 @@ pub(super) fn warning(session: &SessionUi) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Why nothing done here has any effect, hanging from the toolbar while it is
+/// down. It is painted on the toolbar's layer and not made part of it: it
+/// covers a little of the other screen, and a click on it still belongs to
+/// that.
+fn reason(ui: &Ui, p: &Palette, session: &SessionUi, under: Rect, shown: f32) {
+    let Some(hold) = Hold::of(session).filter(|hold| hold.needs_saying()) else {
+        return;
+    };
+    let (ctx, painter) = (ui.ctx(), ui.painter());
+    let galley = Face::Small.wrapped_galley(ctx, hold.sentence(), p.warn, under.width() - 48.0);
+    let size = galley.size() + vec2(28.0, 12.0);
+    let rect = Rect::from_min_size(
+        pos2((under.center().x - size.x / 2.0).round(), under.bottom()),
+        size,
+    );
+    let fade = shown.clamp(0.0, 1.0);
+    painter.rect_filled(rect, hanging(10), p.surface.gamma_multiply(fade));
+    let at = rect.min + vec2(14.0, 5.0);
+    painter.galley_with_override_text_color(at, galley, p.warn.gamma_multiply(fade));
 }
 
 struct Handle {
@@ -267,7 +284,7 @@ impl Handle {
     const GRIP: f32 = 32.0;
     const GAP: f32 = 8.0;
 
-    fn new(ctx: &egui::Context, p: &Palette, session: &SessionUi, room: f32) -> Self {
+    fn new(ctx: &egui::Context, p: &Palette, session: &SessionUi, room: f32, said: bool) -> Self {
         let name = Face::Small.line_galley(
             ctx,
             &session.remote_label(),
@@ -275,6 +292,7 @@ impl Handle {
             room.clamp(60.0, 240.0),
         );
         let warning = warning(session)
+            .filter(|_| !said)
             .map(|text| Face::SmallStrong.line_galley(ctx, text, p.warn, f32::INFINITY));
         let extra = warning.as_ref().map_or(0.0, |w| w.size().x + Self::GAP);
         let width = 28.0 + Self::GRIP + Self::GAP + name.size().x + extra;
@@ -454,9 +472,9 @@ impl Who {
         let name = Face::Strong.line_galley(ctx, &session.remote_label(), p.text, 168.0);
         let piece = |text: &str, ink| Face::Small.line_galley(ctx, text, ink, 168.0);
         // Files and messages are counted on their own buttons.
-        let cannot = warning(session).filter(|_| !session.input_reaches_host());
+        let cannot = Hold::of(session).filter(|hold| !hold.needs_saying());
         let line = match (cannot, session.stats) {
-            (Some(why), _) => vec![piece(why, p.warn)],
+            (Some(hold), _) => vec![piece(hold.short(), p.warn)],
             (None, Some(stats)) => {
                 let slow = if stats.rtt_ms > SLOW_MS {
                     p.warn
@@ -1054,7 +1072,8 @@ fn display_details(session: &SessionUi, display: &DisplayInfo) -> String {
         display.height
     );
     if !display.accepts_input {
-        details.push_str("\nView only: the other desk cannot take input on it");
+        details.push('\n');
+        details.push_str(Hold::Unplaceable(display.input_block).sentence());
     }
     if let Err(why) = display_choice(session, display) {
         details.push('\n');
@@ -1171,7 +1190,7 @@ fn displays_menu(row: &mut Row<'_>, session: &SessionUi, out: &mut Vec<Action>) 
                 .shortcut(if display.accepts_input {
                     ""
                 } else {
-                    "View only"
+                    "Watch only"
                 })
                 .enabled(active || choice.is_ok(), choice.err().unwrap_or_default())
                 .show(ui, p);
@@ -1514,6 +1533,7 @@ mod tests {
             height,
             primary: n == 1,
             accepts_input,
+            input_block: None,
         };
         session.apply_display_list(
             vec![

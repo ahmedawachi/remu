@@ -16,3 +16,17 @@ enigo = { workspace = true }
 # The screen-recording permission is a Core Graphics preflight; this crate's
 # `access` module wraps it safely, which keeps remu-input free of unsafe.
 core-graphics = "0.25"
+# The run loop an event tap is served on. The version core-graphics is built on.
+core-foundation = "0.10"
+# One question core-graphics has no name for: whether listening is allowed.
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGEvent"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Moving the pointer to a monitor other than the primary, which enigo cannot.
+remu-win32 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Which monitors X11 has, and which device an event came from. Enigo already
+# brings this crate in, with these features, and it speaks the protocol itself:
+# no system library.
+x11rb = { version = "0.13", features = ["randr", "xinput"] }

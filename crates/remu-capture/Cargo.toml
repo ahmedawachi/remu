@@ -17,6 +17,9 @@ scap = { workspace = true }
 # nothing to the build.
 [target.'cfg(target_os = "macos")'.dependencies]
 sysinfo = "0.30"
+# Where a display is now, by its number. scap only says so for displays it has
+# just listed, and listing them is far too slow to do before a click.
+core-graphics = "0.25"
 
 [dev-dependencies]
 serde_json = { workspace = true }
@@ -27,3 +30,4 @@ serde_json = { workspace = true }
 # break through no fault of ours. Pinned until scap releases against 1.5.
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-capture = "=1.4.4"
+remu-win32 = { workspace = true }
