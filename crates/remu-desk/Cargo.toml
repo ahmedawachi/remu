@@ -20,6 +20,7 @@ crossbeam-channel = { workspace = true }
 bytes = { workspace = true }
 rfd = { workspace = true }
 remu-input = { workspace = true }
+remu-clipboard = { workspace = true }
 remu-autostart = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
@@ -31,9 +32,11 @@ directories = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
+# For the trait the clipboard's side of a session talks to the connection
+# through, so that it can be tried without one.
+async-trait = "0.1"
 sha2 = { workspace = true }
 zeroize = { workspace = true }
-arboard = { workspace = true }
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store"] }
 
 [build-dependencies]
@@ -45,12 +48,12 @@ keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "window
 winresource = { version = "0.1", default-features = false }
 
 [dev-dependencies]
+remu-clipboard = { workspace = true, features = ["fake"] }
 remu-relay = { path = "../remu-relay" }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
 # The transfer tasks are tested against a real directory and a fake bulk
 # channel, which implements remu-session's trait the way it is declared.
 tempfile = "3"
-async-trait = "0.1"
 parking_lot = { workspace = true }
 egui_kittest = { version = "0.35.0", features = ["snapshot", "wgpu"] }

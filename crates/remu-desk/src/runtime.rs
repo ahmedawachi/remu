@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use remu_proto::{
-    auth, ClientToServer, ControlMessage, DeskOs, DeskSecret, DisplayInfo, DisplaySwitchError,
-    HostPermissions, IdStatus, InputDevice, InputEvent, KeyCode, PeerId, RejectReason,
-    ServerToClient, SessionDescription, SessionId, SessionStats, Settings, TransferError,
+    auth, sanitize_filename, ClientToServer, ControlMessage, DeskOs, DeskSecret, DisplayInfo,
+    DisplaySwitchError, HostPermissions, IdStatus, InputBlock, InputDevice, InputEvent, KeyCode,
+    PeerId, RejectReason, ServerToClient, SessionDescription, SessionId, SessionStats, Settings,
+    TransferError,
 };
 use remu_session::ice::{self, IceConfig, IceOffer};
 use remu_session::peer::{ConnState, PeerSession, Role, SessionEvent};
@@ -39,13 +40,16 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::clipboard::{self, ClipboardError, ClipboardWorker, EchoGuard};
+use crate::clipboard::{self, ClipboardError, ClipboardWorker, Content};
 use crate::displays::{self, HostDisplays, SwitchDecision};
+use crate::exchange::{Allowed, Do, Exchange, Note, Rules, Why, WATCH};
+use crate::exchange_io::{Event, Io};
 use crate::guard::{self, Challenges, PasswordGuard};
 use crate::host_input::HostInput;
 use crate::keyframes::{ForcedKeyframes, KeyframeRequests};
 use crate::lock_screen;
 use crate::reconnect::{Reconnect, Redial, Step};
+use crate::shelf::Shelf;
 use crate::special_keys;
 use crate::state::{LinkStatus, TransferFailure, TransferPhase, TransferRow};
 use crate::transfers::{self, EndedStage, Inbound, OfferVerdict, TransferDone, Transfers};
@@ -102,11 +106,22 @@ pub enum Command {
     /// Controller side: the user moved on; keep nothing about the lost session.
     ForgetSession,
     SendChat(String),
-    /// Controller side: text to put on the host's clipboard ahead of the paste
-    /// keystroke that follows it.
-    ShareClipboard(String),
-    /// Controller side: read this computer's clipboard and share its text.
+    /// Controller side: the paste shortcut. `keys` is all of it, sent once the
+    /// host has what is on this clipboard.
+    Paste {
+        text: Option<String>,
+        keys: Vec<InputEvent>,
+    },
+    /// Controller side: read this computer's clipboard and share it.
     SendMyClipboard,
+    /// Controller side: fetch the files copied on the host.
+    FetchClipboard,
+    /// Controller side: whether the other desk's window has the keyboard, so
+    /// that what was copied elsewhere on this computer should follow it there.
+    ClipboardFocus(bool),
+    /// Controller side: the user only watches from here on, so a paste still
+    /// waiting for its contents is not pressed.
+    OnlyWatch,
     /// Files to send, from the picker or dropped on the window.
     SendFiles(Vec<PathBuf>),
     AcceptFile(Uuid),
@@ -179,6 +194,11 @@ pub enum Update {
     /// is never out of date and a host that changes its mind without end fills
     /// nothing.
     InputHeld(PersonThere),
+    /// Controller side: whether the host's system keeps input out, and why.
+    InputBlocked(Option<InputBlock>),
+    /// What became of the clipboard. Never a row or a toast, which have
+    /// updates of their own.
+    Clipboard(Note),
     /// Controller side: the host did not switch to `source_id`, and why, in
     /// words for the user.
     DisplaySwitchFailed {
@@ -294,6 +314,8 @@ impl std::fmt::Debug for Update {
             Update::HostOs(os) => write!(f, "HostOs({os:?})"),
             Update::Permissions(p) => write!(f, "Permissions({p:?})"),
             Update::InputHeld(_) => write!(f, "InputHeld"),
+            Update::InputBlocked(why) => write!(f, "InputBlocked({why:?})"),
+            Update::Clipboard(note) => write!(f, "Clipboard({note:?})"),
             Update::DisplaySwitchFailed { reason, .. } => {
                 write!(f, "DisplaySwitchFailed({reason})")
             }
@@ -343,6 +365,8 @@ impl Update {
             // The only answer a pending switch will get, so it must arrive.
             Update::DisplaySwitchFailed { .. } => None,
             Update::HostOs(_)
+            | Update::InputBlocked(_)
+            | Update::Clipboard(_)
             | Update::Link(_)
             | Update::MyId(_)
             | Update::Incoming { .. }
@@ -463,6 +487,26 @@ impl Runtime {
         identity: Option<Arc<DeskSecret>>,
         repaint: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        // The app's one clipboard owner; see `ClipboardWorker` for why it
+        // outlives every session.
+        let clipboard = ClipboardWorker::spawn();
+        Self::start_with(
+            settings,
+            identity,
+            clipboard,
+            Shelf::of_this_user(),
+            repaint,
+        )
+    }
+
+    /// [`start`](Self::start) with another clipboard than this computer's.
+    pub fn start_with(
+        settings: Settings,
+        identity: Option<Arc<DeskSecret>>,
+        clipboard: ClipboardWorker,
+        shelf: Shelf,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (update_tx, update_rx) = crossbeam_channel::unbounded();
 
@@ -487,6 +531,7 @@ impl Runtime {
             cmd_rx,
             emitter.clone(),
             Arc::clone(&frames),
+            (clipboard, shelf),
         );
         tokio.spawn(async move {
             // Dropped when the engine is done, which is what `shutdown` hears.
@@ -661,8 +706,8 @@ struct Active {
     /// What the other desk said it is, once it has. `None` for good from one
     /// that predates saying so.
     remote_info: Option<RemoteInfo>,
-    /// The last clipboard text that crossed, so it is not sent straight back.
-    clipboard_guard: EchoGuard,
+    /// The clipboard, shared both ways.
+    exchange: Exchange,
     /// Set once a clipboard failure has been reported, so a machine with no
     /// clipboard says so once per session rather than on every copy.
     clipboard_reported: bool,
@@ -696,12 +741,34 @@ impl Active {
             remote_permissions: HostPermissions::default(),
             remote_person: PersonThere::default(),
             remote_info: None,
-            clipboard_guard: EchoGuard::default(),
+            exchange: Exchange::new(controller, remote.grouped()),
             clipboard_reported: false,
             channels_open: false,
             answered: false,
             auto_accept_files: false,
             transfers: Transfers::new(),
+        }
+    }
+
+    /// Host side: tells the clipboard whose turn it is, so that a copy the
+    /// person here makes is never taken for the controller's.
+    fn follow_person(&mut self) {
+        if let Some(host) = self.host.as_ref() {
+            self.exchange.person_there(host.input.held_back());
+        }
+    }
+
+    /// What both desks let the clipboard do now.
+    fn rules(&self, settings: &Settings) -> Rules {
+        Rules {
+            here: Allowed {
+                clipboard: settings.allow_clipboard,
+                files: settings.allow_files,
+            },
+            there: Allowed {
+                clipboard: !self.controller || self.remote_permissions.clipboard,
+                files: !self.controller || self.remote_permissions.files,
+            },
         }
     }
 
@@ -847,6 +914,7 @@ async fn drive(
     mut commands: mpsc::UnboundedReceiver<Command>,
     ui: Emitter,
     frames: Arc<FrameSlot>,
+    (clipboard, shelf): (ClipboardWorker, Shelf),
 ) {
     // Kept here and not read from the settings later: a saved draft may predate
     // the ID a relay has given since.
@@ -859,14 +927,17 @@ async fn drive(
     // The last dial failure toasted, so a relay that stays down is announced
     // once rather than on every retry. Cleared when the relay welcomes us.
     let mut relay_problem: Option<DialError> = None;
-    // The app's one clipboard owner; see `ClipboardWorker` for why it outlives
-    // every session.
-    let clipboard = ClipboardWorker::spawn();
-    // Host side: clipboard reads made after an injected copy, tagged with the
-    // session they belong to, so one that finishes after its session ended is
-    // never sent to the next one.
-    let (copied_tx, mut copied_rx) =
-        mpsc::unbounded_channel::<(SessionId, Result<Option<String>, ClipboardError>)>();
+    let (clipboard_tx, mut clipboard_rx) = mpsc::unbounded_channel::<(SessionId, Event)>();
+    let io = Io {
+        clipboard,
+        shelf: shelf.clone(),
+        events: clipboard_tx,
+    };
+    tokio::task::spawn_blocking(move || shelf.sweep());
+    let mut clipboard_tick = tokio::time::interval(WATCH);
+    clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Controller side: whether the other desk's window has the keyboard.
+    let mut focused = false;
     // Transfer tasks report here when their bytes are done moving.
     let (transfer_tx, mut transfer_rx) = mpsc::unbounded_channel::<TransferDone>();
     // Host side: what the capture thread is showing, tagged with its session so
@@ -915,6 +986,7 @@ async fn drive(
         }
 
         let redial_at = redial.wake();
+        let clipboard_at = active.as_ref().and_then(|a| a.exchange.deadline());
         tokio::select! {
             Some(command) = commands.recv() => {
                 match command {
@@ -1067,8 +1139,13 @@ async fn drive(
                         }
                     }
                     Command::RemoteInput(event) => {
-                        if let Some(a) = active.as_ref().filter(|a| a.controller) {
-                            let _ = a.peer.send_control(&ControlMessage::Input { event }).await;
+                        if let Some(a) = active.as_mut().filter(|a| a.controller) {
+                            if a.exchange.is_clear() {
+                                let _ = a.peer.send_control(&ControlMessage::Input { event }).await;
+                            } else {
+                                let todo = a.exchange.input(event, Instant::now());
+                                exchange(a, todo, &io, &ui).await;
+                            }
                         }
                     }
                     Command::SendKeys(codes) => {
@@ -1089,20 +1166,36 @@ async fn drive(
                             let _ = a.peer.send_control(&ControlMessage::Chat { text, at }).await;
                         }
                     }
-                    Command::ShareClipboard(text) => {
+                    Command::Paste { text, keys } => {
                         if let Some(a) = active.as_mut().filter(|a| a.controller) {
-                            share_clipboard(a, &settings, text, &ui).await;
+                            let rules = a.rules(&settings);
+                            let todo = a.exchange.paste(text, keys, rules, Instant::now());
+                            exchange(a, todo, &io, &ui).await;
                         }
                     }
                     Command::SendMyClipboard => {
-                        if let Some(a) = active.as_ref().filter(|a| a.controller) {
-                            // Off this loop: another program can keep a read
-                            // waiting for seconds.
-                            let (session_id, clipboard, tx) =
-                                (a.session_id, clipboard.clone(), copied_tx.clone());
-                            tokio::spawn(async move {
-                                let _ = tx.send((session_id, clipboard.read().await));
-                            });
+                        if let Some(a) = active.as_mut().filter(|a| a.controller) {
+                            let todo = a.exchange.send_mine(a.rules(&settings));
+                            exchange(a, todo, &io, &ui).await;
+                        }
+                    }
+                    Command::FetchClipboard => {
+                        if let Some(a) = active.as_mut().filter(|a| a.controller) {
+                            let todo = a.exchange.fetch();
+                            exchange(a, todo, &io, &ui).await;
+                        }
+                    }
+                    Command::OnlyWatch => {
+                        if let Some(a) = active.as_mut().filter(|a| a.controller) {
+                            let todo = a.exchange.only_watch();
+                            exchange(a, todo, &io, &ui).await;
+                        }
+                    }
+                    Command::ClipboardFocus(on) => {
+                        focused = on;
+                        if let Some(a) = active.as_mut().filter(|a| a.controller && a.channels_open) {
+                            let todo = a.exchange.focus(on, a.rules(&settings));
+                            exchange(a, todo, &io, &ui).await;
                         }
                     }
                     Command::SwitchDisplay(source_id) => {
@@ -1129,7 +1222,10 @@ async fn drive(
                     }
                     Command::CancelTransfer(id) => {
                         if let Some(a) = active.as_mut() {
-                            cancel_transfer(a, id, &ui).await;
+                            match a.exchange.cancel(id) {
+                                Some(todo) => exchange(a, todo, &io, &ui).await,
+                                None => cancel_transfer(a, id, &ui).await,
+                            }
                         }
                     }
                 }
@@ -1240,6 +1336,11 @@ async fn drive(
                         Some(a) if is_file_message(&msg) => {
                             on_file_control(msg, &settings, a, &ui, &transfer_tx).await;
                         }
+                        Some(a) if is_clipboard_message(&msg) => {
+                            let rules = a.rules(&settings);
+                            let todo = a.exchange.on_message(msg, rules, Instant::now());
+                            exchange(a, todo, &io, &ui).await;
+                        }
                         other => {
                             if let (Some(a), ControlMessage::DeskInfo { unattended, .. }) =
                                 (other.as_deref(), &msg)
@@ -1248,7 +1349,7 @@ async fn drive(
                                     redial.host_said(*unattended);
                                 }
                             }
-                            handle_control(msg, &settings, other, &ui, &clipboard, &copied_tx).await;
+                            handle_control(msg, &settings, other, &ui, &io, focused).await;
                         }
                     },
                     SessionEvent::VideoFrame { data, .. } => {
@@ -1262,7 +1363,10 @@ async fn drive(
                         }
                     }
                     SessionEvent::BulkChunk { transfer_id, seq, payload } => {
-                        match active.as_ref().and_then(|a| a.transfers.inbox(transfer_id)) {
+                        let inbox = active.as_ref().and_then(|a| {
+                            a.transfers.inbox(transfer_id).or_else(|| a.exchange.inbox(transfer_id))
+                        });
+                        match inbox {
                             // Awaited: the writer never waits on this loop, so
                             // a full inbox is back-pressure on the sender, not
                             // a deadlock. See `transfers::INBOX_CHUNKS`.
@@ -1357,11 +1461,30 @@ async fn drive(
                 }
             }
 
-            Some((session_id, read)) = copied_rx.recv() => {
-                match active.as_mut().filter(|a| a.session_id == session_id) {
-                    Some(a) if a.controller => send_my_clipboard(a, &settings, read, &ui).await,
-                    Some(a) => send_copied_text(a, &settings, read, &ui).await,
-                    None => {}
+            _ = clipboard_tick.tick(), if active.as_ref().is_some_and(|a| a.channels_open) => {
+                if let Some(a) = active.as_mut() {
+                    a.follow_person();
+                    if a.exchange.wants_watching(a.rules(&settings)) {
+                        io.watch(a.session_id);
+                    }
+                }
+            }
+
+            () = tokio::time::sleep_until(clipboard_at.unwrap_or_else(Instant::now).into()),
+                if clipboard_at.is_some() =>
+            {
+                if let Some(a) = active.as_mut() {
+                    let todo = a.exchange.expire(Instant::now());
+                    exchange(a, todo, &io, &ui).await;
+                }
+            }
+
+            Some((session_id, event)) = clipboard_rx.recv() => {
+                if let Some(a) = active.as_mut().filter(|a| a.session_id == session_id) {
+                    a.follow_person();
+                    let rules = a.rules(&settings);
+                    let todo = event.tell(&mut a.exchange, rules, Instant::now());
+                    exchange(a, todo, &io, &ui).await;
                 }
             }
 
@@ -1550,100 +1673,25 @@ fn lock_host_screen(peer: &Arc<PeerSession>, host: &Hosting) {
     });
 }
 
-/// Controller side: sends the text about to be pasted on the host.
-async fn share_clipboard(active: &mut Active, settings: &Settings, text: String, ui: &Emitter) {
-    // Both ends have to agree: this desk's own setting, and what the host said
-    // it allows. The host enforces its side regardless.
-    if !settings.allow_clipboard || !active.remote_permissions.clipboard {
+/// Does what sharing the clipboard came to.
+async fn exchange(active: &Active, todo: Vec<Do>, io: &Io, ui: &Emitter) {
+    if todo.is_empty() {
         return;
     }
-    if !active.clipboard_guard.worth_sending(&text) {
-        return;
-    }
-    if !clipboard::fits_control_channel(&text) {
-        ui.toast(
-            true,
-            format!(
-                "That clipboard text is too large to paste remotely ({}); up to about {} is shared",
-                crate::widgets::format_bytes(text.len() as u64),
-                crate::widgets::format_bytes(remu_proto::MAX_CONTROL_MESSAGE_BYTES as u64),
-            ),
-        );
-        return;
-    }
-    match active
-        .peer
-        .send_control(&ControlMessage::Clipboard { text: text.clone() })
-        .await
-    {
-        Ok(()) => active.clipboard_guard.synced(&text),
-        Err(err) => tracing::debug!(%err, "could not send clipboard text"),
-    }
-}
-
-/// Controller side: sends the clipboard because the user asked for it, so
-/// every way it can come to nothing is said.
-async fn send_my_clipboard(
-    active: &mut Active,
-    settings: &Settings,
-    read: Result<Option<String>, ClipboardError>,
-    ui: &Emitter,
-) {
-    match read {
-        Ok(Some(text)) if !text.is_empty() => {
-            // Asked for by hand: it goes again even if it went before.
-            active.clipboard_guard = EchoGuard::default();
-            share_clipboard(active, settings, text.clone(), ui).await;
-            if !active.clipboard_guard.worth_sending(&text) {
-                ui.toast(false, "Clipboard sent");
-            }
-        }
-        Ok(_) => ui.toast(true, "Your clipboard has no text"),
-        Err(err) => ui.toast(true, err.to_string()),
-    }
-}
-
-/// Host side: sends what an injected copy put on this machine's clipboard.
-async fn send_copied_text(
-    active: &mut Active,
-    settings: &Settings,
-    read: Result<Option<String>, ClipboardError>,
-    ui: &Emitter,
-) {
-    if !settings.allow_clipboard {
-        return;
-    }
-    let text = match read {
-        Ok(Some(text)) => text,
-        // Nothing textual was copied — an image, a file, or a Ctrl+C that was
-        // a terminal's interrupt rather than a copy.
-        Ok(None) => return,
-        Err(err) => {
-            active.clipboard_failed(ui, &err);
-            return;
-        }
+    let ui = ui.clone();
+    let tell = move |note| match note {
+        Note::Row(row) => ui.send(Update::Transfer(row)),
+        Note::Toast { error, text } => ui.toast(error, text),
+        note => ui.send(Update::Clipboard(note)),
     };
-    if !active.clipboard_guard.worth_sending(&text) {
-        return;
-    }
-    if !clipboard::fits_control_channel(&text) {
-        ui.toast(
-            true,
-            format!(
-                "The text just copied is too large to share with the other desk ({})",
-                crate::widgets::format_bytes(text.len() as u64)
-            ),
-        );
-        return;
-    }
-    match active
-        .peer
-        .send_control(&ControlMessage::Clipboard { text: text.clone() })
-        .await
-    {
-        Ok(()) => active.clipboard_guard.synced(&text),
-        Err(err) => tracing::debug!(%err, "could not send clipboard text"),
-    }
+    io.run(
+        todo,
+        active.controller,
+        active.session_id,
+        &active.peer,
+        &tell,
+    )
+    .await;
 }
 
 /// Whether a failed relay dial deserves a toast: only when it is not the
@@ -2737,6 +2785,7 @@ async fn on_channels_open(active: &mut Active, settings: &Settings, ui: &Emitter
     let info = ControlMessage::DeskInfo {
         os: DeskOs::current(),
         unattended: !active.controller && active.auto_accept_files,
+        clipboard_offers: true,
     };
     if let Err(err) = active.peer.send_control(&info).await {
         tracing::debug!(%err, "could not say what this desk runs");
@@ -2870,8 +2919,8 @@ async fn handle_control(
     settings: &Settings,
     active: Option<&mut Active>,
     ui: &Emitter,
-    clipboard: &ClipboardWorker,
-    copied: &mpsc::UnboundedSender<(SessionId, Result<Option<String>, ClipboardError>)>,
+    io: &Io,
+    focused: bool,
 ) {
     let Some(active) = active else { return };
     match msg {
@@ -2882,6 +2931,8 @@ async fn handle_control(
                 return;
             }
             let mut copy = clipboard::is_copy_shortcut(&event);
+            active.follow_person();
+            active.exchange.remote_input(&event, Instant::now());
             if let Some(host) = active.host.as_ref() {
                 // Dropped, so nothing of it will reach the clipboard: what is
                 // there is the person's own.
@@ -2889,15 +2940,9 @@ async fn handle_control(
                 host.input.event(event);
             }
             // The copy has only just been injected; the application it went to
-            // updates the clipboard a moment later, so the read waits for it
-            // off the event loop and comes back through `copied`.
+            // updates the clipboard a moment later.
             if copy && settings.allow_clipboard {
-                let (clipboard, copied, session_id) =
-                    (clipboard.clone(), copied.clone(), active.session_id);
-                tokio::spawn(async move {
-                    tokio::time::sleep(clipboard::READ_AFTER_COPY).await;
-                    let _ = copied.send((session_id, clipboard.read().await));
-                });
+                io.look_after(clipboard::READ_AFTER_COPY, active.session_id, Why::Copied);
             }
         }
         ControlMessage::Clipboard { text } => {
@@ -2911,12 +2956,13 @@ async fn handle_control(
             // that follows it on this same channel is injected, so it waits —
             // boundedly — for the clipboard to take it. A controller has
             // nothing waiting behind it.
-            match clipboard.set(text.clone(), clipboard::SET_TIMEOUT).await {
-                Ok(()) => {
-                    active.clipboard_guard.synced(&text);
-                    if active.controller {
-                        ui.toast(false, "Copied from the other desk");
-                    }
+            let put = io
+                .clipboard
+                .put_within(Content::Text(text.clone()), clipboard::SET_TIMEOUT);
+            match put.await {
+                Ok(mark) => {
+                    let todo = active.exchange.text_placed(&text, mark);
+                    exchange(active, todo, io, ui).await;
                 }
                 Err(err) => active.clipboard_failed(ui, &err),
             }
@@ -2983,7 +3029,12 @@ async fn handle_control(
             }
         }
         ControlMessage::RequestKeyframe => {}
-        ControlMessage::DeskInfo { os, unattended } => {
+        ControlMessage::DeskInfo {
+            os,
+            unattended,
+            clipboard_offers,
+        } => {
+            active.exchange.peer_takes_offers(clipboard_offers);
             // A host has no use for its controller's claim to be unattended.
             active.remote_info = Some(RemoteInfo {
                 unattended: active.controller && unattended,
@@ -3003,6 +3054,7 @@ async fn handle_control(
         }
         ControlMessage::LockScreenFailed => {}
         ControlMessage::InputHeld { by } if active.controller => {
+            active.exchange.person_there(by.is_some());
             let mut heard = active
                 .remote_person
                 .lock()
@@ -3020,7 +3072,15 @@ async fn handle_control(
         // one would be taking orders about its own permissions from the peer.
         ControlMessage::Permissions(permissions) if active.controller => {
             active.remote_permissions = permissions;
-            ui.send(Update::Permissions(permissions))
+            ui.send(Update::Permissions(permissions));
+            // The first of these comes as the session opens, after the host
+            // has said what it understands.
+            let rules = active.rules(settings);
+            let mut todo = active.exchange.focus(focused, rules);
+            if todo.is_empty() {
+                todo = active.exchange.share(rules);
+            }
+            exchange(active, todo, io, ui).await;
         }
         ControlMessage::Permissions(_) => {}
         ControlMessage::CursorPos { .. } => {}
@@ -3029,7 +3089,18 @@ async fn handle_control(
         | ControlMessage::FileAccept { .. }
         | ControlMessage::FileRefuse { .. }
         | ControlMessage::FileEnd { .. }
-        | ControlMessage::FileCancel { .. } => {}
+        | ControlMessage::FileCancel { .. }
+        | ControlMessage::FileSaved { .. } => {}
+        ControlMessage::InputStatus { blocked } if active.controller => {
+            ui.send(Update::InputBlocked(blocked));
+        }
+        ControlMessage::InputStatus { .. } => {}
+        // Routed to the clipboard's side of the session as well.
+        ControlMessage::ClipboardOffer(_)
+        | ControlMessage::ClipboardFetch { .. }
+        | ControlMessage::ClipboardEnd { .. }
+        | ControlMessage::ClipboardReady { .. }
+        | ControlMessage::ClipboardDrop { .. } => {}
     }
 }
 
@@ -3041,6 +3112,18 @@ fn is_file_message(msg: &ControlMessage) -> bool {
             | ControlMessage::FileRefuse { .. }
             | ControlMessage::FileEnd { .. }
             | ControlMessage::FileCancel { .. }
+            | ControlMessage::FileSaved { .. }
+    )
+}
+
+fn is_clipboard_message(msg: &ControlMessage) -> bool {
+    matches!(
+        msg,
+        ControlMessage::ClipboardOffer(_)
+            | ControlMessage::ClipboardFetch { .. }
+            | ControlMessage::ClipboardEnd { .. }
+            | ControlMessage::ClipboardReady { .. }
+            | ControlMessage::ClipboardDrop { .. }
     )
 }
 
@@ -3223,6 +3306,28 @@ async fn on_file_control(
                 )));
             }
             announce(active, ui).await;
+        }
+        ControlMessage::FileSaved {
+            transfer_id,
+            name,
+            folder,
+        } => {
+            // Only about a file that was sent, and the names are the other
+            // desk's to choose, so they are made safe to show.
+            if let Some((sent_as, size)) = active.transfers.take_sent(transfer_id) {
+                let landed = TransferPhase::Landed {
+                    folder: sanitize_filename(&folder),
+                    name: sanitize_filename(&name),
+                };
+                ui.send(Update::Transfer(transfers::row(
+                    transfer_id,
+                    &sent_as,
+                    size,
+                    size,
+                    true,
+                    landed,
+                )));
+            }
         }
         _ => {}
     }
@@ -3449,7 +3554,17 @@ async fn finish_transfer(active: &mut Active, done: TransferDone, ui: &Emitter) 
                 return;
             };
             let phase = match result {
-                Ok(path) => TransferPhase::Saved(path),
+                Ok(path) => {
+                    let _ = active
+                        .peer
+                        .send_control(&ControlMessage::FileSaved {
+                            transfer_id,
+                            name: display_name(&path),
+                            folder: path.parent().map(display_name).unwrap_or_default(),
+                        })
+                        .await;
+                    TransferPhase::Saved(path)
+                }
                 Err(err) => {
                     let _ = active
                         .peer
@@ -3654,6 +3769,139 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn hosting(peer: Arc<PeerSession>, let_in_without_asking: bool) -> Active {
+        let (remote, session_id) = (peer_id(222_222_222), SessionId::random());
+        let mut active = Active::new(peer, remote, session_id, false);
+        active.auto_accept_files = let_in_without_asking;
+        active
+    }
+
+    async fn a_peer(role: Role) -> (Arc<PeerSession>, mpsc::Receiver<SessionEvent>) {
+        let (tx, events) = mpsc::channel(256);
+        let session_id = SessionId::random();
+        let remote = peer_id(222_222_222);
+        let peer = PeerSession::new(session_id, role, remote, IceConfig::default(), tx).await;
+        (Arc::new(peer.expect("a peer connection")), events)
+    }
+
+    fn saving_to(folder: &std::path::Path) -> Settings {
+        Settings {
+            download_dir: folder.display().to_string(),
+            ..Settings::default()
+        }
+    }
+
+    fn a_file_of_three_bytes() -> ControlMessage {
+        ControlMessage::FileMeta {
+            transfer_id: Uuid::from_u128(1),
+            name: "notes.txt".into(),
+            size: 3,
+            mime: "text/plain".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_desk_with_somebody_at_it_asks_about_a_file() {
+        for nobody_there in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let mut active = hosting(a_peer(Role::Host).await.0, nobody_there);
+            let (ui, rx) = emitter([64; 4]);
+            let (done, _done) = mpsc::unbounded_channel();
+            on_file_control(
+                a_file_of_three_bytes(),
+                &saving_to(folder.path()),
+                &mut active,
+                &ui,
+                &done,
+            )
+            .await;
+            let updates = drain(&ui, &rx);
+            let asked = updates
+                .iter()
+                .any(|u| matches!(u, Update::Transfer(row) if row.phase == TransferPhase::Offered));
+            assert_eq!(asked, !nobody_there, "{updates:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "binds real sockets and runs ICE; needs a usable network interface"]
+    async fn a_file_for_a_desk_with_nobody_at_it_lands_and_the_sender_hears_where() {
+        let (sender, mut from_host) = a_peer(Role::Controller).await;
+        let (host, mut from_sender) = a_peer(Role::Host).await;
+        let offer = sender.create_offer().await.unwrap();
+        let answer = host.accept_offer(offer).await.unwrap();
+        sender.accept_answer(answer).await.unwrap();
+        let mut open = 0;
+        while open < 2 {
+            let (event, other) = tokio::select! {
+                Some(event) = from_host.recv() => (event, &host),
+                Some(event) = from_sender.recv() => (event, &sender),
+                () = tokio::time::sleep(Duration::from_secs(20)) => panic!("never connected"),
+            };
+            match event {
+                SessionEvent::LocalIce(candidate) => {
+                    let _ = other.add_ice(candidate).await;
+                }
+                SessionEvent::ChannelsOpen => open += 1,
+                _ => {}
+            }
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let settings = saving_to(folder.path());
+        let mut active = hosting(host, true);
+        let (ui, rx) = emitter([64; 4]);
+        let (done_tx, mut done) = mpsc::unbounded_channel();
+        on_file_control(
+            a_file_of_three_bytes(),
+            &settings,
+            &mut active,
+            &ui,
+            &done_tx,
+        )
+        .await;
+
+        let transfer_id = Uuid::from_u128(1);
+        let inbox = active.transfers.inbox(transfer_id).expect("it was taken");
+        let payload = bytes::Bytes::from_static(b"abc");
+        inbox
+            .send(Inbound::Chunk { seq: 0, payload })
+            .await
+            .unwrap();
+        let end = ControlMessage::FileEnd {
+            transfer_id,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        on_file_control(end, &settings, &mut active, &ui, &done_tx).await;
+        let ended = tokio::time::timeout(Duration::from_secs(10), done.recv()).await;
+        finish_transfer(&mut active, ended.unwrap().unwrap(), &ui).await;
+
+        let landed = folder.path().join("notes.txt");
+        assert_eq!(std::fs::read(&landed).unwrap(), b"abc");
+        assert!(drain(&ui, &rx).iter().any(
+            |u| matches!(u, Update::Transfer(row) if row.phase == TransferPhase::Saved(landed.clone()))
+        ));
+        let mut heard = Vec::new();
+        while heard.len() < 2 {
+            let event = tokio::time::timeout(Duration::from_secs(10), from_host.recv()).await;
+            if let SessionEvent::Control(message) = event.unwrap().unwrap() {
+                heard.push(message);
+            }
+        }
+        let folder = display_name(folder.path());
+        assert_eq!(
+            heard,
+            [
+                ControlMessage::FileAccept { transfer_id },
+                ControlMessage::FileSaved {
+                    transfer_id,
+                    name: "notes.txt".into(),
+                    folder,
+                },
+            ]
+        );
     }
 
     fn saved_row() -> TransferRow {

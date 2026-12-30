@@ -22,9 +22,10 @@ use crate::hold::Hold;
 use crate::screens;
 use crate::special_keys;
 use crate::stage_view::ViewMode;
-use crate::state::{Action, AppState, SessionUi, SidePanel};
+use crate::state::{input_blocked_text, Action, AppState, SessionUi, SidePanel};
 use crate::theme::{ease, motion, radius, Face, Palette};
 use crate::views::session::{can_send_files, end_session};
+use crate::widgets;
 
 /// Below this there is no room for a word under every icon.
 const ROOMY: f32 = 960.0;
@@ -239,11 +240,17 @@ pub(super) fn show(
     reveal.grab = false;
 }
 
+/// The host's own system throws away what is sent. It is sent all the same: that
+/// is what makes the host look again whether it still does.
+const BLOCKED: &str = "Your keys don't get through";
+
 /// The one thing about the session that must not be missed while the toolbar
 /// is away.
 pub(super) fn warning(session: &SessionUi) -> Option<&'static str> {
     if let Some(hold) = Hold::of(session) {
         Some(hold.short())
+    } else if session.input_blocked.is_some() {
+        Some(BLOCKED)
     } else if session.pending_offers() > 0 {
         Some("File waiting")
     } else if session.unread > 0 {
@@ -472,9 +479,12 @@ impl Who {
         let name = Face::Strong.line_galley(ctx, &session.remote_label(), p.text, 168.0);
         let piece = |text: &str, ink| Face::Small.line_galley(ctx, text, ink, 168.0);
         // Files and messages are counted on their own buttons.
-        let cannot = Hold::of(session).filter(|hold| !hold.needs_saying());
+        let cannot = match Hold::of(session) {
+            Some(hold) => (!hold.needs_saying()).then(|| hold.short()),
+            None => session.input_blocked.map(|_| BLOCKED),
+        };
         let line = match (cannot, session.stats) {
-            (Some(hold), _) => vec![piece(hold.short(), p.warn)],
+            (Some(why), _) => vec![piece(why, p.warn)],
             (None, Some(stats)) => {
                 let slow = if stats.rtt_ms > SLOW_MS {
                     p.warn
@@ -501,6 +511,9 @@ impl Who {
         let mut details = vec![session.remote.grouped()];
         if let Some((_, [w, h])) = session.frame.as_ref() {
             details.push(format!("Picture {w} by {h}"));
+        }
+        if let Some(why) = session.input_blocked {
+            details.push(input_blocked_text(why, &session.remote_label()));
         }
         if let Some(stats) = session.stats {
             details.push(format!(
@@ -989,7 +1002,7 @@ fn split_shortcut(label: &str) -> (&str, &str) {
         .unwrap_or((label, ""))
 }
 
-/// Whether text copied on one desk can be pasted on the other, in words.
+/// Whether what is copied on one desk can be pasted on the other, in words.
 fn clipboard_state(state: &AppState, session: &SessionUi) -> Result<&'static str, &'static str> {
     if !state.saved.allow_clipboard {
         Err("Off in your Settings")
@@ -999,9 +1012,20 @@ fn clipboard_state(state: &AppState, session: &SessionUi) -> Result<&'static str
         Err("Available once connected")
     } else if session.view_only {
         Err("Nothing is sent while View only is on")
+    } else if session.permissions.files {
+        Ok("Copy on one desk, paste on the other: text, pictures and files.")
     } else {
-        Ok("Text is shared both ways")
+        Ok("Copy on one desk, paste on the other: text and pictures. They have files switched off.")
     }
+}
+
+/// What crossed last, and which way.
+fn last_crossed(session: &SessionUi) -> Option<String> {
+    let (shared, sent) = session.clipboard.last.as_ref()?;
+    let what = shared.words();
+    let size = widgets::format_bytes(shared.size);
+    let way = if *sent { "sent there" } else { "copied there" };
+    Some(format!("Last: {what}, {size}, {way}"))
 }
 
 fn clipboard_menu(
@@ -1013,13 +1037,42 @@ fn clipboard_menu(
 ) {
     menu(tool, p, |ui| {
         aside(ui, p, shared.unwrap_or_else(|why| why));
+        if let Some(last) = last_crossed(session).filter(|_| shared.is_ok()) {
+            aside(ui, p, &last);
+        }
+        if session.clipboard.asks && shared.is_ok() {
+            // Only a Mac says this about itself.
+            aside(
+                ui,
+                p,
+                "This Mac asks before Remu may see what you copied, so it is sent when you paste \
+                 with the keyboard. To share it always, allow Remu in System Settings, Privacy & \
+                 Security, Paste from Other Apps.",
+            );
+        }
+        let remote = session.remote_label();
+        if let Some(waiting) = session
+            .clipboard
+            .waiting
+            .as_ref()
+            .filter(|_| shared.is_ok())
+        {
+            let size = widgets::format_bytes(waiting.size);
+            let row = MenuRow::new(&format!("Bring {} here", waiting.words()))
+                .icon(icons::ARROW_DOWN)
+                .shortcut(&size)
+                .show(ui, p);
+            if tip(row, format!("Copied on {remote}, for you to paste")).clicked() {
+                out.push(Action::FetchClipboard);
+            }
+        }
         // Reading it is what the row does, so it says nothing of what is on
         // the clipboard until then.
         let row = MenuRow::new("Send my clipboard now")
             .icon(icons::CLIPBOARD_TEXT)
             .enabled(shared.is_ok(), "")
             .show(ui, p);
-        if tip(row, format!("For {} to paste", session.remote_label())).clicked() {
+        if tip(row, format!("For {remote} to paste, with a menu there too")).clicked() {
             out.push(Action::SendMyClipboard);
         }
     });

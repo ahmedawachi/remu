@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::clipboard::{ClipboardOffer, ClipboardRefusal};
 use crate::input::InputEvent;
 
 /// Label of the ordered, reliable channel carrying [`ControlMessage`] as JSON.
@@ -55,13 +56,13 @@ pub struct DisplayInfo {
     /// Why not, when it does not accept input. A host from before the field
     /// says nothing, and so does one that does accept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_block: Option<InputBlock>,
+    pub input_block: Option<WatchOnly>,
 }
 
 /// Why a display can be watched and not controlled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum InputBlock {
+pub enum WatchOnly {
     /// The host's system does not say where on its desktop the display is, so
     /// there is nowhere to put a click meant for it.
     PlaceUnknown,
@@ -169,6 +170,23 @@ pub enum InputDevice {
     Other,
 }
 
+/// Why nothing the controller presses or clicks has any effect on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InputBlock {
+    /// The host's system has not allowed Remu to use the keyboard and mouse:
+    /// Accessibility on a Mac.
+    NotAllowed,
+    /// The window in front there runs with more rights than Remu, and Windows
+    /// lets nothing Remu sends reach it.
+    Elevated,
+    /// The host's system gave no way in at all.
+    Unavailable,
+    /// A reason from a newer host that this build does not know.
+    #[serde(other)]
+    Other,
+}
+
 /// Periodic link telemetry, host to controller, for the session status line.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,6 +290,11 @@ pub enum ControlMessage {
         /// it can begin again the same way. A controller sends false.
         #[serde(default)]
         unattended: bool,
+        /// This desk understands [`ClipboardOffer`](Self::ClipboardOffer) and
+        /// the messages that follow it: pictures, long text and files. Absent
+        /// from a desk that predates them, which shares short text only.
+        #[serde(default)]
+        clipboard_offers: bool,
     },
     /// Controller to host: lock the host's screen. Its own message because the
     /// shortcut that does it cannot be injected on Windows. Ignored by a host
@@ -324,6 +347,48 @@ pub enum ControlMessage {
     FileCancel {
         transfer_id: Uuid,
         reason: TransferError,
+    },
+    /// Receiver to sender: the file is verified and in place. Sent only after
+    /// `FileEnd`; a receiver that predates it says nothing, and the sender
+    /// then knows only that every byte left.
+    #[serde(rename_all = "camelCase")]
+    FileSaved {
+        transfer_id: Uuid,
+        /// What it was saved as, which is another name than announced when
+        /// that one was taken.
+        name: String,
+        /// The last part of the folder's path, never the whole of it.
+        folder: String,
+    },
+    /// Either direction: this desk's clipboard holds something that does not
+    /// fit in `Clipboard`. Only sent to a desk whose `DeskInfo` said it
+    /// understands. Answered with `ClipboardFetch` or `ClipboardDrop`.
+    ClipboardOffer(ClipboardOffer),
+    /// Send what was offered, on the bulk channel, under the offer's id.
+    ClipboardFetch {
+        id: Uuid,
+    },
+    /// Sent after the final chunk, as `FileEnd` is.
+    ClipboardEnd {
+        id: Uuid,
+        sha256: String,
+    },
+    /// Receiver to sender: it is on this desk's clipboard now, so a paste here
+    /// finds it.
+    ClipboardReady {
+        id: Uuid,
+    },
+    /// Either side: this offer is over, and why.
+    ClipboardDrop {
+        id: Uuid,
+        reason: ClipboardRefusal,
+    },
+    /// Host to controller: whether the host's system lets keys and clicks
+    /// through. `None` once it does again. Sent when that changes, and only
+    /// after it has been a problem.
+    InputStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked: Option<InputBlock>,
     },
 }
 
@@ -480,7 +545,7 @@ mod tests {
                         height: 2160,
                         primary: false,
                         accepts_input: false,
-                        input_block: Some(InputBlock::TwoAlike),
+                        input_block: Some(WatchOnly::TwoAlike),
                     },
                 ],
                 active: "display:1".into(),
@@ -496,6 +561,12 @@ mod tests {
             ControlMessage::DeskInfo {
                 os: DeskOs::Windows,
                 unattended: true,
+                clipboard_offers: true,
+            },
+            ControlMessage::FileSaved {
+                transfer_id: id,
+                name: "report (2).pdf".into(),
+                folder: "Downloads".into(),
             },
             ControlMessage::LockScreen,
             ControlMessage::LockScreenFailed,
@@ -630,11 +701,12 @@ mod tests {
         let json = serde_json::to_string(&ControlMessage::DeskInfo {
             os: DeskOs::Macos,
             unattended: false,
+            clipboard_offers: true,
         })
         .unwrap();
         assert_eq!(
             json,
-            r#"{"kind":"desk-info","os":"macos","unattended":false}"#
+            r#"{"kind":"desk-info","os":"macos","unattended":false,"clipboardOffers":true}"#
         );
     }
 
@@ -646,7 +718,9 @@ mod tests {
             ControlMessage::DeskInfo {
                 os: DeskOs::Other,
                 unattended: false,
-            }
+                clipboard_offers: false,
+            },
+            "a desk that does not mention offers must not be sent any"
         );
     }
 
@@ -697,11 +771,11 @@ mod tests {
         assert_eq!(read("").input_block, None);
         assert_eq!(
             read(r#","inputBlock":"place-unknown""#).input_block,
-            Some(InputBlock::PlaceUnknown)
+            Some(WatchOnly::PlaceUnknown)
         );
         assert_eq!(
             read(r#","inputBlock":"behind-a-curtain""#).input_block,
-            Some(InputBlock::Other)
+            Some(WatchOnly::Other)
         );
         // A display that takes input says nothing about it, as before.
         let mut plain = read("");

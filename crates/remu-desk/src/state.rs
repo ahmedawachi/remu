@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 
 use remu_input::permissions::PermissionState;
 use remu_proto::{
-    ConnectionRecord, DeskOs, DisplayInfo, HostPermissions, IdStatus, InputDevice, InputEvent,
-    PeerId, RejectReason, SessionId, SessionStats, Settings, TransferError,
+    ClipboardKind, ConnectionRecord, DeskOs, DisplayInfo, HostPermissions, IdStatus, InputBlock,
+    InputDevice, InputEvent, PeerId, RejectReason, SessionId, SessionStats, Settings,
+    TransferError,
 };
 use uuid::Uuid;
 
 use crate::autostart::Autostart;
+use crate::exchange::Note;
 use crate::hold::Hold;
 use crate::mac_setup::{MacSetup, Permission};
 use crate::reconnect::Reconnect;
@@ -334,14 +336,112 @@ pub enum TransferPhase {
     /// Outgoing: every byte, and the digest, are on their way. There is no
     /// receipt in the protocol, so this is as far as a sender can know.
     Sent,
+    /// Outgoing: the other desk says it has the file, and where: the name of
+    /// the folder, and the file's name there.
+    Landed {
+        folder: String,
+        name: String,
+    },
     /// Incoming: verified, and saved at this path.
     Saved(PathBuf),
+    /// Through the clipboard, either way: whoever pastes there now gets it.
+    OnClipboard,
     /// Incoming: this desk's user declined it.
     Declined,
     Cancelled {
         by_peer: bool,
     },
     Failed(TransferFailure),
+}
+
+/// Something that crossed, or can cross, through the clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    pub kind: ClipboardKind,
+    pub size: u64,
+    /// Files: how many things were copied, a folder being one.
+    pub items: u32,
+    /// Files: the name of the first.
+    pub label: String,
+}
+
+impl Shared {
+    /// What to call it in the middle of a sentence.
+    pub fn words(&self) -> String {
+        match (self.kind, self.items) {
+            (ClipboardKind::Image, _) => "a picture".into(),
+            (ClipboardKind::Files, 1) if !self.label.is_empty() => self.label.clone(),
+            (ClipboardKind::Files, 1) => "a file".into(),
+            (ClipboardKind::Files, n) => format!("{n} files"),
+            (ClipboardKind::Text | ClipboardKind::Other, _) => "text".into(),
+        }
+    }
+
+    /// The same at the start of one.
+    pub fn sentence(&self) -> String {
+        match (self.kind, self.items) {
+            (ClipboardKind::Image, _) => "The picture".into(),
+            (ClipboardKind::Files, 1) => self.name(),
+            (ClipboardKind::Files, n) => format!("What you copied ({n} files)"),
+            (ClipboardKind::Text | ClipboardKind::Other, _) => "The text".into(),
+        }
+    }
+
+    /// What its row under Files is called.
+    pub fn name(&self) -> String {
+        match (self.items, self.label.as_str()) {
+            (0 | 1, "") => "a file".into(),
+            (0 | 1, label) => label.to_owned(),
+            (n, "") => format!("{n} files"),
+            (n, label) => format!("{label} and {} more", n - 1),
+        }
+    }
+}
+
+/// The clipboard, as far as the session's screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardUi {
+    /// What crossed last, and whether it was sent from here.
+    pub last: Option<(Shared, bool)>,
+    /// Files copied on the other desk, too many bytes to fetch unasked.
+    pub waiting: Option<Shared>,
+    /// macOS asks before Remu can look at the clipboard here.
+    pub asks: bool,
+}
+
+impl ClipboardUi {
+    /// Takes the engine's word, and returns files that have just come up for
+    /// fetching: the one thing here somebody has to be told about.
+    pub fn apply(&mut self, note: Note) -> Option<Shared> {
+        match note {
+            Note::Crossed { shared, sent } => self.last = Some((shared, sent)),
+            Note::Waiting(waiting) => {
+                self.waiting.clone_from(&waiting);
+                return waiting;
+            }
+            Note::Asks(asks) => self.asks = asks,
+            // Both have updates of their own.
+            Note::Row(_) | Note::Toast { .. } => {}
+        }
+        None
+    }
+}
+
+/// Why nothing pressed here does anything there, for the controller's user.
+pub fn input_blocked_text(why: InputBlock, remote: &str) -> String {
+    match why {
+        InputBlock::NotAllowed => format!(
+            "{remote} does not let Remu use its mouse and keyboard yet. On that Mac, open System \
+             Settings, Privacy & Security, Accessibility, and switch Remu on. It works at once."
+        ),
+        InputBlock::Elevated => format!(
+            "The window in front on {remote} runs as administrator, so Windows ignores what Remu \
+             types and clicks in it. Run Remu as administrator there, or use another window."
+        ),
+        InputBlock::Unavailable | InputBlock::Other => {
+            format!("{remote} cannot take the mouse and keyboard from here. You can still watch.")
+        }
+    }
 }
 
 /// Why a transfer failed.
@@ -364,7 +464,9 @@ impl TransferPhase {
             Self::Accepted => 2,
             Self::Active => 3,
             Self::Sent
+            | Self::Landed { .. }
             | Self::Saved(_)
+            | Self::OnClipboard
             | Self::Declined
             | Self::Cancelled { .. }
             | Self::Failed(_) => 4,
@@ -386,7 +488,10 @@ impl TransferPhase {
     /// arrived damaged or that it stopped it.
     fn may_become(&self, next: &TransferPhase) -> bool {
         match self {
-            Self::Sent => matches!(next, Self::Failed(_) | Self::Cancelled { by_peer: true }),
+            Self::Sent => matches!(
+                next,
+                Self::Landed { .. } | Self::Failed(_) | Self::Cancelled { by_peer: true }
+            ),
             finished if finished.is_terminal() => false,
             _ => next.rank() >= self.rank(),
         }
@@ -440,6 +545,9 @@ impl TransferRow {
             TransferPhase::Active if self.outgoing => "sending".into(),
             TransferPhase::Active => "receiving".into(),
             TransferPhase::Sent => "sent".into(),
+            TransferPhase::Landed { folder, .. } => format!("saved in {folder} there"),
+            TransferPhase::OnClipboard if self.outgoing => "on the other clipboard".into(),
+            TransferPhase::OnClipboard => "on your clipboard, ready to paste".into(),
             TransferPhase::Saved(path) => format!("saved as {}", file_name(path)),
             TransferPhase::Declined => "declined".into(),
             TransferPhase::Cancelled { by_peer: true } => "cancelled by the other desk".into(),
@@ -489,6 +597,13 @@ pub fn transfer_toast(row: &TransferRow, new: bool, remote: &str) -> Option<(Toa
             ))
         }
         TransferPhase::Sent => Some((ToastKind::Ok, format!("Sent {name}"))),
+        TransferPhase::Landed { folder, .. } => {
+            Some((ToastKind::Ok, format!("{name} is on {remote}, in {folder}")))
+        }
+        TransferPhase::OnClipboard if !row.outgoing => Some((
+            ToastKind::Ok,
+            format!("{name} from {remote} is on your clipboard, ready to paste"),
+        )),
         TransferPhase::Failed(_) => {
             Some((ToastKind::Error, format!("{name}: {}", row.status_text())))
         }
@@ -545,6 +660,9 @@ pub struct SessionUi {
     pub panel: SidePanel,
     pub stats: Option<SessionStats>,
     pub permissions: HostPermissions,
+    pub clipboard: ClipboardUi,
+    /// Controller side: nothing sent takes effect there, and why.
+    pub input_blocked: Option<InputBlock>,
     /// Controller side: the system the host runs, once it has said. A host
     /// that predates saying so never does.
     pub host_os: Option<DeskOs>,
@@ -589,6 +707,8 @@ impl SessionUi {
             panel: SidePanel::None,
             stats: None,
             permissions: HostPermissions::default(),
+            clipboard: ClipboardUi::default(),
+            input_blocked: None,
             host_os: None,
             held_by_person: None,
             view_only: false,
@@ -631,7 +751,10 @@ impl SessionUi {
         let changed = existing.phase != row.phase;
         // Progress never runs backwards, and a finished file is all there.
         let transferred = match row.phase {
-            TransferPhase::Sent | TransferPhase::Saved(_) => row.size,
+            TransferPhase::Sent
+            | TransferPhase::Landed { .. }
+            | TransferPhase::Saved(_)
+            | TransferPhase::OnClipboard => row.size,
             _ => existing.transferred.max(row.transferred),
         };
         *existing = TransferRow { transferred, ..row };
@@ -1142,11 +1265,19 @@ pub enum Action {
     DeclineIncoming,
     EndSession,
     SendChat(String),
-    /// The text a paste into the remote screen is about to paste, for the host
-    /// to take onto its clipboard first. Pushed ahead of the keystroke.
-    ShareClipboard(String),
-    /// Read this computer's clipboard and share what text it holds.
+    /// The paste shortcut, meant for the other desk: `keys` is all of it, for
+    /// the engine to send once what is on the clipboard here is there. `text`
+    /// is what the window found on it, if it found any.
+    Paste {
+        text: Option<String>,
+        keys: Vec<InputEvent>,
+    },
+    /// Read this computer's clipboard and share what it holds.
     SendMyClipboard,
+    /// Bring the files copied on the other desk over to this clipboard.
+    FetchClipboard,
+    /// Show a received file in this system's file manager.
+    ShowInFolder(PathBuf),
     PickFiles,
     /// Files dropped onto the session window.
     SendFiles(Vec<PathBuf>),

@@ -24,6 +24,8 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 [target.'cfg(target_os = "windows")'.dependencies]
 # Moving the pointer to a monitor other than the primary, which enigo cannot.
 remu-win32 = { workspace = true }
+# Only to name the key type enigo converts to, so its line has to be enigo's.
+windows = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Which monitors X11 has, and which device an event came from. Enigo already

@@ -20,8 +20,9 @@ use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
 use crate::runtime::{now_ms, Command, Runtime, Update, Withdrawn};
 use crate::special_keys;
 use crate::state::{
-    transfer_toast, Action, AppState, CallingUi, DeskForm, DeskIdUi, Edit, IdStanding, LinkStatus,
-    RefusedField, RefusedUi, Route, SessionUi, SidePanel, ToastKind, TransferPhase,
+    input_blocked_text, transfer_toast, Action, AppState, CallingUi, DeskForm, DeskIdUi, Edit,
+    IdStanding, LinkStatus, RefusedField, RefusedUi, Route, SessionUi, SidePanel, ToastKind,
+    TransferPhase,
 };
 use crate::store::Store;
 use crate::theme::{self, Palette};
@@ -73,6 +74,8 @@ pub struct DeskApp {
     /// it comes back, because that is when someone returns from granting one
     /// in the system settings.
     focused: bool,
+    /// What the engine was last told by [`Self::follow_clipboard_focus`].
+    clipboard_focus: bool,
     /// When permissions were last read, for the re-check while one is missing.
     permissions_read_at: Instant,
     /// When the first frame was drawn, which the launch chain waits on so the
@@ -149,6 +152,7 @@ impl DeskApp {
             styled_with: palette,
             engine,
             focused: true,
+            clipboard_focus: false,
             permissions_read_at: Instant::now(),
             first_frame_at: None,
             fullscreen_for_session: false,
@@ -281,6 +285,31 @@ impl DeskApp {
                             *person.lock().unwrap_or_else(PoisonError::into_inner);
                     }
                 }
+                Update::InputBlocked(why) => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.input_blocked = why;
+                        let remote = session.remote_label();
+                        if let Some(text) = why.map(|why| input_blocked_text(why, &remote)) {
+                            self.toast_lasting(Duration::from_secs(12), ToastKind::Error, text);
+                        }
+                    }
+                }
+                Update::Clipboard(note) => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        let waiting = session.clipboard.apply(note);
+                        let remote = session.remote_label();
+                        if let Some(waiting) = waiting {
+                            let size = crate::widgets::format_bytes(waiting.size);
+                            let what = waiting.words();
+                            self.toast_lasting(
+                                Duration::from_secs(12),
+                                ToastKind::Info,
+                                format!("You copied {what} ({size}) on {remote}"),
+                            );
+                            self.offer_on_toast("Bring here", Action::FetchClipboard);
+                        }
+                    }
+                }
                 Update::Displays { displays, active } => {
                     if let Some(session) = self.state.session.as_mut() {
                         session.apply_display_list(displays, active);
@@ -329,6 +358,9 @@ impl DeskApp {
                     if let Some((kind, text)) = transfer_toast(&row, new, &session.remote_label()) {
                         if kind == ToastKind::Error || !panel_open {
                             self.toast(kind, text);
+                            if let TransferPhase::Saved(path) = row.phase {
+                                self.offer_on_toast("Show in folder", Action::ShowInFolder(path));
+                            }
                         }
                     }
                 }
@@ -362,14 +394,19 @@ impl DeskApp {
                         "That folder's name cannot be stored in the settings file; choose another",
                     ),
                 },
-                Update::Toast { error, text } => self.toast(
-                    if error {
+                Update::Toast { error, text } => {
+                    // The engine knows the other desk by its number only.
+                    let text = match self.state.session.as_ref() {
+                        Some(s) => text.replace(&s.remote.grouped(), &s.remote_label()),
+                        None => text,
+                    };
+                    let kind = if error {
                         ToastKind::Error
                     } else {
                         ToastKind::Ok
-                    },
-                    text,
-                ),
+                    };
+                    self.toast(kind, text);
+                }
                 Update::ControlAsked => self.answer_knock(),
                 Update::ScreenRecordingRefused => {
                     // Words alone are what left people stuck: bring back the
@@ -458,8 +495,29 @@ impl DeskApp {
     /// A toast that offers to take back what it reports.
     fn toast_undo(&mut self, text: impl Into<String>, undo: Action) {
         self.toast_lasting(ERROR_TOAST, ToastKind::Ok, text);
+        self.offer_on_toast("Undo", undo);
+    }
+
+    /// Puts a button on the toast just made.
+    fn offer_on_toast(&mut self, label: &'static str, action: Action) {
         if let Some(toast) = self.state.toasts.last_mut() {
-            toast.action = Some(("Undo", Box::new(undo)));
+            toast.expires_at = toast.expires_at.max(Instant::now() + ERROR_TOAST);
+            toast.action = Some((label, Box::new(action)));
+        }
+    }
+
+    /// Tells the engine when the other desk's window takes or loses the
+    /// keyboard: what was copied meanwhile has to be there before it is pasted.
+    fn follow_clipboard_focus(&mut self, focused: bool) {
+        let on = focused
+            && self
+                .state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.role_is_controller && !s.view_only);
+        if on != self.clipboard_focus {
+            self.clipboard_focus = on;
+            self.engine.send(Command::ClipboardFocus(on));
         }
     }
 
@@ -724,22 +782,28 @@ impl DeskApp {
                 }
                 self.engine.send(Command::SwitchDisplay(id));
             }
-            Action::ShareClipboard(text) => {
-                // Offered only where it can be accepted; the engine checks the
-                // same things again, and the host enforces its own side.
-                let shareable = self.state.saved.allow_clipboard
-                    && self
-                        .state
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| {
-                            s.role_is_controller && !s.view_only && s.permissions.clipboard
-                        });
-                if shareable {
-                    self.engine.send(Command::ShareClipboard(text));
+            Action::Paste { text, keys } => {
+                let goes = self
+                    .state
+                    .session
+                    .as_ref()
+                    .is_some_and(SessionUi::input_reaches_host);
+                if goes {
+                    self.engine.send(Command::Paste { text, keys });
                 }
             }
             Action::SendMyClipboard => self.engine.send(Command::SendMyClipboard),
+            Action::FetchClipboard => {
+                if let Some(session) = self.state.session.as_mut() {
+                    session.clipboard.waiting = None;
+                }
+                self.engine.send(Command::FetchClipboard);
+            }
+            Action::ShowInFolder(path) => {
+                if let Err(err) = crate::reveal::show_in_folder(&path) {
+                    self.toast(ToastKind::Error, format!("Could not show the file: {err}"));
+                }
+            }
             Action::RemoteInput(event) => {
                 // The view holds input back as well; asked again here because
                 // an action can be older than the switch that stops it.
@@ -762,6 +826,9 @@ impl DeskApp {
             Action::SetViewOnly(on) => {
                 if let Some(session) = self.state.session.as_mut() {
                     session.view_only = on;
+                }
+                if on {
+                    self.engine.send(Command::OnlyWatch);
                 }
             }
             Action::SendSpecialKey(send) => {
@@ -1057,6 +1124,7 @@ impl eframe::App for DeskApp {
             self.refresh_autostart();
         }
         self.focused = focused;
+        self.follow_clipboard_focus(focused);
         if missing {
             // Nothing else repaints an idle home screen, and the re-check
             // only runs when a frame does.

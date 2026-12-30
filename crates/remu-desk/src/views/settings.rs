@@ -391,6 +391,13 @@ fn general(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Ac
             &mut draft.start_minimized,
         );
     });
+    group(ui, p, "Controlling another computer", |g| {
+        g.switch(
+            "Match shortcuts to the other computer",
+            hint(p, shortcuts_line(&state.platform)),
+            &mut draft.match_shortcuts,
+        );
+    });
     group(ui, p, "Appearance", |g| {
         g.row("Theme", None, 230.0, |ui| {
             segmented(
@@ -405,6 +412,15 @@ fn general(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Ac
             );
         });
     });
+}
+
+/// What matching the shortcuts does from this computer.
+fn shortcuts_line(platform: &str) -> &'static str {
+    if platform == "macos" {
+        "Command acts as Ctrl on Windows and Linux, so Command+C copies there too."
+    } else {
+        "Ctrl acts as Command on a Mac, so Ctrl+C copies there too. The right Ctrl stays Ctrl."
+    }
 }
 
 /// Whether the number is this desk's to keep.
@@ -557,14 +573,18 @@ fn access(ui: &mut Ui, state: &AppState, draft: &mut Settings) {
         local_first(g, state, &mut draft.local_input_first);
         g.switch(
             "Share the clipboard",
-            hint(p, "Text only, both ways."),
+            hint(
+                p,
+                "Text, pictures and files copied on one desk can be pasted on the other.",
+            ),
             &mut draft.allow_clipboard,
         );
         g.switch(
             "Send files",
             hint(
                 p,
-                "You accept each file, unless you let the desk in without asking.",
+                "You accept each file, unless you let the desk in without asking. Files they copy \
+                 and paste are not asked about.",
             ),
             &mut draft.allow_files,
         );
@@ -624,7 +644,8 @@ fn files(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Acti
         Face::Small,
         p.text_2,
         "You accept each file first. A desk that was let in without asking sends files without \
-         asking too.",
+         asking too. Files that are copied on one desk and pasted on the other go where they are \
+         pasted.",
     );
 }
 

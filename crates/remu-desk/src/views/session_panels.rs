@@ -112,7 +112,11 @@ fn files(ui: &mut Ui, p: &Palette, session: &SessionUi, out: &mut Vec<Action>) {
             ui,
             Face::Small,
             p.text_3,
-            "Or drop files anywhere on this window.",
+            if session.role_is_controller {
+                "Or drop them on this window, or copy them here and paste there."
+            } else {
+                "Or drop files anywhere on this window."
+            },
         ),
         Err(why) => text(ui, Face::Small, p.warn, why),
     };
@@ -151,7 +155,13 @@ fn transfer(
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let done = matches!(row.phase, TransferPhase::Saved(_) | TransferPhase::Sent);
+            let done = matches!(
+                row.phase,
+                TransferPhase::Saved(_)
+                    | TransferPhase::Sent
+                    | TransferPhase::Landed { .. }
+                    | TransferPhase::OnClipboard
+            );
             let glyph = match (done, row.outgoing) {
                 (true, _) => icons::CHECK_CIRCLE,
                 (false, true) => icons::ARROW_UP,
@@ -262,6 +272,12 @@ fn transfer_line(row: &TransferRow, remote: &str) -> String {
                 format!("{size}, saved in {folder} as {file}")
             }
         }
+        TransferPhase::Landed { folder, name } if *name == row.name => {
+            format!("{size}, saved in {folder} there")
+        }
+        TransferPhase::Landed { folder, name } => {
+            format!("{size}, saved in {folder} there as {name}")
+        }
         TransferPhase::Failed(_) => sentence(&row.status_text()),
         _ => format!("{size}, {}", row.status_text()),
     }
@@ -309,7 +325,10 @@ fn elide_middle(ctx: &egui::Context, face: Face, name: &str, room: f32) -> Strin
 /// The buttons a row offers, in the order they are drawn.
 fn row_actions(row: &TransferRow) -> Vec<(&'static str, Action)> {
     let id = row.transfer_id;
-    match row.phase {
+    match &row.phase {
+        TransferPhase::Saved(path) => {
+            vec![("Show in folder", Action::ShowInFolder(path.clone()))]
+        }
         TransferPhase::Offered if !row.outgoing => vec![
             ("Accept", Action::AcceptFile(id)),
             ("Decline", Action::DeclineFile(id)),
@@ -327,8 +346,8 @@ fn chat(ui: &mut Ui, p: &Palette, session: &SessionUi, out: &mut Vec<Action>) {
     let remote = session.remote_label();
     heading(ui, p, "Chat", "Close chat", out);
 
-    // The keyboard stays here for as long as the panel is open, which nobody
-    // would guess from a picture that still looks live.
+    // The keyboard is here from the moment the panel opens, which nobody would
+    // guess from a picture that still looks live.
     let told = session.role_is_controller && !session.view_only;
     let below = FIELD + 12.0 + if told { 26.0 } else { 0.0 };
     let height = (ui.available_height() - below).max(60.0);
@@ -381,6 +400,7 @@ fn chat(ui: &mut Ui, p: &Palette, session: &SessionUi, out: &mut Vec<Action>) {
             .show(ui, p);
         let sendable = session.channels_open && !message.is_empty();
         if sendable && (entered || send.clicked()) {
+            field.response.request_focus();
             out.push(Action::SendChat(message.to_owned()));
         }
     });
@@ -390,7 +410,7 @@ fn chat(ui: &mut Ui, p: &Palette, session: &SessionUi, out: &mut Vec<Action>) {
             ui,
             Face::Small,
             p.text_3,
-            "Your keyboard stays here while the chat is open.",
+            "Click the other screen to type there again.",
         );
     }
 }
@@ -490,9 +510,18 @@ mod tests {
                 "{phase:?}"
             );
         }
+        let saved = PathBuf::from("/tmp/report.pdf");
+        assert_eq!(
+            row_actions(&row(TransferPhase::Saved(saved.clone()), false)),
+            vec![("Show in folder", Action::ShowInFolder(saved))]
+        );
         for phase in [
             TransferPhase::Sent,
-            TransferPhase::Saved(PathBuf::from("/tmp/report.pdf")),
+            TransferPhase::Landed {
+                folder: "Downloads".into(),
+                name: "report.pdf".into(),
+            },
+            TransferPhase::OnClipboard,
             TransferPhase::Declined,
             TransferPhase::Cancelled { by_peer: true },
             TransferPhase::Failed(TransferFailure::Peer(TransferError::Declined)),

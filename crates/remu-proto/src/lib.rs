@@ -8,6 +8,7 @@
 //!
 //! - [`signaling`] — relay messages: ID allocation, SDP and ICE forwarding.
 //! - [`control`] — the peer-to-peer control channel: input, chat, clipboard, files.
+//! - [`clipboard`] — clipboard contents too large for one control message.
 //! - [`bulk`] — binary framing for file chunks on the second data channel.
 //! - [`input`] — platform-neutral keyboard and pointer events.
 //! - [`auth`] — replay-resistant unattended-access proofs.
@@ -19,6 +20,7 @@
 
 pub mod auth;
 pub mod bulk;
+pub mod clipboard;
 pub mod control;
 pub mod identity;
 pub mod input;
@@ -27,9 +29,10 @@ pub mod settings;
 pub mod signaling;
 
 pub use bulk::{decode_chunk, encode_chunk, BulkChunk, BULK_CHUNK_BYTES};
+pub use clipboard::{ClipboardKind, ClipboardOffer, ClipboardRefusal};
 pub use control::{
     sanitize_filename, ControlMessage, DeskOs, DisplayInfo, DisplaySwitchError, HostPermissions,
-    InputBlock, InputDevice, SessionStats, TransferError, BULK_CHANNEL, CONTROL_CHANNEL,
+    InputBlock, InputDevice, SessionStats, TransferError, WatchOnly, BULK_CHANNEL, CONTROL_CHANNEL,
     MAX_CONTROL_MESSAGE_BYTES,
 };
 pub use identity::{

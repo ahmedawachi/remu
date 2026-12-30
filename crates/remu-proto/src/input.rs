@@ -188,6 +188,67 @@ impl KeyCode {
         )
     }
 
+    /// What the key types on a US keyboard, without Shift and with. `None` for
+    /// a key with no character of its own.
+    pub fn us_legend(self) -> Option<(char, char)> {
+        use KeyCode as C;
+        let pair = match self {
+            C::A => ('a', 'A'),
+            C::B => ('b', 'B'),
+            C::C => ('c', 'C'),
+            C::D => ('d', 'D'),
+            C::E => ('e', 'E'),
+            C::F => ('f', 'F'),
+            C::G => ('g', 'G'),
+            C::H => ('h', 'H'),
+            C::I => ('i', 'I'),
+            C::J => ('j', 'J'),
+            C::K => ('k', 'K'),
+            C::L => ('l', 'L'),
+            C::M => ('m', 'M'),
+            C::N => ('n', 'N'),
+            C::O => ('o', 'O'),
+            C::P => ('p', 'P'),
+            C::Q => ('q', 'Q'),
+            C::R => ('r', 'R'),
+            C::S => ('s', 'S'),
+            C::T => ('t', 'T'),
+            C::U => ('u', 'U'),
+            C::V => ('v', 'V'),
+            C::W => ('w', 'W'),
+            C::X => ('x', 'X'),
+            C::Y => ('y', 'Y'),
+            C::Z => ('z', 'Z'),
+
+            C::Num0 => ('0', ')'),
+            C::Num1 => ('1', '!'),
+            C::Num2 => ('2', '@'),
+            C::Num3 => ('3', '#'),
+            C::Num4 => ('4', '$'),
+            C::Num5 => ('5', '%'),
+            C::Num6 => ('6', '^'),
+            C::Num7 => ('7', '&'),
+            C::Num8 => ('8', '*'),
+            C::Num9 => ('9', '('),
+
+            C::Minus => ('-', '_'),
+            C::Equal => ('=', '+'),
+            C::BracketLeft => ('[', '{'),
+            C::BracketRight => (']', '}'),
+            C::Backslash => ('\\', '|'),
+            C::Semicolon => (';', ':'),
+            C::Quote => ('\'', '"'),
+            C::Backquote => ('`', '~'),
+            C::Comma => (',', '<'),
+            C::Period => ('.', '>'),
+            C::Slash => ('/', '?'),
+            C::Space => (' ', ' '),
+
+            _ => return None,
+        };
+        Some(pair)
+    }
+
     /// Every variant, so a host's key table can be proven exhaustive by test
     /// rather than by reading it.
     pub const ALL: &'static [KeyCode] = &[

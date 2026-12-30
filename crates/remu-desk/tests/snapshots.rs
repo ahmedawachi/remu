@@ -506,7 +506,7 @@ fn display(n: u32, name: &str, accepts_input: bool) -> DisplayInfo {
         height: 1080,
         primary: n == 1,
         accepts_input,
-        input_block: (!accepts_input).then_some(remu_proto::InputBlock::PlaceUnknown),
+        input_block: (!accepts_input).then_some(remu_proto::WatchOnly::PlaceUnknown),
     }
 }
 
@@ -539,13 +539,6 @@ fn controlling() -> AppState {
 fn files() -> Vec<TransferRow> {
     [
         (
-            "quarterly-report.pdf",
-            2_400_000,
-            2_400_000,
-            false,
-            TransferPhase::Saved("/Users/sam/Downloads/quarterly-report (2).pdf".into()),
-        ),
-        (
             "screenshot.png",
             860_000,
             0,
@@ -565,6 +558,30 @@ fn files() -> Vec<TransferRow> {
             61_500_000,
             true,
             TransferPhase::Active,
+        ),
+        (
+            "floor-plan.dwg",
+            7_300_000,
+            7_300_000,
+            true,
+            TransferPhase::Landed {
+                folder: "Downloads".into(),
+                name: "floor-plan.dwg".into(),
+            },
+        ),
+        (
+            "photos and 2 more",
+            48_000_000,
+            48_000_000,
+            false,
+            TransferPhase::OnClipboard,
+        ),
+        (
+            "quarterly-report.pdf",
+            2_400_000,
+            2_400_000,
+            false,
+            TransferPhase::Saved("/Users/sam/Downloads/quarterly-report (2).pdf".into()),
         ),
         ("invoice-0419.pdf", 91_233, 0, false, TransferPhase::Offered),
     ]
@@ -622,6 +639,45 @@ fn session() {
 fn session_in_a_window_the_toolbar_just_fits() {
     let mut harness = window(egui::vec2(1000.0, 760.0), controlling());
     harness.snapshot("session_1000");
+}
+
+/// Files copied on the other desk wait to be fetched, and this Mac asks before
+/// Remu can see what was copied here: the most the menu ever has to say.
+#[test]
+fn session_with_a_lot_on_the_clipboard() {
+    use egui_kittest::kittest::Queryable;
+    let files = remu_desk::state::Shared {
+        kind: remu_proto::ClipboardKind::Files,
+        size: 1_240_000_000,
+        items: 3,
+        label: "site survey".into(),
+    };
+    let picture = remu_desk::state::Shared {
+        kind: remu_proto::ClipboardKind::Image,
+        size: 1_800_000,
+        items: 0,
+        label: String::new(),
+    };
+    let state = with_session(controlling(), |s| {
+        s.clipboard.last = Some((picture, true));
+        s.clipboard.waiting = Some(files);
+        s.clipboard.asks = true;
+    });
+    let mut harness = window(SIZE, state);
+    harness.get_by_label("Clipboard").click();
+    harness.run_steps(4);
+    harness.snapshot("session_clipboard_full");
+}
+
+/// A Mac that has not let Remu use its keyboard: the picture is there and
+/// nothing typed does anything.
+#[test]
+fn session_with_a_host_that_takes_no_input() {
+    let state = with_session(controlling(), |s| {
+        s.host_os = Some(remu_proto::DeskOs::Macos);
+        s.input_blocked = Some(remu_proto::InputBlock::NotAllowed);
+    });
+    shoot("session_no_input", state);
 }
 
 /// The toolbar is away, and what must not be missed is on the handle.

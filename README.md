@@ -84,9 +84,9 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 | ✅ | **Desk app** | Every screen; settings and the address book persist, secrets in the OS keychain. |
 | ✅ | **Runtime** | Capture → encode → send and receive → decode → present, wired both ways. |
 | ✅ | **File transfer** | Both directions: a prompt on the receiving side, progress, cancel, drag and drop, verified by SHA-256 before the file is given its name. |
-| ✅ | **Clipboard sync** | Text, both directions, on the copies and pastes that ask for it. Each desk enforces its own setting. |
+| ✅ | **Clipboard sync** | Text, pictures, files and folders, both directions, with the keyboard or with either desk's own menus. Each desk enforces its own setting. |
 | ✅ | **Multi-monitor** | The controller picks which of the host's displays it sees, when the host allows it, and controls any of them, wherever it stands and at whatever scale. A display the host cannot place input on can still be watched, and the toolbar says which it is and why. |
-| ✅ | **Shortcuts for the other system** | A Keys menu sends what the controller's own system would act on: Alt+Tab, the Windows key, Cmd+Space, Print Screen, locking the screen. It lists the host's shortcuts, and every key is released again. |
+| ✅ | **Shortcuts for the other system** | Command+C on a Mac copies on Windows, Ctrl+C on Windows copies on a Mac, and nothing opens the Start menu by accident. A Keys menu sends what the controller's own system would act on: Alt+Tab, the Windows key, Cmd+Space, Print Screen, locking the screen. It lists the host's shortcuts, and every key is released again. |
 | ✅ | **The person there comes first** | Remote input stops as soon as somebody uses the mouse or keyboard of the computer being controlled, lets go of what it was holding, and goes on a second after they stop. The controller's toolbar says so. Their setting, on by default. |
 | ✅ | **View only** | One click stops the keyboard, mouse and clipboard going out and releases what is held. |
 | ✅ | **View sizes** | Fitted, actual size with panning, or full screen. The toolbar slides down from the top edge. |
@@ -285,7 +285,7 @@ Found something? [SECURITY.md](SECURITY.md).
 
 ## How it's built
 
-A Cargo workspace of nine crates. The split is not cosmetic: `remu-proto` depends on nothing so
+A Cargo workspace of ten crates. The split is not cosmetic: `remu-proto` depends on nothing so
 that one definition of the wire format serves every client, and `remu-session` knows nothing about
 codecs so that transport and media can be reasoned about separately.
 
@@ -298,6 +298,7 @@ codecs so that transport and media can be reasoned about separately.
 | `remu-input` | Input injection via enigo, keymap, OS permission checks. |
 | `remu-win32` | The few Win32 calls no safe crate offers. Empty elsewhere. |
 | `remu-autostart` | The per-user entry that starts Remu at sign-in, on each system. |
+| `remu-clipboard` | This computer's clipboard: text, pictures and files, whether it changed, and whether looking would make macOS ask. |
 | `remu-session` | Relay client, WebRTC peer, file transfer. Transport only. |
 | `remu-desk` | The app. egui on wgpu. |
 
@@ -375,12 +376,16 @@ Linux — so the app looks native and no proprietary font ships in the binary.
   overwrites it as soon as the session is ended, closed or given up. It is never written down for this.
 - **Session recording** has protocol support but is not driven by the UI yet.
 - **File transfer** has no size limit and no free-space check: the prompt shows the size, and a disk
-  that fills fails the transfer with the OS's own message. Folders are not sent, only files. Received
-  files carry no quarantine or Mark-of-the-Web flag. A crash mid-transfer can leave a hidden
-  `.remu-<id>.part` file in the download folder. On Linux the file picker needs an XDG desktop portal
-  or zenity; dragging files onto the window works without either.
-- **Clipboard sync is text only**, and only on a copy or paste made through the session — nothing
-  either user copies on their own crosses.
+  that fills fails the transfer with the OS's own message. It takes files only; a folder crosses by
+  copying and pasting it. Received files carry no quarantine or Mark-of-the-Web flag. A crash
+  mid-transfer can leave a hidden `.remu-<id>.part` file in the download folder. On Linux the file
+  picker needs an XDG desktop portal or zenity; dragging files onto the window works without either.
+- **Clipboard sync** carries plain text, not its formatting. Files up to 4 GB cross when they are
+  pasted; files copied on the other desk come over by themselves up to 32 MB, and with a click above
+  that. Links inside a copied folder are left out.
+- **A Mac may ask** before Remu can look at what another app copied. Until Remu is allowed to always do
+  it, in System Settings → Privacy & Security → Paste from Other Apps, what you copy crosses when you
+  press the paste shortcut and not before.
 - **No LAN discovery** and **no audio forwarding**.
 - **Wayland input injection is blocked** by the compositor. Capture works; control needs X11.
 - **On Wayland remote control does not pause** for the person at the computer: Wayland tells no

@@ -125,6 +125,10 @@ pub struct Settings {
     pub quality: Quality,
     pub theme: Theme,
     pub start_minimized: bool,
+    /// While controlling a computer with another system, the shortcuts typed
+    /// here mean there what they mean here: the Mac's Command key acts as
+    /// Ctrl, and the other way round.
+    pub match_shortcuts: bool,
     /// Where received files land. Empty means the OS download directory.
     pub download_dir: String,
     /// The ID each relay gave this desk, by the relay's
@@ -160,6 +164,7 @@ impl Default for Settings {
             quality: Quality::default(),
             theme: Theme::default(),
             start_minimized: false,
+            match_shortcuts: true,
             download_dir: String::new(),
             desk_ids: BTreeMap::new(),
             password_desks: Vec::new(),
@@ -296,6 +301,7 @@ mod tests {
         assert!(s.allow_input);
         assert!(s.pauses_for_local_input(), "on without having been asked");
         assert!(s.allow_display_switch);
+        assert!(s.match_shortcuts);
         assert_eq!(s.accept_policy, AcceptPolicy::Prompt);
         assert!(
             s.mac_setup_auto_open,

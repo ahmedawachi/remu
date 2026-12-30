@@ -23,10 +23,12 @@
 
 #[cfg(any(target_os = "windows", test))]
 mod desk_units;
+pub mod foreground;
 pub mod gate;
 pub mod keymap;
 pub mod permissions;
 pub mod priority;
+mod typing;
 pub mod watch;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -35,6 +37,7 @@ mod x11;
 use enigo::Coordinate;
 use enigo::{Axis, Button, Direction, Enigo, Keyboard, Mouse};
 use remu_proto::{InputEvent, KeyCode, MouseButton};
+use typing::{Stroke, Typing};
 
 /// Longest [`InputEvent::Text`] payload accepted in one event.
 ///
@@ -202,6 +205,7 @@ pub struct InputInjector {
     held: Held,
     /// Where the peer last put the pointer.
     pointed: Option<(f32, f32)>,
+    typing: Typing,
 }
 
 impl InputInjector {
@@ -229,6 +233,7 @@ impl InputInjector {
             enigo: Enigo::new(&settings)?,
             held: Held::default(),
             pointed: None,
+            typing: Typing::default(),
         })
     }
 
@@ -294,18 +299,28 @@ impl InputInjector {
                 Ok(())
             }
             InputEvent::KeyDown { code, .. } => {
-                let key = keymap::to_enigo(code).ok_or(InputError::UnsupportedKey(code))?;
                 // `modifiers` is deliberately ignored: the peer sends every
                 // modifier as its own key event, and re-applying the flags here
                 // would press or release a modifier the user is still holding.
-                self.enigo.key(key, Direction::Press)?;
-                self.held.press_key(key);
+                match self.typing.press(code) {
+                    None => return Err(InputError::UnsupportedKey(code)),
+                    Some(Stroke::Char(c)) => self.enigo.text(c.encode_utf8(&mut [0; 4]))?,
+                    Some(Stroke::Key(key)) => {
+                        self.enigo.key(key, Direction::Press)?;
+                        self.held.press_key(key);
+                    }
+                }
                 Ok(())
             }
             InputEvent::KeyUp { code, .. } => {
-                let key = keymap::to_enigo(code).ok_or(InputError::UnsupportedKey(code))?;
-                self.held.release_key(key);
-                self.enigo.key(key, Direction::Release)?;
+                match self.typing.release(code) {
+                    None => return Err(InputError::UnsupportedKey(code)),
+                    Some(Stroke::Char(_)) => {}
+                    Some(Stroke::Key(key)) => {
+                        self.held.release_key(key);
+                        self.enigo.key(key, Direction::Release)?;
+                    }
+                }
                 Ok(())
             }
             InputEvent::Text { value } => {
@@ -329,6 +344,7 @@ impl InputInjector {
     /// release: giving up on the first failure would strand exactly the keys
     /// this method exists to free.
     pub fn release_all(&mut self) -> Result<(), InputError> {
+        self.typing.clear();
         let (keys, buttons) = self.held.drain();
         let mut first_error = None;
         for key in keys {

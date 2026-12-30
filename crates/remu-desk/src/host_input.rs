@@ -21,10 +21,11 @@ use remu_input::gate::Gate;
 use remu_input::priority::Priority;
 use remu_input::watch::{Sink, Watch, WatchError};
 use remu_input::{InputError, InputInjector, ScreenGeometry};
-use remu_proto::{ControlMessage, InputBlock, InputDevice, InputEvent};
+use remu_proto::{ControlMessage, InputBlock, InputDevice, InputEvent, WatchOnly};
 use remu_session::PeerSession;
 
 use crate::displays::{geometry, InputTarget};
+use crate::input_reach::{self, Reach};
 
 /// Input events queued for the thread before new ones are dropped. A release
 /// is never dropped: it is what lifts a key or button already down.
@@ -49,6 +50,11 @@ type Watching = Box<dyn Any + Send>;
 
 /// This computer, as far as input is concerned.
 trait Desktop {
+    /// Asks the system, if it is time to, whether it lets input through.
+    /// Answers when that is something else than it last was.
+    fn check(&mut self, now: Instant) -> Option<Option<InputBlock>>;
+    /// Does nothing on a system that has given no way in: what
+    /// [`check`](Self::check) said about that is what there is to say.
     fn inject(&mut self, event: &InputEvent, screen: ScreenGeometry) -> Result<(), InputError>;
     /// Lifts every key and button still held down for the controller.
     fn release_all(&mut self) -> Result<(), InputError>;
@@ -59,24 +65,26 @@ trait Desktop {
     fn watch(&mut self, sink: Sink) -> Result<Watching, WatchError>;
 }
 
-/// The real one. It connects at the first event rather than at the start, so
-/// that a session begun before macOS allowed it works as soon as it does.
+/// The real one. It connects when it is first told anything and goes on trying,
+/// so that a session begun before macOS allowed it works as soon as it does.
 #[derive(Default)]
 struct ThisDesktop {
-    injector: Option<InputInjector>,
+    reach: Reach<InputInjector>,
 }
 
 impl Desktop for ThisDesktop {
+    fn check(&mut self, now: Instant) -> Option<Option<InputBlock>> {
+        self.reach
+            .check(now, input_reach::open, input_reach::blocked)
+    }
+
     fn inject(&mut self, event: &InputEvent, screen: ScreenGeometry) -> Result<(), InputError> {
-        let injector = match self.injector.as_mut() {
-            Some(injector) => injector,
-            None => self.injector.insert(InputInjector::new()?),
-        };
-        injector.inject(event, screen)
+        let way_in = self.reach.injector();
+        way_in.map_or(Ok(()), |i| i.inject(event, screen))
     }
 
     fn release_all(&mut self) -> Result<(), InputError> {
-        self.injector.as_mut().map_or(Ok(()), |i| i.release_all())
+        self.reach.injector().map_or(Ok(()), |i| i.release_all())
     }
 
     fn primary(&mut self) -> Result<ScreenGeometry, InputError> {
@@ -110,6 +118,9 @@ enum Notice {
     /// The controller's input is being dropped because of what the person here
     /// is using, or no longer is.
     Held(Option<InputDevice>),
+    /// This system throws the controller's input away, and why, or no longer
+    /// does.
+    Blocked(Option<InputBlock>),
     /// This computer will not say when it is being used, so the controller is
     /// not going to wait for anybody.
     CannotTell(WatchError),
@@ -129,7 +140,8 @@ pub struct HostInput {
 
 impl HostInput {
     /// Starts the thread for a session with `peer`, which is told whenever the
-    /// person here takes over and stops. `complain` is for this computer's own
+    /// person here takes over and stops, and whenever this system stops letting
+    /// its input through and starts again. `complain` is for this computer's own
     /// user, in words.
     pub fn start(
         peer: Arc<PeerSession>,
@@ -140,18 +152,20 @@ impl HostInput {
         let (notices, mut told) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(notice) = told.recv().await {
-                match notice {
-                    Notice::Held(by) => {
-                        // Before the channels are open this fails, and it is
-                        // announced again when they are.
-                        if let Err(err) = peer.send_control(&ControlMessage::InputHeld { by }).await
-                        {
-                            tracing::debug!(%err, "could not say whose turn it is");
-                        }
+                let message = match notice {
+                    Notice::Held(by) => ControlMessage::InputHeld { by },
+                    Notice::Blocked(blocked) => ControlMessage::InputStatus { blocked },
+                    Notice::CannotTell(err) => {
+                        complain(format!(
+                            "Remote control won't pause while you use this computer: {err}"
+                        ));
+                        continue;
                     }
-                    Notice::CannotTell(err) => complain(format!(
-                        "Remote control won't pause while you use this computer: {err}"
-                    )),
+                };
+                // Before the channels are open this fails, and it is announced
+                // again when they are.
+                if let Err(err) = peer.send_control(&message).await {
+                    tracing::debug!(%err, "could not say how input stands");
                 }
             }
         });
@@ -204,7 +218,8 @@ impl HostInput {
         let _ = self.tx.send(Command::PersonFirst(on));
     }
 
-    /// The controller can hear from now on: tell it, if it is waiting.
+    /// The controller can hear from now on: tell it, if there is anything that
+    /// keeps its input from counting.
     pub fn announce(&self) {
         let _ = self.tx.send(Command::Announce);
     }
@@ -258,7 +273,7 @@ struct Placement {
 impl Placement {
     fn new() -> Self {
         Self {
-            target: InputTarget::Unreachable(InputBlock::PlaceUnknown),
+            target: InputTarget::Unreachable(WatchOnly::PlaceUnknown),
             at: None,
             asked: None,
             said: false,
@@ -316,6 +331,8 @@ struct Worker<D> {
     priority: Arc<Mutex<Priority>>,
     /// What this thread, the gate and the controller were last told of it.
     held: Option<InputDevice>,
+    /// What the controller was last told about this system letting it in.
+    blocked: Option<InputBlock>,
     /// Whether the person here goes first, by the settings.
     person_first: bool,
     watching: Option<Watching>,
@@ -335,6 +352,7 @@ impl<D: Desktop> Worker<D> {
             gate: Gate::new(),
             priority: Arc::clone(&input.priority),
             held: None,
+            blocked: None,
             person_first: false,
             watching: None,
             refused: None,
@@ -352,11 +370,20 @@ impl<D: Desktop> Worker<D> {
     fn handle(&mut self, command: Command, now: Instant) {
         // Whatever it is: a turn that has changed hands since comes first.
         self.look(now);
+        // Also for the first command, which names the display: the controller
+        // is told before it has pressed anything.
+        if let Some(blocked) = self.desktop.check(now) {
+            self.blocked = blocked;
+            (self.notify)(Notice::Blocked(blocked));
+        }
         match command {
             Command::Target(target) => self.placement.aim(target),
             Command::Event(event) => self.event(&event, now),
             Command::PersonFirst(on) => self.set_person_first(on, now),
             Command::Announce => {
+                if self.blocked.is_some() {
+                    (self.notify)(Notice::Blocked(self.blocked));
+                }
                 if self.held.is_some() {
                     (self.notify)(Notice::Held(self.held));
                 }
@@ -492,6 +519,9 @@ mod tests {
         located: usize,
         primary: Option<ScreenGeometry>,
         measured: usize,
+        /// What this system says about letting input in, from its next word.
+        blocked: Option<InputBlock>,
+        said: Option<InputBlock>,
         hand: Hand,
         /// Refuse to be watched, this many times.
         refusals: usize,
@@ -524,6 +554,11 @@ mod tests {
     }
 
     impl Desktop for Fake {
+        fn check(&mut self, _now: Instant) -> Option<Option<InputBlock>> {
+            let was = std::mem::replace(&mut self.said, self.blocked);
+            (was != self.blocked).then_some(self.blocked)
+        }
+
         fn inject(&mut self, event: &InputEvent, screen: ScreenGeometry) -> Result<(), InputError> {
             self.injected.push((event.clone(), screen));
             Ok(())
@@ -584,6 +619,8 @@ mod tests {
             saying.lock().unwrap().push(match notice {
                 Notice::Held(Some(by)) => format!("held by {by:?}"),
                 Notice::Held(None) => "free".to_owned(),
+                Notice::Blocked(Some(why)) => format!("blocked: {why:?}"),
+                Notice::Blocked(None) => "let in".to_owned(),
                 Notice::CannotTell(why) => format!("cannot tell: {why}"),
             });
         };
@@ -742,7 +779,7 @@ mod tests {
         })
         .worker;
         let now = Instant::now();
-        let nowhere = InputTarget::Unreachable(InputBlock::PlaceUnknown);
+        let nowhere = InputTarget::Unreachable(WatchOnly::PlaceUnknown);
         worker.handle(Command::Target(nowhere), now);
         assert!(screens(&mut worker, now, Duration::from_secs(1), 5).is_empty());
         assert_eq!((worker.desktop.measured, worker.desktop.located), (0, 0));
@@ -868,6 +905,42 @@ mod tests {
         rig.told();
         rig.worker.handle(Command::Announce, now);
         assert_eq!(rig.told(), ["held by Mouse"]);
+    }
+
+    #[test]
+    fn a_system_that_lets_nothing_in_is_reported_before_a_key_is_pressed_and_when_it_does() {
+        let mut rig = rig(Fake {
+            blocked: Some(InputBlock::NotAllowed),
+            ..Fake::default()
+        });
+        let now = Instant::now();
+        rig.worker
+            .handle(Command::Target(display("portal", HD)), now);
+        assert_eq!(rig.told(), ["blocked: NotAllowed"]);
+        // Said into a channel that was not open yet.
+        rig.worker.handle(Command::Announce, now);
+        assert_eq!(rig.told(), ["blocked: NotAllowed"]);
+        rig.sends(now, &[MOVE, MOVE]);
+        assert!(rig.told().is_empty(), "once is enough");
+
+        rig.worker.desktop.blocked = None;
+        rig.sends(now, &[MOVE]);
+        assert_eq!(rig.told(), ["let in"]);
+        rig.worker.handle(Command::Announce, now);
+        assert!(rig.told().is_empty(), "nothing is in the way any more");
+    }
+
+    #[test]
+    fn a_window_that_keeps_input_out_is_reported_while_the_person_here_uses_it() {
+        let mut rig = Rig::hosting(Fake::default());
+        let now = Instant::now();
+        // They started something as administrator, with the mouse.
+        rig.hand().does(Activity::Button { down: true });
+        rig.worker.desktop.blocked = Some(InputBlock::Elevated);
+        assert!(rig.sends(now, &[MOVE]).is_empty());
+        assert_eq!(rig.told(), ["held by Mouse", "blocked: Elevated"]);
+        rig.worker.handle(Command::Announce, now);
+        assert_eq!(rig.told(), ["blocked: Elevated", "held by Mouse"]);
     }
 
     #[test]

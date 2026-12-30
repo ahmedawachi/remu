@@ -4,6 +4,8 @@
 use egui::{vec2, Pos2, Rect, Vec2};
 use remu_proto::{InputEvent, KeyCode, KeyModifiers, MouseButton, PeerId};
 
+use crate::keyboard::{Keyboard, Keymap, Sent};
+
 /// A wheel event this large in one frame is a runaway trackpad, not a user.
 /// Matches the predecessor's cap so the host never jumps a whole document.
 const MAX_WHEEL_NOTCHES: f32 = 5.0;
@@ -133,6 +135,8 @@ pub struct StageInput {
     pub owns_pointer: bool,
     /// False while the keystrokes belong to a local text field or panel.
     pub keyboard: bool,
+    /// Which keys stand for which on the host.
+    pub keymap: Keymap,
 }
 
 /// The little bit of state that input forwarding cannot do without.
@@ -149,8 +153,8 @@ pub struct StageInput {
 pub struct InputForwarder {
     /// Buttons whose `MouseDown` we forwarded and whose `MouseUp` we still owe.
     held_buttons: Vec<MouseButton>,
-    /// Keys whose `KeyDown` we forwarded and whose `KeyUp` we still owe.
-    held_keys: Vec<KeyCode>,
+    /// The keys we pressed on the host and still have to lift.
+    keys: Keyboard,
     /// Whether the previous frame was forwarding the keyboard.
     keyboard_was_live: bool,
     /// The last normalized position we sent, so a pointer that vanishes can be
@@ -167,20 +171,21 @@ impl InputForwarder {
     /// - Consecutive moves collapse to the last one, so a frame that delivered
     ///   twenty motion samples sends one message, but a move that preceded a
     ///   click still arrives before it.
-    /// - Key repeats are dropped: the host's own OS repeats a held key, and
-    ///   forwarding ours too would double every repeat.
+    /// - Keys go through [`Keyboard`], which knows what each one is there.
     /// - Losing window focus always emits [`InputEvent::ReleaseAll`], even when
     ///   `keyboard` is false, because a modifier stuck down on the host is the
     ///   one failure the user cannot clear from here.
-    pub fn translate(&mut self, frame: StageInput, events: &[egui::Event]) -> Vec<InputEvent> {
+    pub fn translate(&mut self, frame: StageInput, events: &[egui::Event]) -> Vec<Sent> {
         let StageInput {
             stage,
             picture,
             pointer,
             owns_pointer,
             keyboard,
+            keymap,
         } = frame;
         let mut out = Vec::new();
+        self.keys.set_map(keymap, &mut out);
 
         // Suspending keyboard forwarding (opening the chat panel, focusing a
         // local text field) has to lift what the host is holding for us first:
@@ -201,7 +206,7 @@ impl InputForwarder {
                 if let Some(pos) = pending_move.take() {
                     let (x, y) = normalize_in_picture(picture, pos);
                     self.last_pos = (x, y);
-                    out.push(InputEvent::MouseMove { x, y });
+                    out.push(Sent::Input(InputEvent::MouseMove { x, y }));
                 }
             };
         }
@@ -220,7 +225,7 @@ impl InputForwarder {
                     pos,
                     button,
                     pressed,
-                    ..
+                    modifiers,
                 } => {
                     let Some(button) = mouse_button_from_egui(*button) else {
                         continue;
@@ -243,13 +248,16 @@ impl InputForwarder {
                         continue;
                     }
                     flush_move!();
+                    if *pressed && keyboard {
+                        self.keys.pointer(modifiers_from_egui(*modifiers), &mut out);
+                    }
                     let (x, y) = normalize_in_picture(picture, *pos);
                     self.last_pos = (x, y);
-                    out.push(if *pressed {
+                    out.push(Sent::Input(if *pressed {
                         InputEvent::MouseDown { button, x, y }
                     } else {
                         InputEvent::MouseUp { button, x, y }
-                    });
+                    }));
                 }
                 egui::Event::PointerGone => {
                     // Once the pointer has left the window the matching release
@@ -258,16 +266,22 @@ impl InputForwarder {
                     flush_move!();
                     let (x, y) = self.last_pos;
                     for button in std::mem::take(&mut self.held_buttons) {
-                        out.push(InputEvent::MouseUp { button, x, y });
+                        out.push(Sent::Input(InputEvent::MouseUp { button, x, y }));
                     }
                 }
-                egui::Event::MouseWheel { unit, delta, .. }
-                    if owns_pointer && pointer.is_some_and(|p| stage.contains(p)) =>
-                {
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } if owns_pointer && pointer.is_some_and(|p| stage.contains(p)) => {
                     flush_move!();
                     let (dx, dy) = wheel_notches(*unit, *delta);
                     if dx != 0.0 || dy != 0.0 {
-                        out.push(InputEvent::Wheel { dx, dy });
+                        if keyboard {
+                            self.keys.pointer(modifiers_from_egui(*modifiers), &mut out);
+                        }
+                        out.push(Sent::Input(InputEvent::Wheel { dx, dy }));
                     }
                 }
                 egui::Event::Key {
@@ -277,75 +291,33 @@ impl InputForwarder {
                     repeat,
                     modifiers,
                 } if keyboard => {
-                    // The physical key is what the host must press: the
-                    // controller's keymap has already been applied to `key`, and
-                    // applying the host's on top would translate twice on a
-                    // non-US layout.
-                    let Some(code) = keycode_from_egui(physical_key.unwrap_or(*key)) else {
+                    let Some(code) = position(*key, *physical_key) else {
                         continue;
                     };
-                    if *repeat {
-                        // The key is still down on the host, so the host's own
-                        // OS auto-repeat is already producing characters. The
-                        // repeat must therefore send nothing — but it still
-                        // arrives with an `Event::Text`, and letting that
-                        // through typed every held character twice. Claim it,
-                        // but only when we actually sent the KeyDown: if the
-                        // key travelled as text in the first place, the text is
-                        // the only representation there is.
-                        if self.held_keys.contains(&code) {
-                            if let Some(egui::Event::Text(text)) = events.get(index + 1) {
-                                if key_types_text(code, text) {
-                                    text_spoken_for = Some(index + 1);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if *pressed {
-                        // egui-winit pushes BOTH an `Event::Key` and an
-                        // `Event::Text` for one keystroke
-                        // (egui-winit-0.35.0/src/lib.rs:1016 and :1045).
-                        // Forwarding both typed every character twice on the
-                        // host, so exactly one of the two representations wins:
-                        // the key position when it is the thing that produces
-                        // the text, and the text when it is not (a dead-key
-                        // composition or a layout whose legend this position
-                        // cannot express).
-                        match events.get(index + 1) {
-                            Some(egui::Event::Text(text)) if key_types_text(code, text) => {
-                                text_spoken_for = Some(index + 1);
-                            }
-                            Some(egui::Event::Text(_)) => continue,
-                            _ => {}
-                        }
-                        if !self.held_keys.contains(&code) {
-                            self.held_keys.push(code);
-                        }
-                    } else if let Some(i) = self.held_keys.iter().position(|k| *k == code) {
-                        self.held_keys.swap_remove(i);
-                    } else {
-                        // We never sent this key down — it was typed as text, or
-                        // it was already released by a ReleaseAll. Sending the
-                        // release anyway would lift a key on the host that the
-                        // user is still holding on another layer.
-                        continue;
-                    }
                     flush_move!();
-                    let modifiers = modifiers_from_egui(*modifiers);
-                    out.push(if *pressed {
-                        InputEvent::KeyDown { code, modifiers }
-                    } else {
-                        InputEvent::KeyUp { code, modifiers }
-                    });
+                    if !*pressed {
+                        self.keys.release(code, &mut out);
+                        continue;
+                    }
+                    // egui-winit pushes BOTH an `Event::Key` and an
+                    // `Event::Text` for one keystroke
+                    // (egui-winit-0.35.0/src/lib.rs:1016 and :1045).
+                    // Forwarding both typed every character twice on the host,
+                    // so exactly one of the two goes.
+                    let typed = match events.get(index + 1) {
+                        Some(egui::Event::Text(text)) => Some(text.as_str()),
+                        _ => None,
+                    };
+                    let flags = modifiers_from_egui(*modifiers);
+                    if self.keys.press(code, *repeat, flags, typed, &mut out) {
+                        text_spoken_for = Some(index + 1);
+                    }
                 }
                 egui::Event::Text(value)
                     if keyboard && !value.is_empty() && text_spoken_for != Some(index) =>
                 {
                     flush_move!();
-                    out.push(InputEvent::Text {
-                        value: value.clone(),
-                    });
+                    self.keys.text(value, &mut out);
                 }
                 // An IME commit has no key event at all — it is the only
                 // representation the composed characters have.
@@ -353,25 +325,23 @@ impl InputForwarder {
                     if keyboard && !value.is_empty() =>
                 {
                     flush_move!();
-                    out.push(InputEvent::Text {
-                        value: value.clone(),
-                    });
+                    self.keys.text(value, &mut out);
                 }
+                // egui-winit turns the copy, cut and paste shortcuts into
+                // events of their own and returns before pushing any
+                // `Event::Key` (egui-winit-0.35.0/src/lib.rs:999-1013), so
+                // these are all there is of the keystroke.
                 egui::Event::Copy if keyboard => {
                     flush_move!();
-                    self.clipboard_chord(KeyCode::C, &mut out);
+                    self.keys.shortcut(KeyCode::C, &mut out);
                 }
                 egui::Event::Cut if keyboard => {
                     flush_move!();
-                    self.clipboard_chord(KeyCode::X, &mut out);
+                    self.keys.shortcut(KeyCode::X, &mut out);
                 }
-                // The payload is the *controller's* clipboard; pasting it into
-                // the host would be clipboard sharing, which is a separate,
-                // separately permissioned feature. All the host needs is the
-                // chord, which pastes whatever the host itself has copied.
-                egui::Event::Paste(_) if keyboard => {
+                egui::Event::Paste(text) if keyboard => {
                     flush_move!();
-                    self.clipboard_chord(KeyCode::V, &mut out);
+                    self.keys.pasted(text, &mut out);
                 }
                 egui::Event::WindowFocused(false) => {
                     flush_move!();
@@ -384,25 +354,33 @@ impl InputForwarder {
         out
     }
 
+    /// Whether the person at the host is using it, so that what is pressed here
+    /// is dropped there and what was held has been let go of. To be said before
+    /// each frame is translated.
+    pub fn wait_for_person(&mut self, waits: bool) {
+        self.keys.wait_for_person(waits);
+    }
+
     /// The host's cursor under a pointer that stayed still while the picture
     /// moved beneath it.
-    pub fn follow(&mut self, picture: Rect, pointer: Pos2) -> Option<InputEvent> {
+    pub fn follow(&mut self, picture: Rect, pointer: Pos2) -> Option<Sent> {
         let (x, y) = normalize_in_picture(picture, pointer);
         if (x, y) == self.last_pos {
             return None;
         }
         self.last_pos = (x, y);
-        Some(InputEvent::MouseMove { x, y })
+        Some(Sent::Input(InputEvent::MouseMove { x, y }))
     }
 
     /// Stops forwarding: lifts whatever is still down on the host, and forgets
     /// it, so a key let go of later is not released there a second time.
-    pub fn suspend(&mut self) -> Vec<InputEvent> {
-        let holding = !self.held_buttons.is_empty() || !self.held_keys.is_empty();
+    pub fn suspend(&mut self) -> Vec<Sent> {
+        let holding = !self.held_buttons.is_empty() || self.keys.holding();
         let mut out = Vec::new();
         if holding {
             self.release_all(&mut out);
         }
+        self.keys.forget();
         self.keyboard_was_live = false;
         out
     }
@@ -411,140 +389,35 @@ impl InputForwarder {
     ///
     /// Our bookkeeping has to follow the host's: after this the host holds no
     /// key and no button, so a later release of one of them is ours to drop.
-    fn release_all(&mut self, out: &mut Vec<InputEvent>) {
+    fn release_all(&mut self, out: &mut Vec<Sent>) {
         self.held_buttons.clear();
-        self.held_keys.clear();
-        out.push(InputEvent::ReleaseAll);
-    }
-
-    /// The modifier flags implied by the modifier keys we pressed on the host.
-    fn held_modifiers(&self) -> KeyModifiers {
-        let held =
-            |a: KeyCode, b: KeyCode| self.held_keys.contains(&a) || self.held_keys.contains(&b);
-        KeyModifiers {
-            shift: held(KeyCode::ShiftLeft, KeyCode::ShiftRight),
-            ctrl: held(KeyCode::ControlLeft, KeyCode::ControlRight),
-            alt: held(KeyCode::AltLeft, KeyCode::AltRight),
-            meta: held(KeyCode::MetaLeft, KeyCode::MetaRight),
-        }
-    }
-
-    /// Rebuilds the copy / cut / paste chord that egui swallowed.
-    ///
-    /// egui-winit turns ⌘/Ctrl + C, X and V into `Event::Copy`, `Event::Cut`
-    /// and `Event::Paste` and returns *before* pushing any `Event::Key`
-    /// (egui-winit-0.35.0/src/lib.rs:999-1013). The desk therefore never saw
-    /// the keystroke at all, and the most-used remote shortcut there is did
-    /// nothing.
-    ///
-    /// The modifier the user is holding has already been forwarded as its own
-    /// physical key, so when it is still down the faithful translation is to
-    /// send only the letter and let that modifier do its job — ⌘+C on a macOS
-    /// host, Ctrl+C on a Windows or Linux one, whichever the user actually
-    /// pressed.
-    ///
-    /// When no command modifier is held on the host there is nothing for the
-    /// letter to combine with. An older host never says which OS it runs, so
-    /// the fallback is the platform-neutral Ctrl form: right on
-    /// Windows and Linux, and no worse than nothing on macOS.
-    fn clipboard_chord(&mut self, code: KeyCode, out: &mut Vec<InputEvent>) {
-        let mut modifiers = self.held_modifiers();
-        let synthesize_ctrl = !modifiers.ctrl && !modifiers.meta;
-        if synthesize_ctrl {
-            modifiers.ctrl = true;
-            out.push(InputEvent::KeyDown {
-                code: KeyCode::ControlLeft,
-                modifiers,
-            });
-        }
-        out.push(InputEvent::KeyDown { code, modifiers });
-        out.push(InputEvent::KeyUp { code, modifiers });
-        if synthesize_ctrl {
-            modifiers.ctrl = false;
-            out.push(InputEvent::KeyUp {
-                code: KeyCode::ControlLeft,
-                modifiers,
-            });
-        }
+        self.keys.forget();
+        out.push(Sent::Input(InputEvent::ReleaseAll));
     }
 }
 
-/// True when pressing `code` on the host is expected to type exactly `text`.
+/// Which key on the board was pressed.
 ///
-/// This is what decides which of egui's two representations of a keystroke is
-/// forwarded. It is deliberately conservative: anything it cannot vouch for
-/// travels as text, which any host can reproduce, rather than as a key position
-/// that would type the wrong character.
-fn key_types_text(code: KeyCode, text: &str) -> bool {
-    let mut chars = text.chars();
-    let (Some(c), None) = (chars.next(), chars.next()) else {
-        return false;
-    };
-    us_legend(code).is_some_and(|(plain, shifted)| c == plain || c == shifted)
-}
-
-/// What a key's US-QWERTY legend produces, unshifted and shifted.
-///
-/// `None` for keys with no printable legend — egui filters their text out as
-/// control characters, so they never reach [`key_types_text`] with anything to
-/// compare against.
-fn us_legend(code: KeyCode) -> Option<(char, char)> {
-    use KeyCode as C;
-    let pair = match code {
-        C::A => ('a', 'A'),
-        C::B => ('b', 'B'),
-        C::C => ('c', 'C'),
-        C::D => ('d', 'D'),
-        C::E => ('e', 'E'),
-        C::F => ('f', 'F'),
-        C::G => ('g', 'G'),
-        C::H => ('h', 'H'),
-        C::I => ('i', 'I'),
-        C::J => ('j', 'J'),
-        C::K => ('k', 'K'),
-        C::L => ('l', 'L'),
-        C::M => ('m', 'M'),
-        C::N => ('n', 'N'),
-        C::O => ('o', 'O'),
-        C::P => ('p', 'P'),
-        C::Q => ('q', 'Q'),
-        C::R => ('r', 'R'),
-        C::S => ('s', 'S'),
-        C::T => ('t', 'T'),
-        C::U => ('u', 'U'),
-        C::V => ('v', 'V'),
-        C::W => ('w', 'W'),
-        C::X => ('x', 'X'),
-        C::Y => ('y', 'Y'),
-        C::Z => ('z', 'Z'),
-
-        C::Num0 => ('0', ')'),
-        C::Num1 => ('1', '!'),
-        C::Num2 => ('2', '@'),
-        C::Num3 => ('3', '#'),
-        C::Num4 => ('4', '$'),
-        C::Num5 => ('5', '%'),
-        C::Num6 => ('6', '^'),
-        C::Num7 => ('7', '&'),
-        C::Num8 => ('8', '*'),
-        C::Num9 => ('9', '('),
-
-        C::Minus => ('-', '_'),
-        C::Equal => ('=', '+'),
-        C::BracketLeft => ('[', '{'),
-        C::BracketRight => (']', '}'),
-        C::Backslash => ('\\', '|'),
-        C::Semicolon => (';', ':'),
-        C::Quote => ('\'', '"'),
-        C::Backquote => ('`', '~'),
-        C::Comma => (',', '<'),
-        C::Period => ('.', '>'),
-        C::Slash => ('/', '?'),
-        C::Space => (' ', ' '),
-
-        _ => return None,
-    };
-    Some(pair)
+/// The place it is in, not what the layout here has there: the layout has
+/// already been applied to `key`, and the host applies its own. The keypad
+/// with Num Lock off is the exception, where the place says 4 and what was
+/// pressed is an arrow.
+fn position(key: egui::Key, place: Option<egui::Key>) -> Option<KeyCode> {
+    use egui::Key as K;
+    let moves = matches!(
+        key,
+        K::ArrowUp
+            | K::ArrowDown
+            | K::ArrowLeft
+            | K::ArrowRight
+            | K::Home
+            | K::End
+            | K::PageUp
+            | K::PageDown
+            | K::Insert
+            | K::Delete
+    );
+    keycode_from_egui(if moves { key } else { place.unwrap_or(key) })
 }
 
 /// Converts egui's scroll delta into wheel notches.
@@ -729,12 +602,29 @@ mod tests {
             pointer: None,
             owns_pointer: true,
             keyboard: false,
+            keymap: Keymap::default(),
         }
     }
 
     /// Translates a single frame through a fresh forwarder.
     fn forward(frame: StageInput, events: &[Event]) -> Vec<InputEvent> {
-        InputForwarder::default().translate(frame, events)
+        step(&mut InputForwarder::default(), frame, events)
+    }
+
+    /// One frame, and everything that would reach the host because of it.
+    fn step(
+        forwarder: &mut InputForwarder,
+        frame: StageInput,
+        events: &[Event],
+    ) -> Vec<InputEvent> {
+        forwarder
+            .translate(frame, events)
+            .into_iter()
+            .flat_map(|sent| match sent {
+                Sent::Input(event) => vec![event],
+                Sent::Paste { keys, .. } => keys,
+            })
+            .collect()
     }
 
     /// The `Event::Key` + `Event::Text` pair egui-winit pushes for one ordinary
@@ -1251,15 +1141,15 @@ mod tests {
             },
             &events,
         );
+        // The window never reported Shift going down, only that it is, so it
+        // goes down there first.
+        let modifiers = KeyModifiers {
+            shift: true,
+            ..KeyModifiers::NONE
+        };
         assert_eq!(
             out,
-            vec![InputEvent::KeyDown {
-                code: KeyCode::H,
-                modifiers: KeyModifiers {
-                    shift: true,
-                    ..KeyModifiers::NONE
-                },
-            }]
+            [KeyCode::ShiftLeft, KeyCode::H].map(|code| InputEvent::KeyDown { code, modifiers })
         );
     }
 
@@ -1320,7 +1210,8 @@ mod tests {
         let outside = pos2(900.0, 900.0);
         let mut forwarder = InputForwarder::default();
 
-        let down = forwarder.translate(
+        let down = step(
+            &mut forwarder,
             StageInput {
                 pointer: Some(inside),
                 ..frame(stage, picture)
@@ -1334,7 +1225,8 @@ mod tests {
         );
         assert!(matches!(down.as_slice(), [InputEvent::MouseDown { .. }]));
 
-        let up = forwarder.translate(
+        let up = step(
+            &mut forwarder,
             StageInput {
                 pointer: Some(outside),
                 owns_pointer: false,
@@ -1387,7 +1279,8 @@ mod tests {
         let picture = picture_rect(stage, [1920, 1080]);
         let inside = picture.center();
         let mut forwarder = InputForwarder::default();
-        forwarder.translate(
+        step(
+            &mut forwarder,
             StageInput {
                 pointer: Some(inside),
                 ..frame(stage, picture)
@@ -1399,7 +1292,8 @@ mod tests {
                 modifiers: Modifiers::default(),
             }],
         );
-        let out = forwarder.translate(
+        let out = step(
+            &mut forwarder,
             StageInput {
                 pointer: Some(pos2(900.0, 150.0)),
                 owns_pointer: false,
@@ -1420,7 +1314,8 @@ mod tests {
         let picture = picture_rect(stage, [1920, 1080]);
         let inside = picture.center();
         let mut forwarder = InputForwarder::default();
-        forwarder.translate(
+        step(
+            &mut forwarder,
             StageInput {
                 pointer: Some(inside),
                 ..frame(stage, picture)
@@ -1432,7 +1327,7 @@ mod tests {
                 modifiers: Modifiers::default(),
             }],
         );
-        let out = forwarder.translate(frame(stage, picture), &[Event::PointerGone]);
+        let out = step(&mut forwarder, frame(stage, picture), &[Event::PointerGone]);
         assert_eq!(
             out,
             vec![InputEvent::MouseUp {
@@ -1443,9 +1338,7 @@ mod tests {
             "released where it was last seen, not at the origin"
         );
         // And only once: the button is no longer ours to lift.
-        assert!(forwarder
-            .translate(frame(stage, picture), &[Event::PointerGone])
-            .is_empty());
+        assert!(step(&mut forwarder, frame(stage, picture), &[Event::PointerGone]).is_empty());
     }
 
     #[test]
@@ -1458,7 +1351,8 @@ mod tests {
             keyboard: true,
             ..frame(stage, stage)
         };
-        let down = forwarder.translate(
+        let down = step(
+            &mut forwarder,
             live,
             &[Event::Key {
                 key: egui::Key::ControlLeft,
@@ -1480,14 +1374,14 @@ mod tests {
             }]
         ));
 
-        let closed = forwarder.translate(frame(stage, stage), &[]);
+        let closed = step(&mut forwarder, frame(stage, stage), &[]);
         assert_eq!(
             closed,
             vec![InputEvent::ReleaseAll],
             "a gate that closes mid-hold must release first"
         );
         assert!(
-            forwarder.translate(frame(stage, stage), &[]).is_empty(),
+            step(&mut forwarder, frame(stage, stage), &[]).is_empty(),
             "and say it once, not every frame the panel is open"
         );
     }
@@ -1553,7 +1447,8 @@ mod tests {
             keyboard: true,
             ..frame(stage, stage)
         };
-        forwarder.translate(
+        step(
+            &mut forwarder,
             live,
             &[Event::Key {
                 key: egui::Key::SuperLeft,
@@ -1572,7 +1467,7 @@ mod tests {
             ..KeyModifiers::NONE
         };
         assert_eq!(
-            forwarder.translate(live, &[Event::Copy]),
+            step(&mut forwarder, live, &[Event::Copy]),
             vec![
                 InputEvent::KeyDown {
                     code: KeyCode::C,

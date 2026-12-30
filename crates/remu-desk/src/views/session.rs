@@ -12,10 +12,11 @@
 
 use egui::{pos2, vec2, Color32, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use egui_phosphor::regular as icons;
-use remu_proto::InputEvent;
+use remu_proto::{DeskOs, InputEvent};
 
 use crate::controls::{button_row, icon, text, Button};
 use crate::hold::Hold;
+use crate::keyboard::{Keymap, Sent};
 use crate::screens::screen_pair;
 use crate::stage_view::{self, ViewMode};
 use crate::state::{Action, AppState, SessionUi, SidePanel};
@@ -28,6 +29,8 @@ pub const PANEL_WIDTH: f32 = 340.0;
 /// Below this an open panel floats over the picture instead of shrinking it
 /// to a stamp.
 const DOCKS: f32 = 860.0;
+/// What the picture is known by to egui.
+const STAGE: &str = "remu-stage";
 /// Where the macOS window buttons are, over the content.
 const LIGHTS: f32 = 28.0;
 
@@ -104,7 +107,9 @@ fn controlling(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut Vec
         reveal.grab = true;
     }
     let menu = egui::Popup::is_any_open(&ctx);
-    let local = reveal.focused || reveal.panel_focused || session.panel == SidePanel::Chat;
+    let on_stage = ctx.memory(|m| m.has_focus(Id::new(STAGE)));
+    let local =
+        reveal.focused || reveal.panel_focused || session.panel == SidePanel::Chat && !on_stage;
     if local && !menu && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         // From the toolbar it only gives the keyboard back.
         if panel && !reveal.focused {
@@ -144,7 +149,7 @@ fn stage(
 ) -> Id {
     // A fixed id: going fullscreen lays the screen out differently, and a key
     // held across that still has to be lifted by the same forwarder.
-    let response = ui.interact(rect, Id::new("remu-stage"), Sense::click_and_drag());
+    let response = ui.interact(rect, Id::new(STAGE), Sense::click_and_drag());
     let id = response.id;
     let (picture, panned) = match session.frame.as_ref() {
         Some((texture, size)) => {
@@ -170,7 +175,9 @@ fn stage(
         _ => egui::CursorIcon::Default,
     };
     let response = response.on_hover_cursor(cursor);
-    forward_input(ui, session, rect, picture, panned, &response, grabbed, out);
+    forward_input(
+        ui, state, session, rect, picture, panned, &response, grabbed, out,
+    );
     id
 }
 
@@ -309,6 +316,7 @@ pub(super) fn can_send_files(session: &SessionUi) -> Result<(), &'static str> {
 #[allow(clippy::too_many_arguments)]
 fn forward_input(
     ui: &egui::Ui,
+    state: &AppState,
     session: &SessionUi,
     stage: Rect,
     picture: Rect,
@@ -328,7 +336,7 @@ fn forward_input(
         let released = forwarder.suspend();
         ui.ctx().data_mut(|d| d.insert_temp(id, forwarder));
         ui.memory_mut(|m| m.surrender_focus(response.id));
-        out.extend(released.into_iter().map(Action::RemoteInput));
+        send(session, released, out);
         return;
     }
 
@@ -336,9 +344,9 @@ fn forward_input(
     // from whatever button Tab had reached meanwhile.
     let menu = egui::Popup::is_any_open(ui.ctx());
     let pressed = response.is_pointer_button_down_on();
-    let elsewhere =
-        menu || grabbed || !pressed && ui.memory(|m| m.focused().is_some_and(|w| w != response.id));
-    let keyboard = keyboard_is_ours(session.panel, elsewhere);
+    let focused = ui.memory(|m| m.focused());
+    let keyboard =
+        !menu && !grabbed && (pressed || keyboard_is_ours(session.panel, focused, response.id));
     hold_keyboard_focus(ui, response, keyboard);
 
     let (events, pointer) = ui.input(|i| (i.events.clone(), i.pointer.hover_pos()));
@@ -356,32 +364,42 @@ fn forward_input(
         pointer,
         owns_pointer,
         keyboard,
+        keymap: Keymap::between(here(state), session.host_os, state.saved.match_shortcuts),
     };
+    let person_there = matches!(Hold::of(session), Some(Hold::PersonThere(_)));
+    forwarder.wait_for_person(person_there);
     let mut translated = forwarder.translate(frame, &events);
     if let (true, true, Some(pointer)) = (panned, owns_pointer, pointer) {
         translated.extend(forwarder.follow(picture, pointer));
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, forwarder));
 
-    // A paste the remote screen receives carries the controller's clipboard
-    // text; it is offered to the host before the keystroke so the host pastes
-    // it rather than whatever it had copied itself. Whether it is actually
-    // shared is the shell's decision, against both desks' settings.
-    if keyboard {
-        for event in &events {
-            if let egui::Event::Paste(text) = event {
-                out.push(Action::ShareClipboard(text.clone()));
-            }
-        }
-    }
+    send(session, translated, out);
+}
 
-    for event in translated {
-        // Held back while the host refuses input, while the person there is
-        // using it, while a display switch is under way, and on a display the
-        // host cannot place input on.
-        if session.sends(&event) {
-            out.push(Action::RemoteInput(event));
+/// Passes on what the host may have.
+///
+/// Held back while the host refuses input, while the person there is using it,
+/// while a display switch is under way, and on a display the host cannot place
+/// input on.
+fn send(session: &SessionUi, sent: Vec<Sent>, out: &mut Vec<Action>) {
+    out.extend(sent.into_iter().filter_map(|sent| {
+        match sent {
+            Sent::Input(event) => session.sends(&event).then_some(Action::RemoteInput(event)),
+            Sent::Paste { text, keys } => session
+                .input_reaches_host()
+                .then_some(Action::Paste { text, keys }),
         }
+    }));
+}
+
+/// The system this window is on.
+fn here(state: &AppState) -> DeskOs {
+    match state.platform.as_str() {
+        "macos" => DeskOs::Macos,
+        "windows" => DeskOs::Windows,
+        "linux" => DeskOs::Linux,
+        _ => DeskOs::Other,
     }
 }
 
@@ -414,11 +432,15 @@ fn hold_keyboard_focus(ui: &egui::Ui, stage: &egui::Response, keyboard: bool) {
 
 /// Whether this frame's keystrokes belong to the remote machine or to us.
 ///
-/// The chat panel and any focused text field are local typing surfaces:
-/// forwarding while one of them is open would type the chat message on the
-/// remote machine as well.
-fn keyboard_is_ours(panel: SidePanel, local_focus: bool) -> bool {
-    panel != SidePanel::Chat && !local_focus
+/// Anything here with the keyboard keeps it, and pressing the picture takes
+/// it back. With nothing focused it is the picture's too, but not beside an
+/// open chat: a click on Send leaves nothing focused, and the next message
+/// would be typed on the other machine.
+fn keyboard_is_ours(panel: SidePanel, focused: Option<Id>, stage: Id) -> bool {
+    match focused {
+        Some(widget) => widget == stage,
+        None => panel != SidePanel::Chat,
+    }
 }
 
 /// Ends the session, releasing the host first.
@@ -589,31 +611,32 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_into_the_remote_offers_the_clipboard_before_the_keystroke() {
+    fn a_paste_into_the_remote_carries_the_text_and_the_whole_shortcut() {
         let state = controller_state();
         let ctx = egui::Context::default();
         run_frame(&ctx, &state, Vec::new());
         let out = run_frame(&ctx, &state, vec![egui::Event::Paste("from here".into())]);
-
-        let offered = out
-            .iter()
-            .position(|a| matches!(a, Action::ShareClipboard(t) if t == "from here"))
-            .unwrap_or_else(|| panic!("the paste text was not offered: {out:?}"));
-        let keystroke = out
-            .iter()
-            .position(|a| {
-                matches!(
-                    a,
-                    Action::RemoteInput(InputEvent::KeyDown {
+        let [Action::Paste { text, keys }] = out.as_slice() else {
+            panic!("one paste and nothing beside it: {out:?}");
+        };
+        assert_eq!(text.as_deref(), Some("from here"));
+        assert!(
+            matches!(
+                keys.as_slice(),
+                [
+                    InputEvent::KeyDown { .. },
+                    InputEvent::KeyDown {
                         code: remu_proto::KeyCode::V,
                         ..
-                    })
-                )
-            })
-            .unwrap_or_else(|| panic!("the paste keystroke was not forwarded: {out:?}"));
-        assert!(
-            offered < keystroke,
-            "the host has to have the text before the paste lands: {out:?}"
+                    },
+                    InputEvent::KeyUp {
+                        code: remu_proto::KeyCode::V,
+                        ..
+                    },
+                    InputEvent::KeyUp { .. },
+                ]
+            ),
+            "{keys:?}"
         );
     }
 
@@ -627,7 +650,7 @@ mod tests {
         run_frame(&ctx, &state, Vec::new());
         let out = run_frame(&ctx, &state, vec![egui::Event::Paste("a secret".into())]);
         assert!(
-            !out.iter().any(|a| matches!(a, Action::ShareClipboard(_))),
+            !out.iter().any(|a| matches!(a, Action::Paste { .. })),
             "text pasted locally must not be sent anywhere: {out:?}"
         );
     }
@@ -869,14 +892,86 @@ mod tests {
     }
 
     #[test]
-    fn the_keyboard_is_not_ours_while_a_local_surface_has_it() {
-        assert!(keyboard_is_ours(SidePanel::None, false));
-        assert!(keyboard_is_ours(SidePanel::Files, false));
+    fn whatever_has_the_keyboard_here_keeps_it_until_the_picture_is_pressed() {
+        let stage = Id::new(STAGE);
+        let field = Some(Id::new("a text field"));
+        for panel in [SidePanel::None, SidePanel::Files, SidePanel::Chat] {
+            assert!(keyboard_is_ours(panel, Some(stage), stage));
+            assert!(!keyboard_is_ours(panel, field, stage));
+        }
+        assert!(keyboard_is_ours(SidePanel::None, None, stage));
+        assert!(keyboard_is_ours(SidePanel::Files, None, stage));
         assert!(
-            !keyboard_is_ours(SidePanel::Chat, false),
-            "chat is a local typing surface"
+            !keyboard_is_ours(SidePanel::Chat, None, stage),
+            "the next message would be typed on the other machine"
         );
-        assert!(!keyboard_is_ours(SidePanel::None, true));
+    }
+
+    #[test]
+    fn pressing_the_picture_beside_an_open_chat_gives_the_other_desk_the_keyboard() {
+        let mut state = controller_state();
+        if let Some(session) = state.session.as_mut() {
+            session.panel = SidePanel::Chat;
+            session.channels_open = true;
+        }
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            run_frame(&ctx, &state, Vec::new());
+        }
+        let typed = run_frame(&ctx, &state, vec![key(egui::Key::Enter, true)]);
+        assert!(inputs(&typed).is_empty(), "the chat has it: {typed:?}");
+        run_frame(&ctx, &state, vec![key(egui::Key::Enter, false)]);
+
+        let at = pos2(200.0, 300.0);
+        run_frame(&ctx, &state, vec![egui::Event::PointerMoved(at)]);
+        run_frame(&ctx, &state, vec![press(at, true)]);
+        run_frame(&ctx, &state, vec![press(at, false)]);
+        run_frame(&ctx, &state, Vec::new());
+        for k in [egui::Key::Enter, egui::Key::Escape, egui::Key::Tab] {
+            let typed = run_frame(&ctx, &state, vec![key(k, true)]);
+            assert!(
+                matches!(inputs(&typed).as_slice(), [InputEvent::KeyDown { .. }]),
+                "{k:?}: {typed:?}"
+            );
+            assert!(
+                !typed.iter().any(|a| matches!(a, Action::SetPanel(_))),
+                "Escape belongs to the other desk now: {typed:?}"
+            );
+            run_frame(&ctx, &state, vec![key(k, false)]);
+        }
+    }
+
+    #[test]
+    fn typing_goes_on_reaching_the_host_after_a_click_on_the_toolbar() {
+        let mut state = controller_state();
+        if let Some(session) = state.session.as_mut() {
+            session.channels_open = true;
+            session.pinned = true;
+        }
+        let ctx = egui::Context::default();
+        for _ in 0..40 {
+            run_frame(&ctx, &state, Vec::new());
+        }
+        // Across the whole toolbar, whatever is where: some of these are
+        // buttons, and none of them may keep the keyboard.
+        for x in (60..860).step_by(40) {
+            let at = pos2(x as f32, 60.0);
+            run_frame(&ctx, &state, vec![egui::Event::PointerMoved(at)]);
+            run_frame(&ctx, &state, vec![press(at, true)]);
+            run_frame(&ctx, &state, vec![press(at, false)]);
+            // A menu it opened is closed by a click beside it.
+            let beside = pos2(450.0, 560.0);
+            run_frame(&ctx, &state, vec![egui::Event::PointerMoved(beside)]);
+            run_frame(&ctx, &state, vec![press(beside, true)]);
+            run_frame(&ctx, &state, vec![press(beside, false)]);
+            run_frame(&ctx, &state, Vec::new());
+            let typed = run_frame(&ctx, &state, vec![key(egui::Key::Enter, true)]);
+            assert!(
+                matches!(inputs(&typed).as_slice(), [InputEvent::KeyDown { .. }]),
+                "after a click at {x}: {typed:?}"
+            );
+            run_frame(&ctx, &state, vec![key(egui::Key::Enter, false)]);
+        }
     }
 
     #[test]

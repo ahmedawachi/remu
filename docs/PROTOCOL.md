@@ -287,7 +287,13 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 |---|---|---|
 | `input` | controller → host | One `InputEvent`. |
 | `chat` | either | Text plus a Unix-ms timestamp. |
-| `clipboard` | either | Clipboard text; see [Clipboard](#clipboard). |
+| `clipboard` | either | Short clipboard text; see [Clipboard](#clipboard). |
+| `clipboard-offer` | either | The clipboard holds something else: long text, a picture, files. |
+| `clipboard-fetch` | either | Send what was offered. |
+| `clipboard-end` | either | Final chunk sent; carries the SHA-256. |
+| `clipboard-ready` | either | It is on the receiver's clipboard now. |
+| `clipboard-drop` | either | An offer is over, and why. |
+| `input-status` | host → controller | Whether the host's system lets input through; see [When input does nothing](#when-input-does-nothing). |
 | `cursor-pos` | host → controller | Where the host's real cursor is, normalized. |
 | `display-list` | host → controller | Available displays and which is active; see [Displays](#displays). |
 | `switch-display` | controller → host | Share a different display. |
@@ -304,6 +310,7 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | `file-accept` / `file-refuse` | either | Answer to `file-meta`. |
 | `file-end` | either | Final chunk sent; carries the SHA-256. |
 | `file-cancel` | either | Abandon a transfer, or report that a received one could not be kept. |
+| `file-saved` | either | A received file is verified and in place, and where. |
 
 `permissions` is sent as soon as the channel opens and again on every change, so the controller can
 grey out what will not work instead of having its input silently dropped.
@@ -336,18 +343,26 @@ no deployed peer can meet a value it does not know.
 Each side sends `desk-info` once, as soon as the channels open:
 
 ```json
-{"kind":"desk-info","os":"windows","unattended":true}
+{"kind":"desk-info","os":"windows","unattended":true,"clipboardOffers":true}
 ```
 
 `os` is `macos`, `windows`, `linux` or `other`; a name the receiver does not know decodes as `other`.
 The controller needs it because a shortcut only means something to the system it is pressed on: Remu's
 Keys menu, which sends the combinations the controller's own system would act on, lists the host's.
+`clipboardOffers` says that this desk understands `clipboard-offer`; without it, it is sent none.
 `unattended` is the host saying it let this session in without asking anyone. A controller sends
 `false`, and a host ignores it.
 
 The keys themselves are ordinary `input` events: a `release-all`, each `key-down` in order, and
 60 ms later each `key-up` in reverse. Ctrl+Alt+Del is not offered for a Windows host: Windows takes it
 from a keyboard or a service holding the right privilege and discards it from anything else.
+
+Shortcuts typed on the controller's keyboard are translated there, before they are sent, and only
+when the host has said what it runs. From a Mac to Windows or Linux, Command is sent as Ctrl, and
+Option as Ctrl with the keys that move or delete by a word. From Windows or Linux to a Mac, the left
+Ctrl is sent as Command with letters, digits, signs, Enter and clicks, as Option with the arrows,
+Backspace and Delete, and as itself with the rest; the right Ctrl is always Ctrl. What arrives is
+ordinary `input`, and a host neither knows nor needs to know. A user can switch this off.
 
 Win+L is refused the same way, so locking has a message of its own. On `lock-screen` a host whose user
 allows input locks itself, with `LockWorkStation` on Windows, `loginctl lock-session` on Linux and
@@ -382,8 +397,10 @@ What the host does about it does not depend on the controller, or on it knowing 
   under way is over and not half pressed. A `key-down` that says it comes with a modifier the
   controller has not pressed again is dropped as well: half of Ctrl+W is a `w`.
 
-So a controller goes on sending `key-up` and `mouse-up` while its input is held, and need not send
-anything else. A controller that predates `input-held` drops it and its input is held all the same; a
+So a controller goes on sending `mouse-up`, and a `key-up` it still owes, while its input is held, and
+need not send anything else. Once it is over it sends a modifier its user still holds down again
+before the next key that needs it, and does not go on repeating a key held since before: a Backspace
+would delete what the person there has just written. A controller that predates `input-held` drops it and its input is held all the same; a
 host that predates it never sends it. The host's user can switch this off, and a host on Wayland cannot
 do it: Wayland tells no application when the hardware is used.
 
@@ -413,19 +430,95 @@ holding the dead session is free for the next attempt; until then it answers `bu
 
 ### Clipboard
 
-Text only, and exchanged at the moment a copy or paste happens rather than by watching either
-clipboard:
+What is copied on one desk can be pasted on the other: text, a picture, files and folders. When it
+crosses:
 
-- When the controller forwards a paste shortcut, it first sends `clipboard` with its own clipboard
-  text. The host puts that text on its clipboard before injecting the keystroke that follows it on
-  the same ordered channel, so the paste finds it there.
-- When the host injects a copy or cut shortcut (C or X with Ctrl or ⌘), it reads its clipboard once,
-  a moment later, and sends `clipboard` with what landed there.
+- **Controller to host**, when the window showing the host gets the keyboard, and when the clipboard
+  changes while it has it. So it is there before anybody pastes, and a paste chosen from a menu of
+  the host's own finds it. Files cross only when the user pastes, or asks for it by hand.
+- **Host to controller**, when the host's clipboard changes within 3 seconds of a key or a click the
+  controller sent. What the host's own user copies meanwhile stays there: from the moment they
+  [take their turn](#whose-turn-it-is), nothing the controller pressed before counts for this.
 
-Nothing either user copies outside those moments crosses. Each side applies its own "Sync clipboard
-during sessions" setting to what it sends *and* what it accepts: `permissions.clipboard` tells the
-controller what the host will accept, but a receiver never relies on its peer's claim. A receiver
-also drops `clipboard` text too large to have been sent within the size limit above.
+A desk asks its system *whether* the clipboard changed, never on a clock what is on it. macOS can ask
+its user about every read of what another app copied; where it has said it will, Remu does not look
+until the user presses the paste shortcut.
+
+Text whose `clipboard` message fits the control channel is sent in one. The receiver puts it on its
+clipboard before it acts on the next message, so a paste keystroke that follows finds it there.
+Everything else takes four steps, and none of them for a desk whose `desk-info` did not say
+`clipboardOffers`:
+
+```
+sender                                receiver
+  |-- clipboard-offer {id, content, size, items, label} ->|
+  |<------------------------------ clipboard-fetch {id} --|
+  |== bulk chunks, transfer id = the offer's id =========>|
+  |-- clipboard-end {id, sha256} ------------------------>|   checked, put on the clipboard
+  |<------------------------------ clipboard-ready {id} --|
+```
+
+| `content` | What the bytes are | Limit |
+|---|---|---|
+| `text` | UTF-8 | 16 MiB |
+| `image` | one PNG file, at most 16384 pixels a side and 64 Mi pixels | 32 MiB |
+| `files` | a [bundle](#bundles) | 4 GiB and 10000 entries |
+
+`size` is exact and in bytes, `items` counts what was copied, a folder being one, and `label` is the
+name of the first, for people. A receiver holds an offer against these limits, its own "Share the
+clipboard" setting and, for files, its own file setting, and answers `clipboard-drop` instead of
+fetching. It fetches at once, except that a controller asks its user before it fetches more than
+32 MiB of files: copying on the host may well be meant for the host. A receiver takes at most 60
+offers a minute, and a newer offer ends an older one in the same direction.
+
+`clipboard-drop` carries a `reason`: `not-permitted`, `too-large`, `replaced` (something newer was
+copied), `cancelled`, `failed`. One this build does not know decodes as `other`.
+
+**A paste waits for what it pastes.** The controller sends the paste keystroke after the `clipboard`
+message, or once `clipboard-ready` has come. What its user types meanwhile is held back for up to a
+second, so that "paste, Enter" arrives in that order. After that the keyboard goes ahead, and if
+anything was typed or clicked before the contents arrived, the paste is not pressed at all: the user
+is somewhere else by then, and is told that it is ready. An `input-held` in between has the same
+effect, because the person at the host may have another window in front by then.
+
+Files land in a private folder in the receiver's cache, a new one for every offer, and their paths go
+on its clipboard. The last three sets are kept, for a day at most.
+
+#### Bundles
+
+Files copied together cross as one stream, so that a folder of small files does not cost a round trip
+for each. It is entries back to back, folders before what is in them:
+
+```
+0       1             3                  3+n                 11+n
++-------+-------------+------------------+-------------------+------------ ...
+| kind  | n (u16 BE)  |  path (UTF-8)    |  size (u64 BE)    |  the file
++-------+-------------+------------------+-------------------+------------ ...
+```
+
+`kind` is 1 for a folder, whose size is 0, and 2 for a file. A path is relative, has `/` between its
+parts on every system, and is at most 4096 bytes and 64 folders deep. Links inside a folder, and
+anything that is neither file nor folder, are left out by the sender.
+
+The receiver trusts none of it. Each part of a path is made safe by itself as in
+[Receiving files safely](#receiving-files-safely), except that a leading dot stays; nothing is written
+over; more entries, bytes or top-level names than were announced end the transfer, and so does a digest
+that does not match. What had arrived by then is removed.
+
+### When input does nothing
+
+A system can take input from Remu and not act on it, or not take it at all, and the controller sees
+only a keyboard that seems broken. A host that finds out sends `input-status` with `blocked`, and
+sends it again without when it is over:
+
+| `blocked` | Meaning |
+|---|---|
+| `not-allowed` | The system has not allowed Remu to use the keyboard and mouse: Accessibility on a Mac. |
+| `elevated` | The window in front runs with more rights than Remu, and Windows keeps input out of it. |
+| `unavailable` | There is no way in at all. |
+
+A reason this build does not know decodes as `other`. The controller goes on sending: the host looks
+again when input arrives.
 
 ### Displays
 
@@ -538,10 +631,12 @@ than the network.
    receiver finishes once it has both the digest and the declared size, waiting up to 30 seconds
    after the last thing that arrived; past that the transfer fails as `malformed`.
 5. A receiver that cannot keep a file after the last byte — a digest that does not match, a disk that
-   fills — says so with `file-cancel` and the reason. There is no receipt for success: a sender
-   knows every byte left, not that the file landed.
+   fills — says so with `file-cancel` and the reason. One that kept it says so with `file-saved`:
+   the name it was given, and the name of the folder it is in, never the whole path. A receiver from
+   before 0.4 says nothing, and its sender knows only that every byte left.
 
-Files stream one at a time, in the order they were accepted. `mime` is always
+Files stream one at a time, in the order they were accepted. Clipboard contents use the same channel
+beside them and do not wait for their turn. `mime` is always
 `application/octet-stream`, and receivers ignore it: the file's name decides how it is opened.
 
 ### Receiving files safely
@@ -567,6 +662,15 @@ Keys are identified by a platform-neutral `KeyCode` enum naming the *physical po
 US-QWERTY legend. A Linux controller can therefore drive a Windows host without either knowing the
 other's scancode table. Modifiers are left/right distinct: collapsing them loses AltGr on European
 layouts, and a host that released the wrong one would strand the other in a held state.
+
+A key names a place and the host decides what to press. While no shortcut is held it wants the
+character that place has on a US keyboard, which is what the controller's user typed: it presses the
+key that gives it under the layout in use there, and types the character as text when the layout, an
+Arabic one for instance, has no such key. With Ctrl, Alt or Command held it presses the key.
+
+`key-down` may repeat for a key that is already down. Neither Windows nor macOS repeats a key that a
+program holds, so the controller passes its own keyboard's repeats on to them. To a Linux host, where X
+repeats it, it does not.
 
 Every event is clamped by the host via `InputEvent::sanitized()` before use. A peer that sends
 `x: 1e9` or `NaN` gets a clamped value, not a cursor flung off-screen or an overflowed conversion.

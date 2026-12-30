@@ -143,6 +143,7 @@ impl Host {
             peer.send_control(&ControlMessage::DeskInfo {
                 os: DeskOs::Linux,
                 unattended,
+                clipboard_offers: false,
             })
             .await
             .expect("the channel is open");

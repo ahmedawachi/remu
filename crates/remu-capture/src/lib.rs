@@ -287,7 +287,7 @@ pub fn streamed_size(target: &DisplayTarget, fit: Option<FitWithin>) -> (u32, u3
 pub fn to_display_info(
     target: &DisplayTarget,
     fit: Option<FitWithin>,
-    blocked: Option<remu_proto::InputBlock>,
+    blocked: Option<remu_proto::WatchOnly>,
 ) -> remu_proto::DisplayInfo {
     let (width, height) = streamed_size(target, fit);
     remu_proto::DisplayInfo {
@@ -333,9 +333,9 @@ mod tests {
 
     #[test]
     fn a_display_the_host_cannot_drive_is_announced_as_view_only() {
-        let info = to_display_info(&target(), None, Some(remu_proto::InputBlock::PlaceUnknown));
+        let info = to_display_info(&target(), None, Some(remu_proto::WatchOnly::PlaceUnknown));
         assert!(!info.accepts_input);
-        assert_eq!(info.input_block, Some(remu_proto::InputBlock::PlaceUnknown));
+        assert_eq!(info.input_block, Some(remu_proto::WatchOnly::PlaceUnknown));
         assert_eq!(info.id, "display:3");
     }
 

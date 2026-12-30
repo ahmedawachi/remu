@@ -53,8 +53,8 @@ definition of the wire format that the relay, the desk app and any future third-
 compile against, rather than three copies that drift.
 
 **Remu's own unsafe code for Windows is in `remu-win32`.** Where a monitor is, a pointer move that
-reaches all of them, and telling a hand on the mouse from an injected event are Win32 calls no safe
-crate offers. They are there, with no decisions in them, so that `remu-capture` and `remu-input`, which
+reaches all of them, telling a hand on the mouse from an injected event, and with what rights the
+program in front runs are Win32 calls no safe crate offers. They are there, with no decisions in them, so that `remu-capture` and `remu-input`, which
 make the decisions, can go on forbidding unsafe code. It is not in the graph above because it exists on
 one platform only.
 
@@ -91,8 +91,8 @@ stats in the app rather than trusted to the stack.
 
 ## The two data channels
 
-`remu.ctrl` carries input, chat and clipboard. `remu.bulk` carries file bytes. Both are
-ordered and reliable, but they are separate SCTP streams.
+`remu.ctrl` carries input, chat and short clipboard text. `remu.bulk` carries file bytes, and whatever
+else is on a clipboard. Both are ordered and reliable, but they are separate SCTP streams.
 
 The predecessor used one channel for everything. Because it was ordered, a file transfer
 head-of-line blocked every mouse move behind it and the remote cursor froze. Splitting the streams
@@ -103,6 +103,25 @@ back-pressure per association, not per stream, so a receiver whose disk cannot k
 slows `remu.ctrl` along with `remu.bulk`. Each incoming file is written by a task of its own, behind
 a bounded inbox, so the loop reading both channels only waits when the disk is genuinely slower than
 the network — and then it slows the sender rather than filling memory.
+
+## The clipboard
+
+Three modules, cut so that the part with the hard cases needs no clipboard, disk or network to try:
+
+- `remu-clipboard` reads and writes the system's clipboard, and says whether it changed and whether
+  looking would make macOS ask its user. It packs pictures as PNG and refuses to unpack one that claims
+  too much. One thread owns it, because on every system some call can block for seconds.
+- `exchange` decides: what to send when, what a paste waits for, what is refused. It is told what
+  happened and returns what to do.
+- `exchange_io` does it, over a trait that the peer connection implements and the tests do too.
+
+## The keyboard
+
+`keyboard`, in the app, turns what egui reports into key presses for the host. egui reports the same
+keystroke as a key and as text, swallows copy, cut and paste, and says nothing about a paste without
+text, so all of that is put back together there, along with the translation between a Mac's shortcuts
+and everyone else's. Its one invariant is tested with random input: when nothing is down here, nothing
+is down there.
 
 ## Session lifecycle
 

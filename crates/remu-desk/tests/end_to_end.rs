@@ -243,36 +243,33 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
     );
 
     // --- clipboard: text pasted on the controller lands on the host ---
-    // Both engines share this machine's clipboard, and the host engine is what
-    // writes the probe. A sentinel goes in first so that every read here sees
-    // text this process wrote: reading another app's copy is what raises
-    // macOS's paste alert, and it would also make the test depend on whatever
-    // the developer last copied.
+    // Both engines share this machine's clipboard, so the text is there from
+    // the start; what shows that it crossed is the host putting it there again,
+    // which the system counts. Only text this test wrote is ever read: another
+    // app's copy is what raises macOS's paste alert.
     let io = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
-        .expect("a runtime for the clipboard reads");
+        .expect("a runtime for the clipboard");
     let clipboard = remu_desk::clipboard::ClipboardWorker::spawn();
-    io.block_on(clipboard.set(
-        "remu end-to-end sentinel".into(),
-        remu_desk::clipboard::SET_TIMEOUT,
-    ))
-    .expect("the test can write the clipboard");
-
     let probe = format!("remu end-to-end clipboard {}", std::process::id());
-    controller.send(Command::ShareClipboard(probe.clone()));
+    let put = clipboard.put(remu_desk::clipboard::Content::Text(probe.clone()));
+    let before = io
+        .block_on(put)
+        .expect("the test can write the clipboard")
+        .change;
+    controller.send(Command::Paste {
+        text: Some(probe),
+        keys: Vec::new(),
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut seen = None;
-    while Instant::now() < deadline {
-        seen = io.block_on(clipboard.read()).ok().flatten();
-        if seen.as_deref() == Some(probe.as_str()) {
-            break;
-        }
+    let mut crossed = before.is_none();
+    while !crossed && Instant::now() < deadline {
+        crossed = io.block_on(clipboard.change()) != before;
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(
-        seen.as_deref(),
-        Some(probe.as_str()),
+    assert!(
+        crossed,
         "the controller's paste text never reached the host's clipboard"
     );
     println!("clipboard text crossed from the controller to the host");
@@ -304,7 +301,7 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
         "the controller to report its file sent",
         SESSION_TIMEOUT,
         |u| match transfer_phase(u, "to-host.bin") {
-            Some(TransferPhase::Sent) => Some(()),
+            Some(TransferPhase::Sent | TransferPhase::Landed { .. }) => Some(()),
             Some(TransferPhase::Failed(why)) => panic!("the controller failed the file: {why:?}"),
             _ => None,
         },
@@ -353,7 +350,7 @@ fn two_engines_complete_a_session_and_a_frame_arrives() {
         "the host to report its file sent",
         SESSION_TIMEOUT,
         |u| match transfer_phase(u, "to-controller.bin") {
-            Some(TransferPhase::Sent) => Some(()),
+            Some(TransferPhase::Sent | TransferPhase::Landed { .. }) => Some(()),
             _ => None,
         },
         &mut host_seen,

@@ -2527,6 +2527,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4275,6 +4277,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "remu-clipboard"
+version = "0.3.0"
+dependencies = [
+ "arboard",
+ "clipboard-win",
+ "image",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "x11rb",
+]
+
+[[package]]
 name = "remu-codec"
 version = "0.3.0"
 dependencies = [
@@ -4287,7 +4304,6 @@ dependencies = [
 name = "remu-desk"
 version = "0.3.0"
 dependencies = [
- "arboard",
  "async-trait",
  "bytes",
  "crossbeam-channel",
@@ -4300,6 +4316,7 @@ dependencies = [
  "parking_lot",
  "remu-autostart",
  "remu-capture",
+ "remu-clipboard",
  "remu-codec",
  "remu-input",
  "remu-proto",
@@ -4331,6 +4348,7 @@ dependencies = [
  "remu-win32",
  "thiserror 2.0.20",
  "tracing",
+ "windows 0.61.3",
  "x11rb",
 ]
 

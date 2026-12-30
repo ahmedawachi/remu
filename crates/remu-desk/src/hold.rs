@@ -5,7 +5,7 @@
 //! apart in one place, and everything that stops forwarding, greys out a
 //! button or writes a warning asks it.
 
-use remu_proto::{InputBlock, InputDevice};
+use remu_proto::{InputDevice, WatchOnly};
 
 use crate::state::SessionUi;
 
@@ -21,7 +21,7 @@ pub enum Hold {
     Switching,
     /// The display shown cannot be controlled, and what the other desk says
     /// about it. One from before the reasons existed says nothing.
-    Unplaceable(Option<InputBlock>),
+    Unplaceable(Option<WatchOnly>),
     /// The person at the other desk is using it, and goes first.
     PersonThere(InputDevice),
 }
@@ -72,17 +72,17 @@ impl Hold {
                 None => {
                     "This screen can only be watched: update Remu on that computer to control it"
                 }
-                Some(InputBlock::PlaceUnknown) => {
+                Some(WatchOnly::PlaceUnknown) => {
                     "This screen can only be watched: that computer can't say where it is"
                 }
-                Some(InputBlock::TwoAlike) => {
+                Some(WatchOnly::TwoAlike) => {
                     "This screen can only be watched: another one there is the same size, \
                      and that computer can't tell them apart"
                 }
-                Some(InputBlock::NotAScreen) => {
+                Some(WatchOnly::NotAScreen) => {
                     "This can only be watched: it is one window there, not a whole screen"
                 }
-                Some(InputBlock::Other) => {
+                Some(WatchOnly::Other) => {
                     "This screen can only be watched: that computer can't put the mouse on it"
                 }
             },
@@ -104,7 +104,7 @@ mod tests {
     use crate::state::PendingSwitch;
     use remu_proto::{DisplayInfo, PeerId};
 
-    fn session(accepts_input: bool, input_block: Option<InputBlock>) -> SessionUi {
+    fn session(accepts_input: bool, input_block: Option<WatchOnly>) -> SessionUi {
         let mut session = SessionUi::new(PeerId::new(123_456_789).unwrap(), true);
         session.apply_display_list(
             vec![DisplayInfo {
@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(Hold::of(&session(true, None)), None);
         // Whatever else it says about it.
         assert_eq!(
-            Hold::of(&session(true, Some(InputBlock::PlaceUnknown))),
+            Hold::of(&session(true, Some(WatchOnly::PlaceUnknown))),
             None
         );
     }
@@ -135,10 +135,10 @@ mod tests {
     fn a_screen_that_cannot_be_controlled_is_never_called_view_only() {
         let whys = [
             None,
-            Some(InputBlock::PlaceUnknown),
-            Some(InputBlock::TwoAlike),
-            Some(InputBlock::NotAScreen),
-            Some(InputBlock::Other),
+            Some(WatchOnly::PlaceUnknown),
+            Some(WatchOnly::TwoAlike),
+            Some(WatchOnly::NotAScreen),
+            Some(WatchOnly::Other),
         ];
         let mut said = std::collections::HashSet::new();
         for why in whys {
@@ -173,11 +173,11 @@ mod tests {
 
     #[test]
     fn what_lasts_longest_is_what_is_said() {
-        let mut s = session(false, Some(InputBlock::TwoAlike));
+        let mut s = session(false, Some(WatchOnly::TwoAlike));
         s.held_by_person = Some(InputDevice::Mouse);
         assert_eq!(
             Hold::of(&s),
-            Some(Hold::Unplaceable(Some(InputBlock::TwoAlike))),
+            Some(Hold::Unplaceable(Some(WatchOnly::TwoAlike))),
             "true whoever is using what"
         );
         s.pending_display = Some(PendingSwitch {

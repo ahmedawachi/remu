@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use remu_capture::{DesktopRect, DisplayTarget, FitWithin};
 use remu_input::ScreenGeometry;
-use remu_proto::{DisplayInfo, DisplaySwitchError, InputBlock};
+use remu_proto::{DisplayInfo, DisplaySwitchError, WatchOnly};
 
 /// Longest display id a request may carry. Real ones are `display:<u32>`.
 pub const MAX_DISPLAY_ID_BYTES: usize = 64;
@@ -41,7 +41,7 @@ pub enum InputTarget {
     /// The primary display, measured by the input backend itself.
     Primary,
     /// Somewhere input cannot be placed: the display can be watched only.
-    Unreachable(InputBlock),
+    Unreachable(WatchOnly),
 }
 
 /// Where input goes while `target` is shared.
@@ -68,7 +68,7 @@ fn target_among(
             monitors().map_or(InputTarget::Primary, |all| picked_in_portal(target, &all))
         }
         None if target.primary => InputTarget::Primary,
-        None => InputTarget::Unreachable(InputBlock::PlaceUnknown),
+        None => InputTarget::Unreachable(WatchOnly::PlaceUnknown),
     }
 }
 
@@ -94,10 +94,10 @@ fn picked_in_portal(shown: &DisplayTarget, monitors: &[ScreenGeometry]) -> Input
     let mut alike = monitors.iter().filter(same);
     match (alike.next(), alike.next(), monitors) {
         (Some(only), None, _) => at(*only),
-        (Some(_), Some(_), _) => InputTarget::Unreachable(InputBlock::TwoAlike),
+        (Some(_), Some(_), _) => InputTarget::Unreachable(WatchOnly::TwoAlike),
         // The only monitor there is, streamed at a scale of its own.
         (None, _, [only]) if same_shape(shown, only) => at(*only),
-        (None, _, _) => InputTarget::Unreachable(InputBlock::NotAScreen),
+        (None, _, _) => InputTarget::Unreachable(WatchOnly::NotAScreen),
     }
 }
 
@@ -574,11 +574,11 @@ mod tests {
         let secondary = display(2, 1920, 1080, false);
         assert_eq!(
             input_target(&secondary),
-            InputTarget::Unreachable(InputBlock::PlaceUnknown)
+            InputTarget::Unreachable(WatchOnly::PlaceUnknown)
         );
         let told = display_info(&secondary);
         assert!(!told.accepts_input);
-        assert_eq!(told.input_block, Some(InputBlock::PlaceUnknown));
+        assert_eq!(told.input_block, Some(WatchOnly::PlaceUnknown));
     }
 
     fn portal(width: u32, height: u32) -> DisplayTarget {
@@ -631,12 +631,12 @@ mod tests {
         let twins = [monitor(1920, 1080, 0), monitor(1920, 1080, 1920)];
         assert_eq!(
             among(&portal(1920, 1080), &twins),
-            InputTarget::Unreachable(InputBlock::TwoAlike)
+            InputTarget::Unreachable(WatchOnly::TwoAlike)
         );
         for monitors in [&twins[..], &twins[..1]] {
             assert_eq!(
                 among(&portal(800, 600), monitors),
-                InputTarget::Unreachable(InputBlock::NotAScreen),
+                InputTarget::Unreachable(WatchOnly::NotAScreen),
                 "a window"
             );
         }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backoff;
+pub mod bundle;
 pub mod dial;
 pub mod error;
 pub mod ice;
@@ -14,6 +15,7 @@ pub mod transfer;
 pub mod video;
 
 pub use backoff::Backoff;
+pub use bundle::{Bundle, BundleError, BundleReceiver, BytesReceiver};
 pub use dial::{audience, dial, DialError, DialOptions, RelaySocket};
 pub use error::SessionError;
 pub use ice::{IceOffer, IceServer, IceWarning};

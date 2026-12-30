@@ -50,7 +50,7 @@ pub const BULK_HIGH_WATER_BYTES: usize = 64 * BULK_CHUNK_BYTES;
 const DRAIN_POLL: Duration = Duration::from_millis(10);
 
 /// Suffix attempts before giving up on finding an unused filename.
-const MAX_NAME_ATTEMPTS: u32 = 1_000;
+pub(crate) const MAX_NAME_ATTEMPTS: u32 = 1_000;
 
 /// The MIME type announced for outgoing files.
 ///
@@ -91,6 +91,24 @@ impl BulkSink for crate::PeerSession {
 
     fn buffered_bulk_bytes(&self) -> usize {
         crate::PeerSession::buffered_bulk_bytes(self)
+    }
+}
+
+/// Waits until the channel has room for another chunk, or the transfer is
+/// cancelled.
+pub(crate) async fn wait_for_room<S: BulkSink + ?Sized>(
+    sink: &S,
+    cancel: &CancelToken,
+    transfer_id: Uuid,
+) -> Result<(), SessionError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SessionError::TransferCancelled { transfer_id });
+        }
+        if sink.buffered_bulk_bytes() <= BULK_HIGH_WATER_BYTES {
+            return Ok(());
+        }
+        tokio::time::sleep(DRAIN_POLL).await;
     }
 }
 
@@ -162,7 +180,7 @@ impl FileSender {
             .map_err(|source| io_error(&path, source))?;
         if !metadata.is_file() {
             let why = if metadata.is_dir() {
-                "folders cannot be sent, only the files in them"
+                "a folder cannot be sent this way; copy it and paste it on the other desk"
             } else {
                 "only regular files can be sent"
             };
@@ -593,7 +611,7 @@ impl Drop for FileReceiver {
 /// point; taking that as end-of-file would cut the file short, and taking it as
 /// a chunk boundary would send far more, far smaller chunks than the framing is
 /// sized for.
-async fn read_chunk(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) async fn read_chunk(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buffer.len() {
         let read = file.read(&mut buffer[filled..]).await?;
@@ -639,14 +657,14 @@ async fn reserve_name(dir: &Path, name: &str) -> Result<PathBuf, SessionError> {
 /// `report.pdf` + 2 -> `report (2).pdf`; a name with no extension just gets the
 /// suffix. The split is on the last dot, matching what a file manager shows as
 /// the extension.
-fn disambiguate(name: &str, attempt: u32) -> String {
+pub(crate) fn disambiguate(name: &str, attempt: u32) -> String {
     match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() => format!("{stem} ({attempt}).{extension}"),
         _ => format!("{name} ({attempt})"),
     }
 }
 
-fn io_error(path: &Path, source: std::io::Error) -> SessionError {
+pub(crate) fn io_error(path: &Path, source: std::io::Error) -> SessionError {
     SessionError::Io {
         path: path.display().to_string(),
         source,
@@ -1268,7 +1286,7 @@ mod tests {
         match err {
             SessionError::Io { source, .. } => {
                 assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
-                assert!(source.to_string().contains("folders"), "{source}");
+                assert!(source.to_string().contains("a folder"), "{source}");
             }
             other => panic!("unexpected: {other}"),
         }

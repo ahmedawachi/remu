@@ -95,6 +95,11 @@ const WINDOWS_LOCK: SpecialKey = lock(
 
 const MACOS: &[SpecialKey] = &[
     keys(
+        "Stop a program (Control+C)",
+        "What Ctrl+C does in a terminal. On a Mac, copying is Cmd+C.",
+        &[K::ControlLeft, K::C],
+    ),
+    keys(
         "Spotlight (Cmd+Space)",
         "Opens Spotlight search.",
         &[K::MetaLeft, K::Space],
