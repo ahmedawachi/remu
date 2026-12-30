@@ -7,6 +7,7 @@ foreach ($s in [Windows.Forms.Screen]::AllScreens) {
   $f.Text = "monitor $($s.DeviceName) $($s.Bounds)"; $f.StartPosition = 'Manual'; $f.Bounds = $s.WorkingArea
   $t = New-Object Windows.Forms.TextBox
   $t.Multiline = $true; $t.Dock = 'Fill'; $t.Font = New-Object Drawing.Font 'Segoe UI', 22; $t.Tag = $s.DeviceName
+  $t.add_KeyDown({ if ($_.Control -and $_.KeyCode -eq 'A') { $this.SelectAll(); $_.SuppressKeyPress = $true } })
   $f.Controls.Add($t); $f.Show(); $boxes += $t
 }
 $timer = New-Object Windows.Forms.Timer; $timer.Interval = 250
