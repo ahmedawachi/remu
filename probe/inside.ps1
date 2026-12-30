@@ -25,8 +25,21 @@ run 'pointer corners' 'lib-remu_desk' (@('displays', '--ignored') + $one)
 run 'capture' 'lib-remu_capture' (@('--ignored') + $one)
 run 'two monitors, a real session' 'test-probe_two' $one
 $n = Start-Process C:\probe\lib-remu_notify.exe -ArgumentList 'hardware_shows', '--ignored', '--nocapture' -PassThru -WindowStyle Hidden
-Start-Sleep 5
+Start-Sleep 3
 shoot 'notification'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+try {
+  $h = [Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('dev.remu.desk')
+  "`n===== notifications Windows holds from Remu: $($h.Count)" | Out-File $out -Append -Encoding utf8
+  $h | ForEach-Object { $_.Content.GetXml() } | Out-File $out -Append -Encoding utf8
+} catch { "history: $_" | Out-File $out -Append -Encoding utf8 }
+Add-Type 'using System; using System.Runtime.InteropServices; public class K { [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e); }'
+[K]::keybd_event(0x5B, 0, 0, [UIntPtr]::Zero); [K]::keybd_event(0x4E, 0, 0, [UIntPtr]::Zero)
+[K]::keybd_event(0x4E, 0, 2, [UIntPtr]::Zero); [K]::keybd_event(0x5B, 0, 2, [UIntPtr]::Zero)
+Start-Sleep 3
+shoot 'notification-centre'
+[K]::keybd_event(0x1B, 0, 0, [UIntPtr]::Zero); [K]::keybd_event(0x1B, 0, 2, [UIntPtr]::Zero)
 $n.WaitForExit()
 run 'chime' 'lib-remu_notify' (@('hardware_plays', '--ignored') + $one)
 
