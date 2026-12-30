@@ -143,6 +143,21 @@ impl Rules {
     fn clipboard(self) -> bool {
         self.here.clipboard && self.there.clipboard
     }
+
+    /// Whether contents of this kind may leave this desk.
+    ///
+    /// Files switched off here keep a host's files on it. What its own user
+    /// sends when controlling another desk is up to them.
+    fn sends(self, kind: ClipboardKind, controller: bool) -> bool {
+        let files = self.there.files && (controller || self.here.files);
+        self.clipboard() && (kind != ClipboardKind::Files || files)
+    }
+
+    /// Whether contents of this kind may come onto this desk. What the other
+    /// one lets out is its own business: it offered.
+    fn takes(self, kind: ClipboardKind) -> bool {
+        self.here.clipboard && (kind != ClipboardKind::Files || self.here.files)
+    }
 }
 
 /// Bytes to send, held or on the disk.
@@ -195,6 +210,8 @@ pub enum Do {
         id: Uuid,
         content: Content,
     },
+    /// Remove the files that came under this id from the disk.
+    Discard(Uuid),
     Tell(Note),
 }
 
@@ -753,8 +770,6 @@ impl Exchange {
             out.extend(this.drop_paste());
             out
         };
-        // Off, it keeps this desk's files here. What its own user sends when
-        // controlling another desk is up to them.
         if !self.controller && !rules.here.files {
             return refuse(
                 self,
@@ -900,9 +915,13 @@ impl Exchange {
             ControlMessage::ClipboardOffer(offer) => self.offered(offer.sanitized(), rules, now),
             ControlMessage::ClipboardFetch { id } => {
                 // Asked for once, and only while it may still be sent.
-                let sendable = rules.clipboard();
+                let controller = self.controller;
+                let refuse = |reason| vec![Do::Send(ControlMessage::ClipboardDrop { id, reason })];
                 match self.mine.as_mut().filter(|m| m.id == id && !m.streaming) {
-                    Some(mine) if sendable => {
+                    Some(mine) if !rules.sends(mine.shared.kind, controller) => {
+                        refuse(ClipboardRefusal::NotPermitted)
+                    }
+                    Some(mine) => {
                         mine.streaming = true;
                         mine.seen.1 = now;
                         let row = mine
@@ -917,10 +936,7 @@ impl Exchange {
                             row,
                         }]
                     }
-                    _ => vec![Do::Send(ControlMessage::ClipboardDrop {
-                        id,
-                        reason: ClipboardRefusal::Replaced,
-                    })],
+                    None => refuse(ClipboardRefusal::Replaced),
                 }
             }
             ControlMessage::ClipboardEnd { id, sha256 } => self
@@ -1032,8 +1048,7 @@ impl Exchange {
             return refuse(ClipboardRefusal::Cancelled);
         }
         let files = offer.content == ClipboardKind::Files;
-        // The other side's setting is its own business: it offered.
-        if !rules.here.clipboard || files && !rules.here.files {
+        if !rules.takes(offer.content) {
             return refuse(ClipboardRefusal::NotPermitted);
         }
         if offer.content == ClipboardKind::Other {
@@ -1087,10 +1102,17 @@ impl Exchange {
     }
 
     /// The bytes of `id` are all here, or will not be.
-    pub fn received(&mut self, id: Uuid, received: Received) -> Vec<Do> {
+    pub fn received(&mut self, id: Uuid, received: Received, rules: Rules) -> Vec<Do> {
         let Some(theirs) = self.theirs.as_ref().filter(|t| t.offer.id == id) else {
-            return Vec::new();
+            // Stopped while the last of it was being checked.
+            return match received {
+                Received::Files(_) => vec![Do::Discard(id)],
+                _ => Vec::new(),
+            };
         };
+        if !rules.takes(theirs.offer.content) {
+            return self.refuse_theirs();
+        }
         let content = match received {
             Received::Text(text) => Content::Text(text),
             Received::Picture(picture) => Content::Picture(picture),
@@ -1123,7 +1145,16 @@ impl Exchange {
     }
 
     /// The contents `id` are on the clipboard here, or it would not take them.
-    pub fn placed(&mut self, id: Uuid, result: Result<Mark, ClipboardError>) -> Vec<Do> {
+    pub fn placed(
+        &mut self,
+        id: Uuid,
+        result: Result<Mark, ClipboardError>,
+        rules: Rules,
+    ) -> Vec<Do> {
+        let refused = |t: &Theirs| t.offer.id == id && !rules.takes(t.offer.content);
+        if self.theirs.as_ref().is_some_and(refused) {
+            return self.refuse_theirs();
+        }
         let Some(theirs) = self.theirs.take_if(|t| t.offer.id == id) else {
             return Vec::new();
         };
@@ -1182,6 +1213,64 @@ impl Exchange {
         self.theirs
             .take()
             .map_or_else(Vec::new, |old| self.ended(&old, false))
+    }
+
+    /// This desk no longer takes what the other one has offered: it stops
+    /// coming in, and nothing of it is kept.
+    fn refuse_theirs(&mut self) -> Vec<Do> {
+        let Some(old) = self.theirs.take() else {
+            return Vec::new();
+        };
+        let id = old.offer.id;
+        let mut out = vec![Do::Send(ControlMessage::ClipboardDrop {
+            id,
+            reason: ClipboardRefusal::NotPermitted,
+        })];
+        out.extend(self.ended(&old, false));
+        if old.shared.is_files() {
+            out.push(Do::Discard(id));
+        }
+        out
+    }
+
+    /// Either desk changed what it lets the clipboard do. What that rules out
+    /// stops here and now, however far it has got, and what was only offered
+    /// can no longer be asked for.
+    pub fn rules_changed(&mut self, rules: Rules) -> Vec<Do> {
+        let mut out = Vec::new();
+        let controller = self.controller;
+        let mine = self
+            .mine
+            .take_if(|m| !rules.sends(m.shared.kind, controller));
+        if let Some(mine) = mine {
+            mine.cancel.cancel();
+            out.push(Do::Send(ControlMessage::ClipboardDrop {
+                id: mine.id,
+                reason: ClipboardRefusal::NotPermitted,
+            }));
+            if mine.streaming && mine.shared.is_files() {
+                let phase = TransferPhase::Cancelled { by_peer: false };
+                out.push(Do::Tell(Note::Row(mine.shared.row(mine.id, true, phase))));
+            }
+            let pasting = self
+                .paste
+                .as_ref()
+                .is_some_and(|p| p.offer == Some(mine.id));
+            if pasting || self.menu.take_if(|id| *id == mine.id).is_some() {
+                out.push(error(format!(
+                    "{} did not get there: sharing it was switched off",
+                    mine.shared.sentence()
+                )));
+            }
+            if pasting {
+                out.extend(self.drop_paste());
+            }
+        }
+        let refused = |t: &Theirs| !rules.takes(t.offer.content);
+        if self.theirs.as_ref().is_some_and(refused) {
+            out.extend(self.refuse_theirs());
+        }
+        out
     }
 
     fn theirs_gone(&mut self, reason: ClipboardRefusal) -> Vec<Do> {
@@ -1595,6 +1684,125 @@ mod tests {
         exchange.on_message(ControlMessage::ClipboardFetch { id }, BOTH, start);
         let todo = exchange.on_message(ControlMessage::ClipboardReady { id }, BOTH, start);
         assert_eq!(typed(&todo), [key(KeyCode::V)]);
+    }
+
+    fn refused(todo: &[Do], id: Uuid) -> bool {
+        todo.iter().any(|d| {
+            matches!(d, Do::Send(ControlMessage::ClipboardDrop {
+                id: dropped,
+                reason: ClipboardRefusal::NotPermitted,
+            }) if *dropped == id)
+        })
+    }
+
+    /// A host whose controller has just copied a file on it.
+    fn copied_a_file_there(start: Instant) -> (Exchange, Uuid) {
+        let mut host = Exchange::new(false, "controller".into());
+        host.peer_takes_offers(true);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plans.pdf");
+        std::fs::write(&file, "x").unwrap();
+        let content = Content::Files(vec![file.clone()]);
+        let ready = Ready::Files(
+            Ok(Arc::new(Bundle::gather(&[file]).unwrap())),
+            mark(&content, 2),
+        );
+        let id = offered(&host.looked(Why::MayHaveChanged, ready, BOTH, start));
+        (host, id)
+    }
+
+    #[test]
+    fn files_offered_by_a_host_that_then_switches_files_off_are_not_to_be_had() {
+        let start = Instant::now();
+        let off = Rules {
+            here: Allowed { files: false, ..ON },
+            there: ON,
+        };
+        // The controller asks before anybody has told the exchange.
+        let (mut host, id) = copied_a_file_there(start);
+        let todo = host.on_message(ControlMessage::ClipboardFetch { id }, off, start);
+        assert!(refused(&todo, id), "{todo:?}");
+        assert!(!todo.iter().any(|d| matches!(d, Do::Stream { .. })));
+
+        let (mut host, id) = copied_a_file_there(start);
+        let todo = host.rules_changed(off);
+        assert!(refused(&todo, id), "{todo:?}");
+        assert_eq!(todo.len(), 1, "nobody there had seen any of it: {todo:?}");
+        let todo = host.on_message(ControlMessage::ClipboardFetch { id }, off, start);
+        assert!(!todo.iter().any(|d| matches!(d, Do::Stream { .. })));
+
+        // And with everything as it was, the same is streamed.
+        let (mut host, id) = copied_a_file_there(start);
+        assert!(host.rules_changed(BOTH).is_empty());
+        let todo = host.on_message(ControlMessage::ClipboardFetch { id }, BOTH, start);
+        assert!(matches!(todo.as_slice(), [Do::Stream { .. }]));
+    }
+
+    #[test]
+    fn a_stream_under_way_stops_when_what_it_carries_is_switched_off() {
+        let start = Instant::now();
+        let no_files = Allowed { files: false, ..ON };
+        let no_clipboard = Allowed {
+            clipboard: false,
+            ..ON
+        };
+        for here in [no_files, no_clipboard] {
+            let (mut host, id) = copied_a_file_there(start);
+            let todo = host.on_message(ControlMessage::ClipboardFetch { id }, BOTH, start);
+            let [Do::Stream { cancel, .. }] = todo.as_slice() else {
+                panic!("{todo:?}");
+            };
+            let todo = host.rules_changed(Rules { here, there: ON });
+            assert!(cancel.is_cancelled());
+            assert!(refused(&todo, id), "{todo:?}");
+            let phase = todo.iter().find_map(|d| match d {
+                Do::Tell(Note::Row(row)) => Some(row.phase.clone()),
+                _ => None,
+            });
+            assert_eq!(phase, Some(TransferPhase::Cancelled { by_peer: false }));
+        }
+
+        // A picture is no file, and goes on.
+        let (mut exchange, id) = pasting(start);
+        let files_off = Rules {
+            here: no_files,
+            there: no_files,
+        };
+        assert!(exchange.rules_changed(files_off).is_empty());
+        exchange.input(key(KeyCode::A), start);
+        let todo = exchange.rules_changed(Rules {
+            here: ON,
+            there: no_clipboard,
+        });
+        assert!(refused(&todo, id));
+        assert!(said(&todo, "switched off"));
+        assert_eq!(typed(&todo), [key(KeyCode::A)], "the paste is not pressed");
+        assert!(exchange.is_clear());
+    }
+
+    #[test]
+    fn files_waiting_to_be_brought_over_go_when_this_desk_stops_taking_files() {
+        let start = Instant::now();
+        let mut exchange = Exchange::new(true, "Reception".into());
+        let id = Uuid::new_v4();
+        let offer = ControlMessage::ClipboardOffer(ClipboardOffer {
+            id,
+            content: ClipboardKind::Files,
+            size: FETCHED_UNASKED + 1,
+            items: 1,
+            label: "video.mov".into(),
+        });
+        exchange.on_message(offer, BOTH, start);
+        let off = Rules {
+            here: Allowed { files: false, ..ON },
+            there: ON,
+        };
+        let todo = exchange.rules_changed(off);
+        assert!(refused(&todo, id));
+        assert!(todo
+            .iter()
+            .any(|d| matches!(d, Do::Tell(Note::Waiting(None)))));
+        assert!(exchange.fetch().is_empty());
     }
 
     #[test]

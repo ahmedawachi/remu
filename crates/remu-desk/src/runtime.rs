@@ -1077,6 +1077,8 @@ async fn drive(
                             }
                         }
                         if let Some(a) = active.as_mut() {
+                            let todo = a.exchange.rules_changed(a.rules(&settings));
+                            exchange(a, todo, &io, &ui).await;
                             a.sound.apply(&a.peer, &settings, &sound_tx);
                             announce_sound(a, &ui).await;
                         }
@@ -3177,6 +3179,8 @@ async fn handle_control(
             // The first of these comes as the session opens, after the host
             // has said what it understands.
             let rules = active.rules(settings);
+            let stopped = active.exchange.rules_changed(rules);
+            exchange(active, stopped, io, ui).await;
             let mut todo = active.exchange.focus(focused, rules);
             if todo.is_empty() {
                 todo = active.exchange.share(rules);

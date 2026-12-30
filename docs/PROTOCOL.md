@@ -480,6 +480,10 @@ fetching. It fetches at once, except that a controller asks its user before it f
 32 MiB of files: copying on the host may well be meant for the host. A receiver takes at most 60
 offers a minute, and a newer offer ends an older one in the same direction.
 
+A setting that is switched off while something is offered or on its way ends it from that side, with
+`not-permitted`: a sender stops streaming, a receiver takes no more of it and keeps none of what had
+arrived.
+
 `clipboard-drop` carries a `reason`: `not-permitted`, `too-large`, `replaced` (something newer was
 copied), `cancelled`, `failed`. One this build does not know decodes as `other`.
 

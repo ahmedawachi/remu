@@ -57,6 +57,14 @@ impl Shelf {
         Ok(self.root.join(id.to_string()))
     }
 
+    /// Removes the set `id`, if there is one: nobody may paste it.
+    pub fn discard(&self, id: Uuid) {
+        let set = self.root.join(id.to_string());
+        if set.exists() {
+            remove(&set);
+        }
+    }
+
     /// Removes what is too old to be of use, once when Remu starts.
     pub fn sweep(&self) {
         self.clear(usize::MAX, Some(SystemTime::now()));

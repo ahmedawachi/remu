@@ -50,8 +50,8 @@ impl Event {
             Event::Looked(why, ready) => exchange.looked(why, ready, rules, now),
             Event::Streamed(id, sent) => exchange.streamed(id, sent),
             Event::Receiving(id, inbox) => exchange.receiving(id, inbox),
-            Event::Received(id, received) => exchange.received(id, received),
-            Event::Placed(id, placed) => exchange.placed(id, placed),
+            Event::Received(id, received) => exchange.received(id, received, rules),
+            Event::Placed(id, placed) => exchange.placed(id, placed, rules),
         }
     }
 }
@@ -120,6 +120,10 @@ impl Io {
                         let placed = io.clipboard.put(content).await;
                         let _ = io.events.send((session, Event::Placed(id, placed)));
                     });
+                }
+                Do::Discard(id) => {
+                    let shelf = self.shelf.clone();
+                    tokio::task::spawn_blocking(move || shelf.discard(id));
                 }
                 Do::Stream {
                     id,
@@ -829,6 +833,98 @@ mod tests {
         assert!(last.is_some_and(|phase| phase.is_failure()));
     }
 
+    /// Lets both desks go on until the first bytes of something come in at
+    /// `there`, and returns what it is.
+    async fn until_bytes_come(here: &mut Desk, there: &mut Desk) -> Uuid {
+        loop {
+            tokio::select! {
+                Some((_, event)) = here.events.recv() => {
+                    let todo = event.tell(&mut here.exchange, here.rules, Instant::now());
+                    here.run(todo).await;
+                }
+                Some((_, event)) = there.events.recv() => {
+                    let todo = event.tell(&mut there.exchange, there.rules, Instant::now());
+                    there.run(todo).await;
+                }
+                Some(packet) = here.from_other.recv() => here.packet(packet).await,
+                Some(packet) = there.from_other.recv() => {
+                    let first = match &packet {
+                        Packet::Bulk(id, ..) => Some(*id),
+                        Packet::Control(_) => None,
+                    };
+                    there.packet(packet).await;
+                    if let Some(id) = first {
+                        return id;
+                    }
+                }
+            }
+        }
+    }
+
+    fn sets(desk: &Desk) -> usize {
+        std::fs::read_dir(desk.folder.path().join("shelf")).map_or(0, Iterator::count)
+    }
+
+    #[tokio::test]
+    async fn switching_files_off_there_stops_the_ones_on_their_way_in_and_keeps_none() {
+        let (mut here, mut there) = Desk::pair();
+        let file = here.file("a.bin", &[1; 400_000]);
+        here.clipboard.copy(Content::Files(vec![file]));
+        here.paste(None).await;
+        until_bytes_come(&mut here, &mut there).await;
+        assert_eq!(sets(&there), 1);
+
+        there.rules.here.files = false;
+        let todo = there.exchange.rules_changed(there.rules);
+        there.run(todo).await;
+        settle(&mut here, &mut there).await;
+        assert_eq!(sets(&there), 0);
+        assert_eq!(there.clipboard.content(), None);
+        assert!(there.typed.is_empty(), "it would paste something else");
+        let last = here.notes().into_iter().rev().find_map(|n| match n {
+            Note::Row(row) => Some(row.phase),
+            _ => None,
+        });
+        assert!(
+            last.is_some_and(|phase| phase.is_failure()),
+            "and it is said"
+        );
+    }
+
+    #[tokio::test]
+    async fn files_that_were_all_there_when_files_were_switched_off_are_not_kept_either() {
+        let (mut here, mut there) = Desk::pair();
+        let file = here.file("a.txt", b"x");
+        here.clipboard.copy(Content::Files(vec![file]));
+        here.paste(None).await;
+        // The last of them has been checked, and nobody has looked since.
+        let done = loop {
+            tokio::select! {
+                Some((_, event)) = here.events.recv() => {
+                    let todo = event.tell(&mut here.exchange, here.rules, Instant::now());
+                    here.run(todo).await;
+                }
+                Some((_, event)) = there.events.recv() => {
+                    if matches!(event, Event::Received(..)) {
+                        break event;
+                    }
+                    let todo = event.tell(&mut there.exchange, there.rules, Instant::now());
+                    there.run(todo).await;
+                }
+                Some(packet) = here.from_other.recv() => here.packet(packet).await,
+                Some(packet) = there.from_other.recv() => there.packet(packet).await,
+            }
+        };
+        assert_eq!(sets(&there), 1);
+        there.rules.here.files = false;
+        let todo = done.tell(&mut there.exchange, there.rules, Instant::now());
+        there.run(todo).await;
+        settle(&mut here, &mut there).await;
+        assert_eq!(sets(&there), 0);
+        assert_eq!(there.clipboard.content(), None);
+        assert!(there.typed.is_empty());
+    }
+
     #[tokio::test]
     async fn a_desk_from_before_all_this_still_gets_text_and_is_offered_nothing() {
         let (mut here, mut there) = Desk::pair();
@@ -853,33 +949,13 @@ mod tests {
         let file = here.file("a.bin", &[1; 400_000]);
         here.clipboard.copy(Content::Files(vec![file]));
         here.paste(None).await;
-        // As far as the first bytes, and no further.
-        let id = loop {
-            tokio::select! {
-                Some((_, event)) = here.events.recv() => {
-                    let todo = event.tell(&mut here.exchange, here.rules, Instant::now());
-                    here.run(todo).await;
-                }
-                Some((_, event)) = there.events.recv() => {
-                    let todo = event.tell(&mut there.exchange, there.rules, Instant::now());
-                    there.run(todo).await;
-                }
-                Some(packet) = here.from_other.recv() => here.packet(packet).await,
-                Some(packet) = there.from_other.recv() => {
-                    if let Packet::Bulk(id, ..) = &packet {
-                        break *id;
-                    }
-                    there.packet(packet).await;
-                }
-            }
-        };
+        let id = until_bytes_come(&mut here, &mut there).await;
         let todo = here.exchange.cancel(id).expect("it is one of these");
         here.run(todo).await;
         settle(&mut here, &mut there).await;
         assert!(there.typed.is_empty());
         assert_eq!(there.clipboard.content(), None);
-        let shelf = there.folder.path().join("shelf");
-        assert_eq!(std::fs::read_dir(shelf).unwrap().count(), 0);
+        assert_eq!(sets(&there), 0);
         assert!(here.exchange.cancel(id).is_none());
     }
 
