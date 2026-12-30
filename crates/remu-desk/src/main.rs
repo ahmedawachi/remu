@@ -14,8 +14,9 @@ fn main() -> eframe::Result<()> {
     }
     tracing_subscriber::fmt()
         .with_env_filter(
+            // pulseaudio calls every connection that Remu ends an error.
             tracing_subscriber::EnvFilter::try_from_env("REMU_LOG")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,pulseaudio=off")),
         )
         .init();
     // Before the settings are read: a second copy must not touch them.

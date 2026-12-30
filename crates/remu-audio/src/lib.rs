@@ -28,7 +28,10 @@ mod codec;
 mod jitter;
 pub mod output;
 mod play;
-#[cfg(target_os = "linux")]
+// In the tests on a Mac as well: a socket is a socket, and what it says to a
+// sound server is all there is to try.
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod pulse;
 mod resample;
 mod retry;

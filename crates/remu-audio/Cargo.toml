@@ -55,6 +55,9 @@ cpal = "0.18.2"
 pulseaudio = "0.3.2"
 futures-executor = "0.3"
 
-# Buffers like ScreenCaptureKit's are made in the tests through this.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+# The Linux side of this is tried against a socket here too.
+pulseaudio = "0.3.2"
+futures-executor = "0.3"
+# Buffers like ScreenCaptureKit's are made in the tests through this.
 objc2-core-media = { version = "0.3", default-features = false, features = ["CMBase"] }
