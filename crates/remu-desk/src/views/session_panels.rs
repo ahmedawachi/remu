@@ -160,6 +160,7 @@ fn transfer(
     out: &mut Vec<Action>,
 ) {
     ui.add_space(12.0);
+    let remote = session.remote_label();
     let actions = row_actions(row);
     let cancel = actions.iter().find(|(label, _)| *label == "Cancel");
     ui.allocate_ui_with_layout(
@@ -181,9 +182,9 @@ fn transfer(
             };
             let ink = if done { p.ok } else { p.text_2 };
             let way = if row.outgoing {
-                "Sending to the other desk"
+                format!("To {remote}")
             } else {
-                "From the other desk"
+                format!("From {remote}")
             };
             tip(inline_icon(ui, glyph, 18.0, ink, done), way);
             let room = ui.available_width() - if cancel.is_some() { 40.0 } else { 0.0 };
@@ -231,12 +232,7 @@ fn transfer(
     } else {
         p.text_2
     };
-    let status = text(
-        ui,
-        Face::Small,
-        ink,
-        transfer_line(row, &session.remote_label()),
-    );
+    let status = text(ui, Face::Small, ink, transfer_line(row, &remote));
     if let TransferPhase::Saved(path) = &row.phase {
         tip(status, path.display().to_string());
     }
@@ -267,7 +263,7 @@ fn transfer_line(row: &TransferRow, remote: &str) -> String {
         TransferPhase::Active => format!(
             "{} of {size}, {}",
             widgets::format_bytes(row.transferred),
-            row.status_text()
+            row.status_text(remote)
         ),
         TransferPhase::Saved(path) => {
             let named = |part: Option<&std::ffi::OsStr>| {
@@ -277,7 +273,7 @@ fn transfer_line(row: &TransferRow, remote: &str) -> String {
             let folder = named(path.parent().and_then(|folder| folder.file_name()));
             let file = named(path.file_name());
             if folder.is_empty() {
-                format!("{size}, {}", row.status_text())
+                format!("{size}, {}", row.status_text(remote))
             } else if file == row.name {
                 format!("{size}, saved in {folder}")
             } else {
@@ -290,8 +286,8 @@ fn transfer_line(row: &TransferRow, remote: &str) -> String {
         TransferPhase::Landed { folder, name } => {
             format!("{size}, saved in {folder} there as {name}")
         }
-        TransferPhase::Failed(_) => sentence(&row.status_text()),
-        _ => format!("{size}, {}", row.status_text()),
+        TransferPhase::Failed(_) => sentence(&row.status_text(remote)),
+        _ => format!("{size}, {}", row.status_text(remote)),
     }
 }
 
@@ -624,7 +620,7 @@ mod tests {
         assert!(saved("/home/ana/Downloads/report (2).pdf")
             .ends_with("saved in Downloads as report (2).pdf"));
         let declined = TransferPhase::Failed(TransferFailure::Peer(TransferError::Declined));
-        assert_eq!(line(declined, true), "Declined by the other desk");
+        assert_eq!(line(declined, true), "Declined by Reception PC");
     }
 
     fn line(mine: bool, at: u64) -> ChatLine {

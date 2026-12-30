@@ -509,18 +509,20 @@ impl TransferPhase {
     }
 }
 
-/// A refusal from the other desk, in words.
-pub fn peer_refusal_text(reason: TransferError) -> &'static str {
+/// A refusal from the desk called `remote`, in words. None starts with the
+/// name: the first letter of a row's line is made a capital, and a name is
+/// written the way its owner wrote it.
+pub fn peer_refusal_text(reason: TransferError, remote: &str) -> String {
     match reason {
-        TransferError::NotPermitted => "the other desk does not accept files",
-        TransferError::Declined => "declined by the other desk",
-        TransferError::TooLarge => "too large for the other desk",
-        TransferError::WriteFailed => "the other desk could not save it",
-        TransferError::ChecksumMismatch => "arrived damaged; the other desk discarded it",
+        TransferError::NotPermitted => format!("refused, {remote} does not accept files"),
+        TransferError::Declined => format!("declined by {remote}"),
+        TransferError::TooLarge => format!("too large for {remote}"),
+        TransferError::WriteFailed => format!("could not be saved on {remote}"),
+        TransferError::ChecksumMismatch => format!("arrived damaged; {remote} discarded it"),
         TransferError::Malformed => {
-            "the other desk received something other than the file announced, and discarded it"
+            format!("arrived as something other than the file announced; {remote} discarded it")
         }
-        TransferError::Cancelled => "cancelled by the other desk",
+        TransferError::Cancelled => format!("cancelled by {remote}"),
     }
 }
 
@@ -546,10 +548,10 @@ impl TransferRow {
 
     /// The row's status, worded once here so the view never has to know what
     /// each phase means.
-    pub fn status_text(&self) -> String {
+    pub fn status_text(&self, remote: &str) -> String {
         match &self.phase {
             TransferPhase::Queued => "queued".into(),
-            TransferPhase::Waiting => "waiting for the other desk to accept".into(),
+            TransferPhase::Waiting => format!("waiting for {remote} to accept"),
             TransferPhase::Offered => "wants to send you this file".into(),
             TransferPhase::Accepted if self.outgoing => "accepted, waiting its turn".into(),
             TransferPhase::Accepted => "accepted, waiting for data".into(),
@@ -557,14 +559,14 @@ impl TransferRow {
             TransferPhase::Active => "receiving".into(),
             TransferPhase::Sent => "sent".into(),
             TransferPhase::Landed { folder, .. } => format!("saved in {folder} there"),
-            TransferPhase::OnClipboard if self.outgoing => "on the other clipboard".into(),
+            TransferPhase::OnClipboard if self.outgoing => format!("on the clipboard of {remote}"),
             TransferPhase::OnClipboard => "on your clipboard, ready to paste".into(),
             TransferPhase::Saved(path) => format!("saved as {}", file_name(path)),
             TransferPhase::Declined => "declined".into(),
-            TransferPhase::Cancelled { by_peer: true } => "cancelled by the other desk".into(),
+            TransferPhase::Cancelled { by_peer: true } => format!("cancelled by {remote}"),
             TransferPhase::Cancelled { by_peer: false } => "cancelled".into(),
             TransferPhase::Failed(TransferFailure::Peer(reason)) => {
-                peer_refusal_text(*reason).into()
+                peer_refusal_text(*reason, remote)
             }
             TransferPhase::Failed(TransferFailure::Local(why)) => why.clone(),
         }
@@ -1904,7 +1906,7 @@ mod tests {
         ] {
             let row = transfer(1, "budget.xlsx", false, phase.clone());
             assert_eq!(toast(phase, false), None);
-            assert!(crate::attention::News::of_transfer(&row).is_some());
+            assert!(crate::attention::News::of_transfer(&row, "Reception PC").is_some());
         }
         assert_eq!(toast(TransferPhase::Active, false), None);
     }
@@ -1917,7 +1919,10 @@ mod tests {
             true,
             TransferPhase::Failed(TransferFailure::Peer(TransferError::NotPermitted)),
         );
-        assert_eq!(row.status_text(), "the other desk does not accept files");
+        assert_eq!(
+            row.status_text("Reception PC"),
+            "refused, Reception PC does not accept files"
+        );
 
         let all = [
             TransferError::NotPermitted,
@@ -1929,11 +1934,12 @@ mod tests {
             TransferError::Cancelled,
         ];
         let texts: std::collections::HashSet<_> =
-            all.iter().map(|r| peer_refusal_text(*r)).collect();
+            all.iter().map(|r| peer_refusal_text(*r, "it-1")).collect();
         assert_eq!(texts.len(), all.len(), "two reasons read the same");
         for reason in all {
-            let text = peer_refusal_text(reason);
-            assert!(!text.is_empty());
+            let text = peer_refusal_text(reason, "it-1");
+            assert!(text.contains("it-1"), "{text}");
+            assert!(!text.starts_with("it-1"), "{text}");
             assert!(!text.contains(&format!("{reason:?}")), "{text}");
         }
     }
@@ -2122,7 +2128,7 @@ mod tests {
             false,
             TransferPhase::Saved(PathBuf::from("/home/ana/Downloads/photo (2).jpg")),
         );
-        assert_eq!(row.status_text(), "saved as photo (2).jpg");
+        assert_eq!(row.status_text("Reception PC"), "saved as photo (2).jpg");
     }
 
     #[test]

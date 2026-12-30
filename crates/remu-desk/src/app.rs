@@ -395,8 +395,9 @@ impl DeskApp {
                         session.panel = SidePanel::Files;
                     }
                     let controlling = session.role_is_controller;
-                    let text = transfer_toast(&row, new, &session.remote_label());
-                    match News::of_transfer(&row) {
+                    let remote = session.remote_label();
+                    let text = transfer_toast(&row, new, &remote);
+                    match News::of_transfer(&row, &remote) {
                         // Whoever controls copied it there a moment ago, and
                         // may have gone to where they want it. The person at
                         // the other end of a paste asked for nothing.

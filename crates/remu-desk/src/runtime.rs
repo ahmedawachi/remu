@@ -3143,7 +3143,8 @@ async fn handle_control(
         }
         ControlMessage::LockScreen => {}
         ControlMessage::LockScreenFailed if active.controller => {
-            ui.toast(true, "The other desk could not lock its screen");
+            let them = active.remote.grouped();
+            ui.toast(true, format!("{them} could not lock its screen"));
         }
         ControlMessage::LockScreenFailed => {}
         ControlMessage::InputHeld { by } if active.controller => {

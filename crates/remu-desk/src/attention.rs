@@ -143,8 +143,8 @@ impl News {
     }
 
     /// The news in a transfer's change of phase, if it is any. The rest of its
-    /// life is this user's own doing.
-    pub fn of_transfer(row: &TransferRow) -> Option<Self> {
+    /// life is this user's own doing. `remote` is the other desk's name.
+    pub fn of_transfer(row: &TransferRow, remote: &str) -> Option<Self> {
         let name = row.name.clone();
         match &row.phase {
             TransferPhase::Offered if !row.outgoing => Some(News::Offered {
@@ -156,7 +156,7 @@ impl News {
             TransferPhase::OnClipboard if !row.outgoing => Some(News::Copied { name }),
             TransferPhase::Failed(_) => Some(News::FileFailed {
                 name,
-                why: row.status_text(),
+                why: row.status_text(remote),
                 outgoing: row.outgoing,
             }),
             _ => None,
@@ -839,12 +839,12 @@ mod tests {
             outgoing,
             phase,
         };
-        assert!(News::of_transfer(&row(TransferPhase::Offered, true)).is_none());
-        assert!(News::of_transfer(&row(TransferPhase::Active, false)).is_none());
-        assert!(News::of_transfer(&row(TransferPhase::Declined, false)).is_none());
-        assert!(News::of_transfer(&row(TransferPhase::OnClipboard, true)).is_none());
+        assert!(News::of_transfer(&row(TransferPhase::Offered, true), "IT-1").is_none());
+        assert!(News::of_transfer(&row(TransferPhase::Active, false), "IT-1").is_none());
+        assert!(News::of_transfer(&row(TransferPhase::Declined, false), "IT-1").is_none());
+        assert!(News::of_transfer(&row(TransferPhase::OnClipboard, true), "IT-1").is_none());
         let path = PathBuf::from("/home/ana/Downloads/report (2).pdf");
-        let arrived = News::of_transfer(&row(TransferPhase::Saved(path.clone()), false));
+        let arrived = News::of_transfer(&row(TransferPhase::Saved(path.clone()), false), "IT-1");
         assert_eq!(arrived, Some(News::Arrived { path: path.clone() }));
         let (title, body) = arrived.unwrap().words("Reception PC");
         assert_eq!(title, "A file from Reception PC arrived");
