@@ -20,6 +20,16 @@ jobs:
       - name: Two monitors
         shell: pwsh
         run: ./probe/two.ps1
+      - name: Wait for a call
+        shell: pwsh
+        run: ./probe/call.ps1
+      - uses: actions/upload-artifact@v4
+        with: { name: call, path: 'C:\probe\call' }
+      - name: The call
+        shell: pwsh
+        run: |
+          foreach ($n in 1..300) { Start-Sleep 3; if (Test-Path C:\probe\out\call-done.txt) { break } }
+          Get-Content C:\probe\out\typed.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: probe, path: 'C:\probe\out' }
