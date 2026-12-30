@@ -6,8 +6,10 @@
 #   ./scripts/check.sh --hardware also run the tests that need a real display
 #
 # Tests needing a display, a keyboard or a network are marked #[ignore] so this
-# passes on a headless box. --hardware runs those too, and will briefly move
-# your mouse and capture a frame of your screen.
+# passes on a headless box. --hardware runs those too, one at a time because
+# they share one computer. It will move your mouse, press keys, capture your
+# screen and its sound, overwrite your clipboard, show a notification and make
+# a sound.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -34,8 +36,8 @@ step "Tests"
 cargo test --workspace
 
 if [ "$HARDWARE" = "--hardware" ]; then
-  step "Hardware tests (moves the cursor, captures a frame)"
-  cargo test --workspace -- --ignored
+  step "Hardware tests (use the mouse, keyboard, screen, sound and clipboard)"
+  cargo test --workspace -- --ignored --test-threads=1
 fi
 
 step "Release build"

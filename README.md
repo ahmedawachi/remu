@@ -275,7 +275,8 @@ proxy adds, gets 404. Do not route `/stats` through your proxy.
 
 The full treatment is [docs/PROTOCOL.md](docs/PROTOCOL.md) §4. The short version:
 
-- **The relay cannot read anything.** It sees desk IDs, who connects to whom, and source IPs.
+- **The relay cannot read anything.** It sees desk IDs and the names desks go by, who connects to
+  whom, and source IPs.
   Media, files, chat and the password are opaque to it.
 - **Unattended access is challenge–response.** The host issues a fresh single-use nonce; the
   controller returns `HMAC-SHA256(password, nonce)`. A proof captured off the wire authenticates
@@ -333,11 +334,11 @@ head-of-line blocked every mouse move behind it).
 ## Tests
 
 ```bash
-./scripts/check.sh              # format, lints, 888 tests, release build
-./scripts/check.sh --hardware   # also the 20 tests needing a real display, keyboard, clipboard or network
+./scripts/check.sh              # format, lints, 1301 tests, release build
+./scripts/check.sh --hardware   # also the 32 tests needing a real display, keyboard, clipboard, sound or network
 ```
 
-888 tests, and the interesting ones are not unit tests of getters:
+1301 tests, and the interesting ones are not unit tests of getters:
 
 - **One real session, end to end**, under `--hardware`: two engines, a real relay on an ephemeral
   port, real WebRTC, real capture, real H.264 — asserting a decoded frame arrives, that the stream
@@ -349,11 +350,14 @@ head-of-line blocked every mouse move behind it).
 - **Losing a session and getting it back**, under `--hardware`, through a real relay and real WebRTC, without a screen: a
   scripted host vanishes, says goodbye, or predates the difference, and the controller calls back
   with a fresh proof of the password only when it should.
+- **Copying on one computer and pasting on the other**, under `--hardware`, over the same relay and
+  WebRTC with clipboards in memory: text, a picture and a folder go over, a file comes back, and what is
+  typed after the paste waits for it.
 - **48 relay integration tests** drive a real server on an ephemeral port with real WebSocket
   clients — full `connect → challenge → offer → answer → ice → bye`, ID reuse, attempts to steal an ID, a relay
   restart, token auth,
   oversized-message disconnects, and a peer learning its partner dropped.
-- **63 rendered UI snapshots** through wgpu, dark, light and narrow, committed as PNGs. Two layout bugs — cards stretching
+- **109 rendered UI snapshots** through wgpu, dark, light and narrow, committed as PNGs. Two layout bugs — cards stretching
   to the window bottom, the ID chip clipped against the frame — passed every assertion we had and
   were only visible in a picture. `UPDATE_SNAPSHOTS=1` to re-baseline.
 - **Codec tests assert exact BT.601 values** against an independent float reference, so the

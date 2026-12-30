@@ -35,7 +35,8 @@ treated as vulnerabilities:
   HMAC proofs and mount an offline dictionary attack against a weak password. Use a strong one, or
   leave it unset and accept prompts by hand. See [docs/PROTOCOL.md](docs/PROTOCOL.md) §4.
 - **The relay learns metadata.** It sees which desk IDs are online and which of them connect to each
-  other, along with the source IPs. It cannot read media, files, chat or the password.
+  other, along with the source IPs and the name each desk goes by: the one its user chose, or the
+  computer's own. It cannot read media, files, chat or the password.
 - **An ID is only as good as the relay's word.** Each desk proves its key to the relay, and the relay
   tells the two ends of a call who the other one is. The ends do not yet check each other's key, so
   a dishonest relay can still say a call comes from, or goes to, a desk it does not.
