@@ -39,11 +39,11 @@ else's screen needs neither.
   Screen Recording   to capture this screen
   Accessibility      to let the other side use this keyboard and mouse
 
-In Remu, open Settings and scroll to System permissions. Click "Request screen
-recording" and allow Remu in the list that opens, then do the same with
-"Request accessibility". Then quit Remu (Remu > Quit, or Cmd-Q) and open it
-again: macOS only hands screen recording to an app when it next starts. The
-two status pills turn green once each permission is in effect.
+Remu's home screen has a card, "Let others control this Mac", and opens the
+right page of System Settings for you. Switch Remu on in the list, once for
+screen recording and once for accessibility, then press "Reopen Remu": macOS
+only hands screen recording to an app when it next starts. Settings > Mac
+permissions shows where both stand.
 
 The other side also hears what this Mac plays, unless you switch that off.
 That needs no permission of its own, and Remu never uses the microphone.
@@ -54,12 +54,12 @@ Remu may paste from another app: allow it, or it will not reach the other side.
 To stop it asking, allow Remu for good in System Settings, Privacy & Security,
 Paste from Other Apps.
 
-Whether they last depends on how this copy was signed. Signed with a
+Whether the two permissions last depends on how this copy was signed. With a
 certificate, they stay through every update. Signed without one, as the copies
 built on GitHub are, both permissions and the Open Anyway decision belong to
 that exact build: after an update macOS may still show Remu switched on in both
 lists while no longer honouring it. Select Remu in each list, remove it with
-the minus button, then request both again from Remu's Settings. Remu says
+the minus button, then allow both again from Remu's home screen. Remu says
 before an update if this is going to happen.
 
 Updating
@@ -73,13 +73,9 @@ Your desk ID, saved desks and settings are kept either way.
 
 Connecting
 ----------
-Open Settings, put the relay address you were given into "Relay server URL"
-and click "Save settings". Your nine-digit desk ID appears at the top right
-once the relay answers; the bottom bar shows the relay you are pointed at and
-whether the connection is up.
-
-To view another desk, type its nine digits under "Remote Desk" and press
-Connect. The other machine has to accept before anything is shared.
+Your nine-digit desk ID is the big number at the top of Remu's window. To reach
+another desk, type its nine digits under "Connect to a desk" and press Connect.
+Someone there has to accept, unless you were given that desk's password.
 
 remu-relay
 ----------
