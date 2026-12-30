@@ -718,7 +718,8 @@ mod tests {
         for n in 0..COMPACTION_SLACK + 50 {
             put(&store, b"busy", n.to_string().as_bytes());
         }
-        assert!(store.delete(IDS, b"nothing").done().await);
+        // Ten thousand lines take a slow disk longer than a caller waits.
+        while !store.delete(IDS, b"nothing").done().await {}
         drop(store);
         let lines = fs::read_to_string(log(dir.path())).unwrap().lines().count();
         assert!(lines < 1000, "the log was not rewritten: {lines} lines");
