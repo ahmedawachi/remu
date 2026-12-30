@@ -546,6 +546,10 @@ mod tests {
         }
     }
 
+    /// Long enough for a busy computer to write a file and rename it: nothing
+    /// tells the test that a desk is still at its disk.
+    const QUIET: Duration = Duration::from_millis(700);
+
     /// Lets both desks deal with everything until neither has had anything to
     /// do for a while.
     async fn settle(a: &mut Desk, b: &mut Desk) {
@@ -561,7 +565,7 @@ mod tests {
                 }
                 Some(packet) = a.from_other.recv() => a.packet(packet).await,
                 Some(packet) = b.from_other.recv() => b.packet(packet).await,
-                () = tokio::time::sleep(Duration::from_millis(150)) => return,
+                () = tokio::time::sleep(QUIET) => return,
             }
         }
     }
