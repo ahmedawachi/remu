@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::clipboard::{ClipboardOffer, ClipboardRefusal};
 use crate::input::InputEvent;
+use crate::name::BIDI_CONTROLS;
 
 /// Label of the ordered, reliable channel carrying [`ControlMessage`] as JSON.
 pub const CONTROL_CHANNEL: &str = "remu.ctrl";
@@ -57,6 +58,11 @@ pub struct DisplayInfo {
     /// says nothing, and so does one that does accept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_block: Option<WatchOnly>,
+    /// Where it is on the host's desktop, so a picker can lay the displays out
+    /// the way they stand. Absent when the host does not know, and from every
+    /// host that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<DisplayBounds>,
 }
 
 /// Why a display can be watched and not controlled.
@@ -74,6 +80,18 @@ pub enum WatchOnly {
     /// A reason from a newer host that this build does not know.
     #[serde(other)]
     Other,
+}
+
+/// A display's rectangle on the host's desktop, in the desktop's own units.
+/// Only how the displays of one list relate to each other means anything: the
+/// units are not the pixels a display is streamed at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 fn yes() -> bool {
@@ -338,6 +356,12 @@ pub enum ControlMessage {
         /// from a desk that predates them, which shares short text only.
         #[serde(default)]
         clipboard_offers: bool,
+        /// What the desk calls itself, for the other screen. A claim, to be
+        /// put through [`claimed_name`](crate::name::claimed_name) before it
+        /// is shown. Absent from a desk that has no name, or predates saying
+        /// it. Sent again if the name changes while the session is up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Controller to host: lock the host's screen. Its own message because the
     /// shortcut that does it cannot be injected on Windows. Ignored by a host
@@ -458,10 +482,6 @@ pub enum ControlMessage {
 /// the user whether to accept it, which makes the displayed name a lie told
 /// at exactly the moment it is being trusted.
 pub fn sanitize_filename(raw: &str) -> String {
-    const BIDI_CONTROLS: &[char] = &[
-        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
-        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
-    ];
     const WINDOWS_RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -591,6 +611,12 @@ mod tests {
                         primary: true,
                         accepts_input: true,
                         input_block: None,
+                        bounds: Some(DisplayBounds {
+                            x: 0,
+                            y: 0,
+                            width: 1728,
+                            height: 1117,
+                        }),
                     },
                     DisplayInfo {
                         id: "display:2".into(),
@@ -600,6 +626,7 @@ mod tests {
                         primary: false,
                         accepts_input: false,
                         input_block: Some(WatchOnly::TwoAlike),
+                        bounds: None,
                     },
                 ],
                 active: "display:1".into(),
@@ -616,6 +643,7 @@ mod tests {
                 os: DeskOs::Windows,
                 unattended: true,
                 clipboard_offers: true,
+                name: Some("IT-1.OFFICE".into()),
             },
             ControlMessage::FileSaved {
                 transfer_id: id,
@@ -765,11 +793,23 @@ mod tests {
             os: DeskOs::Macos,
             unattended: false,
             clipboard_offers: true,
+            name: None,
         })
         .unwrap();
         assert_eq!(
             json,
             r#"{"kind":"desk-info","os":"macos","unattended":false,"clipboardOffers":true}"#
+        );
+        let named = serde_json::to_string(&ControlMessage::DeskInfo {
+            os: DeskOs::Windows,
+            unattended: true,
+            clipboard_offers: true,
+            name: Some("IT-1.OFFICE".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            named,
+            r#"{"kind":"desk-info","os":"windows","unattended":true,"clipboardOffers":true,"name":"IT-1.OFFICE"}"#
         );
     }
 
@@ -782,6 +822,7 @@ mod tests {
                 os: DeskOs::Other,
                 unattended: false,
                 clipboard_offers: false,
+                name: None,
             },
             "a desk that does not mention offers must not be sent any"
         );
@@ -791,7 +832,10 @@ mod tests {
     fn a_display_list_from_an_older_host_still_accepts_input() {
         let json = r#"{"kind":"display-list","displays":[{"id":"display:1","name":"Main","width":1920,"height":1080,"primary":true}],"active":"display:1"}"#;
         match serde_json::from_str::<ControlMessage>(json).unwrap() {
-            ControlMessage::DisplayList { displays, .. } => assert!(displays[0].accepts_input),
+            ControlMessage::DisplayList { displays, .. } => {
+                assert!(displays[0].accepts_input);
+                assert_eq!(displays[0].bounds, None);
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

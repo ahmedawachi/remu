@@ -12,6 +12,7 @@
 //! - [`bulk`] — binary framing for file chunks on the second data channel.
 //! - [`input`] — platform-neutral keyboard and pointer events.
 //! - [`auth`] — replay-resistant unattended-access proofs.
+//! - [`name`] — what a desk calls itself, as it may be shown.
 //! - [`identity`] — the key a desk's ID belongs to, and what it signs.
 //! - [`settings`] — persisted settings and the address book.
 
@@ -24,6 +25,7 @@ pub mod clipboard;
 pub mod control;
 pub mod identity;
 pub mod input;
+pub mod name;
 pub mod peer;
 pub mod settings;
 pub mod signaling;
@@ -31,14 +33,15 @@ pub mod signaling;
 pub use bulk::{decode_chunk, encode_chunk, BulkChunk, BULK_CHUNK_BYTES};
 pub use clipboard::{ClipboardKind, ClipboardOffer, ClipboardRefusal};
 pub use control::{
-    sanitize_filename, ControlMessage, DeskOs, DisplayInfo, DisplaySwitchError, HostPermissions,
-    InputBlock, InputDevice, SessionStats, SoundError, SoundState, TransferError, WatchOnly,
-    BULK_CHANNEL, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
+    sanitize_filename, ControlMessage, DeskOs, DisplayBounds, DisplayInfo, DisplaySwitchError,
+    HostPermissions, InputBlock, InputDevice, SessionStats, SoundError, SoundState, TransferError,
+    WatchOnly, BULK_CHANNEL, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
 };
 pub use identity::{
     register_message, relay_audience, DeskKey, DeskSecret, IdentityError, RegisterNonce, Sig,
 };
 pub use input::{InputEvent, KeyCode, KeyModifiers, MouseButton};
+pub use name::claimed_name;
 pub use peer::{IdError, PeerId, SessionId, PEER_ID_MAX, PEER_ID_MIN};
 pub use settings::{
     migrate, AcceptPolicy, ConnectionRecord, Migration, Quality, Settings, Theme, TurnConfig,

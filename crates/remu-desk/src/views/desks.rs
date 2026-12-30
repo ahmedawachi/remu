@@ -113,9 +113,13 @@ fn matching(state: &AppState) -> Vec<&ConnectionRecord> {
         .history
         .iter()
         .filter(|record| {
-            let name = record.alias.as_deref().unwrap_or_default().to_lowercase();
+            let named = |name: &Option<String>| {
+                name.as_deref()
+                    .is_some_and(|n| n.to_lowercase().contains(&wanted))
+            };
             wanted.is_empty()
-                || name.contains(&wanted)
+                || named(&record.alias)
+                || named(&record.announced_name)
                 || (is_number && record.peer_id.to_string().contains(&digits))
         })
         .collect();
@@ -322,19 +326,19 @@ fn row(
         pos2(rect.left() + 12.0, rect.center().y - size.y / 2.0),
         size,
     );
-    let saved = desk_card::saved_name(record);
+    let shown = desk_card::shown_name(record);
     paint_screen(
         ui.painter(),
         screen,
         Some(record.peer_id),
-        saved.unwrap_or_default(),
+        shown.unwrap_or_default(),
     );
     let cell = |face: Face, x: f32, width: f32, words: &str, ink| {
         let galley = face.line_galley(&ctx, words, ink, width - 12.0);
         let at = pos2(x, rect.center().y - galley.size().y / 2.0);
         ui.painter().galley(at, galley, ink);
     };
-    let ink = if saved.is_some() { p.text } else { p.text_2 };
+    let ink = if shown.is_some() { p.text } else { p.text_2 };
     cell(
         Face::Strong,
         columns.name,
@@ -428,7 +432,7 @@ fn row_actions(
 
 /// The desk a rename is about, as the form starts out.
 pub fn current_name(state: &AppState, peer: PeerId) -> String {
-    state.name_of(peer).unwrap_or_default().to_owned()
+    state.called(peer).unwrap_or_default().to_owned()
 }
 
 #[cfg(test)]

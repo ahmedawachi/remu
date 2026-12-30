@@ -87,11 +87,13 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 | ✅ | **File transfer** | Both directions: a prompt on the receiving side, progress, cancel, drag and drop, verified by SHA-256 before the file is given its name. |
 | ✅ | **Clipboard sync** | Text, pictures, files and folders, both directions, with the keyboard or with either desk's own menus. Each desk enforces its own setting. |
 | ✅ | **Sound** | What the shared computer plays is heard on the controller's: Opus on a track of its own, with a buffer that follows the network and the two sound cards' clocks. The shared desk can switch it off at any time; the controller has a mute and a volume, and Remu remembers both. No microphone, on either side. |
-| ✅ | **Multi-monitor** | The controller picks which of the host's displays it sees, when the host allows it, and controls any of them, wherever it stands and at whatever scale. A display the host cannot place input on can still be watched, and the toolbar says which it is and why. |
+| ✅ | **Multi-monitor** | The controller picks which of the host's displays it sees, when the host allows it, and controls any of them, wherever it stands and at whatever scale. They are drawn the way they stand on the host's desktop, one click or Ctrl+Alt+Shift+N apart. A display the host cannot place input on can still be watched, and the toolbar says which it is and why. |
 | ✅ | **Shortcuts for the other system** | Command+C on a Mac copies on Windows, Ctrl+C on Windows copies on a Mac, and nothing opens the Start menu by accident. A Keys menu sends what the controller's own system would act on: Alt+Tab, the Windows key, Cmd+Space, Print Screen, locking the screen. It lists the host's shortcuts, and every key is released again. |
 | ✅ | **The person there comes first** | Remote input stops as soon as somebody uses the mouse or keyboard of the computer being controlled, lets go of what it was holding, and goes on a second after they stop. The controller's toolbar says so. Their setting, on by default. |
 | ✅ | **View only** | One click stops the keyboard, mouse and clipboard going out and releases what is held. |
-| ✅ | **View sizes** | Fitted, actual size with panning, or full screen. The toolbar slides down from the top edge. |
+| ✅ | **View sizes** | Fitted, actual size with panning, or full screen with nothing on it but the picture. The toolbar slides down from the top edge. |
+| ✅ | **Notifications** | A message, a file, a request to connect, or a session that begins or ends by itself: over the picture while Remu is in front, and through the system, or a small window of Remu's own, while it is not. |
+| ✅ | **Names** | A desk goes by the computer's name or one its user picks, on both screens. A name saved for a desk wins, and the ID stands beside a name wherever somebody decides who gets in. |
 | ✅ | **Reconnecting** | A lost session says why and offers a way back; an unattended desk is called again by itself for a few minutes. A session someone ended is left alone. |
 | ✅ | **Starting with the computer** | A per-user setting: LaunchAgent, `Run` key or XDG autostart. |
 | 🚧 | **Session recording** | Protocol support exists; the UI does not drive it yet. |
@@ -294,7 +296,7 @@ Found something? [SECURITY.md](SECURITY.md).
 
 ## How it's built
 
-A Cargo workspace of eleven crates. The split is not cosmetic: `remu-proto` depends on nothing so
+A Cargo workspace of twelve crates. The split is not cosmetic: `remu-proto` depends on nothing so
 that one definition of the wire format serves every client, and `remu-session` knows nothing about
 codecs so that transport and media can be reasoned about separately.
 
@@ -309,6 +311,7 @@ codecs so that transport and media can be reasoned about separately.
 | `remu-win32` | The few Win32 calls no safe crate offers. Empty elsewhere. |
 | `remu-autostart` | The per-user entry that starts Remu at sign-in, on each system. |
 | `remu-clipboard` | This computer's clipboard: text, pictures and files, whether it changed, and whether looking would make macOS ask. |
+| `remu-notify` | System notifications on macOS, Windows and Linux, and whether there are any. |
 | `remu-session` | Relay client, WebRTC peer, file transfer. Transport only. |
 | `remu-desk` | The app. egui on wgpu. |
 

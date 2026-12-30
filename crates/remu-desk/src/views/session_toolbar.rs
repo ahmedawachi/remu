@@ -8,13 +8,14 @@
 use std::time::Duration;
 
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Galley, Id, Order, Pos2, Rect, Response,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
+    pos2, vec2, Color32, CornerRadius, CursorIcon, Galley, Id, Order, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
 };
 use egui_phosphor::regular as icons;
-use remu_proto::{DisplayInfo, InputEvent};
+use remu_proto::InputEvent;
 use std::sync::Arc;
 
+use crate::arrangement::{self, Drawing};
 use crate::controls::{
     focus_ring, icon, icon_fill, menu_divider, menu_frame, text, tip, Button, MenuRow, MENU_WIDTH,
 };
@@ -25,6 +26,7 @@ use crate::stage_view::ViewMode;
 use crate::state::{input_blocked_text, Action, AppState, SessionUi, SidePanel};
 use crate::theme::{ease, motion, radius, Face, Palette};
 use crate::views::session::{can_send_files, end_session};
+use crate::views::session_displays::{self as displays, display_count, has_choice};
 use crate::views::session_sound;
 use crate::widgets;
 
@@ -32,11 +34,9 @@ use crate::widgets;
 const ROOMY: f32 = 960.0;
 const PADDING: f32 = 8.0;
 const HANDLE_HEIGHT: f32 = 24.0;
-/// How many displays are drawn side by side before they become a menu.
-const DRAWN_DISPLAYS: usize = 4;
-const MINI: Vec2 = vec2(34.0, 25.0);
-const MINI_GAP: f32 = 6.0;
 const DIVIDER: f32 = 13.0;
+/// Around the words that hang from the toolbar.
+const LINE: Vec2 = vec2(28.0, 12.0);
 /// A round trip above this is why the other desk feels slow.
 const SLOW_MS: u32 = 150;
 
@@ -50,6 +50,8 @@ const LINGER: f64 = 0.6;
 /// it out.
 const DWELL: f64 = 0.12;
 const EDGE: f32 = 6.0;
+/// How long a pointer that went out over the top still counts as being there.
+const OVER_THE_TOP: f64 = 3.0;
 /// How far the close, minimise and zoom buttons reach into a macOS window
 /// from its left edge, with room to miss them.
 const LIGHTS: f32 = 84.0;
@@ -60,9 +62,13 @@ pub(super) struct Reveal {
     until: f64,
     resting_since: Option<f64>,
     seen_picture: bool,
+    /// Where the pointer was seen last, and when.
+    last: Option<(Pos2, f64)>,
     /// Where it was drawn last.
     bar: Rect,
     handle: Rect,
+    /// Where the line under the toolbar is while that is down, if it has one.
+    line: Rect,
     /// The keyboard was on one of its buttons in the last frame.
     pub focused: bool,
     /// Or on something in the panel beside the picture.
@@ -81,6 +87,8 @@ struct Moment {
     /// Pinned, or in use: a menu of it is open, or it has the keyboard.
     held: bool,
     picture: bool,
+    /// The window fills the screen.
+    full: bool,
 }
 
 impl Reveal {
@@ -89,8 +97,10 @@ impl Reveal {
             until: 0.0,
             resting_since: None,
             seen_picture: false,
+            last: None,
             bar: Rect::NOTHING,
             handle: Rect::NOTHING,
+            line: Rect::NOTHING,
             focused: false,
             panel_focused: false,
             grab: false,
@@ -111,14 +121,20 @@ impl Reveal {
     }
 
     /// Whether the toolbar is down this frame.
-    fn step(&mut self, top: f32, m: Moment) -> bool {
+    fn step(&mut self, window: Rect, m: Moment) -> bool {
+        let top = window.top();
+        let pointer = if m.full {
+            self.kept_over_the_top(window, m)
+        } else {
+            m.pointer
+        };
         if m.picture && !self.seen_picture {
             self.seen_picture = true;
             self.until = m.now + FIRST;
         }
         let shown = m.now < self.until;
         let on_bar = |at: Pos2| self.bar.expand(PADDING).contains(at);
-        let stays = match (m.pointer, m.pressed) {
+        let stays = match (pointer, m.pressed) {
             // A drag on the other desk may cross the toolbar on its way.
             (_, Some(from)) => on_bar(from),
             (Some(at), None) => on_bar(at),
@@ -127,10 +143,14 @@ impl Reveal {
         if m.held || shown && stays {
             self.until = self.until.max(m.now + LINGER);
         }
+        // With the whole screen for the picture the edge is all there is to
+        // aim for, so any part of it will do. In a window only the part under
+        // the toolbar does: the rest is on the way to other windows.
         let summons = |at: Pos2| {
-            self.handle.contains(at) || at.y <= top + EDGE && self.bar.x_range().contains(at.x)
+            self.handle.contains(at)
+                || at.y <= top + EDGE && (m.full || self.bar.x_range().contains(at.x))
         };
-        if m.pressed.is_none() && m.pointer.is_some_and(summons) {
+        if m.pressed.is_none() && pointer.is_some_and(summons) {
             let since = *self.resting_since.get_or_insert(m.now);
             if m.now - since >= DWELL {
                 self.until = self.until.max(m.now + LINGER);
@@ -139,6 +159,47 @@ impl Reveal {
             self.resting_since = None;
         }
         m.now < self.until
+    }
+
+    /// How far down `area` something in its top right corner has to start to
+    /// be clear of the toolbar and of the line under it, whether or not they
+    /// are down: a notice must not jump out of the way of a pointer on its way
+    /// to it.
+    pub fn clear_of(&self, area: Rect) -> f32 {
+        const CORNER: f32 = 364.0;
+        /// What is said while somebody is at the other desk comes and goes by
+        /// the second, so there is always room for it: half of the most it
+        /// takes.
+        const PASSING: f32 = 125.0;
+        let least = area.top() + 16.0;
+        if !self.bar.is_finite() {
+            return least;
+        }
+        let corner = area.right() - CORNER;
+        let line = self.line.right().max(self.bar.center().x + PASSING);
+        if line > corner {
+            let tall = self.line.height().max(Face::Small.line() + LINE.y);
+            least.max(self.bar.bottom() + tall + 12.0)
+        } else if self.bar.right() > corner {
+            least.max(self.bar.bottom() + 12.0)
+        } else {
+            least
+        }
+    }
+
+    /// The pointer, or the top edge if it has just gone out over that. Beside
+    /// a Mac's camera there is screen the window does not reach, and a pointer
+    /// thrown at the top ends up there instead of on the edge.
+    fn kept_over_the_top(&mut self, window: Rect, m: Moment) -> Option<Pos2> {
+        if let Some(at) = m.pointer {
+            self.last = Some((at, m.now));
+            return Some(at);
+        }
+        let (last, seen) = self.last?;
+        let above = last.y - window.top();
+        let beside = (last.x - window.left()).min(window.right() - last.x);
+        let went_up = above <= beside && above < window.height() / 4.0;
+        (went_up && m.now - seen < OVER_THE_TOP).then(|| pos2(last.x, window.top()))
     }
 }
 
@@ -166,7 +227,7 @@ pub(super) fn show(
 ) {
     let p = &Palette::DARK;
     let ctx = ui.ctx();
-    let bar = Bar::fit(ctx, p, session, stage.width());
+    let bar = Bar::fit(ctx, p, state, session, stage.width());
     // Snapped, or every glyph on it is blurred over two pixels.
     let left = (stage.center().x - bar.width / 2.0).round();
     let mac = state.platform == "macos";
@@ -189,9 +250,14 @@ pub(super) fn show(
             .then(|| i.pointer.press_origin().unwrap_or_default()),
         held: session.pinned || menu || reveal.focused || reveal.grab,
         picture: session.frame.is_some(),
+        full: state.fullscreen,
     });
     reveal.bar = Rect::from_min_size(pos2(left, window.top() + top), size);
-    let down = reveal.step(window.top(), moment);
+    let down = reveal.step(window, moment);
+    if state.fullscreen && down && !moment.held && moment.pointer.is_none() {
+        // Nothing else says when the time over the top is up.
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
     if reveal.resting_since.is_some() && !down {
         ctx.request_repaint_after(Duration::from_secs_f64(DWELL));
     } else if down && !moment.held {
@@ -202,22 +268,38 @@ pub(super) fn show(
     let id = Reveal::id(session);
     let t = ease(ctx, id.with("down"), down, motion::TOOLBAR);
     let away = (1.0 - t) * (top + size.y + PADDING);
-    let bar_rect = reveal.bar.translate(vec2(0.0, -away));
+    let up = vec2(0.0, -away);
+    let bar_rect = reveal.bar.translate(up);
+    let reason = reason(ctx, p, session, reveal.bar);
+    reveal.line = reason.as_ref().map_or(Rect::NOTHING, |(_, rect)| *rect);
 
     // Where both are there at once, the line under the toolbar says it better.
-    let said = t > 0.0 && Hold::of(session).is_some_and(Hold::needs_saying);
+    let said = t > 0.0 && reason.is_some();
     let label = Handle::new(ctx, p, session, stage.width() - 200.0, said);
     let handle = Rect::from_min_size(
         pos2((stage.center().x - label.width / 2.0).round(), window.top()),
         vec2(label.width, HANDLE_HEIGHT),
     );
-    reveal.handle = handle;
-    let handle_shows = t < 1.0 || top > 0.0;
+    // Filling the screen, the picture has all of it, unless there is something
+    // to say that would otherwise be missed.
+    let handle_shows = if state.fullscreen {
+        t < 1.0 && label.says_something()
+    } else {
+        t < 1.0 || top > 0.0
+    };
+    reveal.handle = if handle_shows { handle } else { Rect::NOTHING };
     let covers = match (handle_shows, t > 0.0) {
         (true, true) => handle.union(bar_rect.intersect(window)),
         (true, false) => handle,
-        (false, _) => bar_rect,
+        (false, true) => bar_rect,
+        (false, false) => {
+            reveal.focused = false;
+            reveal.grab = false;
+            how_to_leave(ctx, p, state, window, true);
+            return;
+        }
     };
+    how_to_leave(ctx, p, state, window, false);
 
     egui::Area::new(id)
         .order(Order::Foreground)
@@ -226,7 +308,7 @@ pub(super) fn show(
         .show(ctx, |ui| {
             ui.allocate_rect(covers, Sense::hover());
             if handle_shows {
-                let response = label.show(ui, p, handle, down);
+                let response = label.show(ui, p, handle, down, out);
                 if response.clicked() {
                     let now = moment.now;
                     reveal.until = reveal.until.max(now + LINGER.max(1.5));
@@ -235,7 +317,9 @@ pub(super) fn show(
             reveal.focused = false;
             if t > 0.0 {
                 bar.show(ui, p, state, session, bar_rect, top > 0.0, reveal, out);
-                reason(ui, p, session, bar_rect, t);
+                if let Some((words, rect)) = reason {
+                    say_why(ui, p, words, rect.translate(up), t);
+                }
             }
         });
     reveal.grab = false;
@@ -244,6 +328,57 @@ pub(super) fn show(
 /// The host's own system throws away what is sent. It is sent all the same: that
 /// is what makes the host look again whether it still does.
 const BLOCKED: &str = "Your keys don't get through";
+/// How long it is said how to leave full screen, once it has been entered.
+const TOLD: f64 = 6.0;
+
+/// Says how to get the window back, for the first moments without one, while
+/// the toolbar that has the button for it is away. Clicks go through it.
+fn how_to_leave(ctx: &egui::Context, p: &Palette, state: &AppState, window: Rect, room: bool) {
+    let id = Id::new("remu-full-screen-told");
+    if !state.fullscreen {
+        ctx.data_mut(|d| d.remove::<f64>(id));
+        return;
+    }
+    let now = ctx.input(|i| i.time);
+    let Some(since) = ctx.data_mut(|d| {
+        if room {
+            // The time only runs once there is room to say it.
+            d.get_temp_mut_or(id, now);
+        }
+        d.get_temp::<f64>(id)
+    }) else {
+        return;
+    };
+    let left = TOLD - (now - since);
+    let t = ease(ctx, id.with("there"), room && left > 0.0, motion::TOOLBAR);
+    if left > 0.0 {
+        ctx.request_repaint_after(Duration::from_secs_f64(left));
+    }
+    if t <= 0.0 {
+        return;
+    }
+    let words = format!(
+        "Touch the top edge for the toolbar. {} leaves full screen.",
+        shortcut(&state.platform, "F")
+    );
+    let galley = Face::Body.wrapped_galley(ctx, &words, p.text, window.width() - 80.0);
+    let size = galley.size() + vec2(32.0, 20.0);
+    let at = pos2(window.center().x - size.x / 2.0, window.top() + 16.0).round();
+    egui::Area::new(id)
+        .order(Order::Foreground)
+        .interactable(false)
+        .fixed_pos(at)
+        .constrain(false)
+        .show(ctx, |ui| {
+            ui.set_opacity(t);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let corner = CornerRadius::same(radius::CARD);
+            ui.painter().add(p.float().as_shape(rect, corner));
+            ui.painter().rect_filled(rect, corner, p.surface);
+            let inside = rect.shrink2(vec2(16.0, 10.0));
+            ui.put(inside, egui::Label::new(galley).selectable(false));
+        });
+}
 
 /// The one thing about the session that must not be missed while the toolbar
 /// is away.
@@ -252,30 +387,33 @@ pub(super) fn warning(session: &SessionUi) -> Option<&'static str> {
         Some(hold.short())
     } else if session.input_blocked.is_some() {
         Some(BLOCKED)
-    } else if session.pending_offers() > 0 {
-        Some("File waiting")
-    } else if session.unread > 0 {
-        Some("New message")
     } else {
         None
     }
 }
 
-/// Why nothing done here has any effect, hanging from the toolbar while it is
-/// down. It is painted on the toolbar's layer and not made part of it: it
-/// covers a little of the other screen, and a click on it still belongs to
-/// that.
-fn reason(ui: &Ui, p: &Palette, session: &SessionUi, under: Rect, shown: f32) {
-    let Some(hold) = Hold::of(session).filter(|hold| hold.needs_saying()) else {
-        return;
-    };
-    let (ctx, painter) = (ui.ctx(), ui.painter());
+/// Why nothing done here has any effect, and where that hangs from the toolbar
+/// while it is down.
+fn reason(
+    ctx: &egui::Context,
+    p: &Palette,
+    session: &SessionUi,
+    under: Rect,
+) -> Option<(Arc<Galley>, Rect)> {
+    let hold = Hold::of(session).filter(|hold| hold.needs_saying())?;
     let galley = Face::Small.wrapped_galley(ctx, hold.sentence(), p.warn, under.width() - 48.0);
-    let size = galley.size() + vec2(28.0, 12.0);
+    let size = galley.size() + LINE;
     let rect = Rect::from_min_size(
         pos2((under.center().x - size.x / 2.0).round(), under.bottom()),
         size,
     );
+    Some((galley, rect))
+}
+
+/// It is painted on the toolbar's layer and not made part of it: it covers a
+/// little of the other screen, and a click on it still belongs to that.
+fn say_why(ui: &Ui, p: &Palette, galley: Arc<Galley>, rect: Rect, shown: f32) {
+    let painter = ui.painter();
     let fade = shown.clamp(0.0, 1.0);
     painter.rect_filled(rect, hanging(10), p.surface.gamma_multiply(fade));
     let at = rect.min + vec2(14.0, 5.0);
@@ -285,12 +423,16 @@ fn reason(ui: &Ui, p: &Palette, session: &SessionUi, under: Rect, shown: f32) {
 struct Handle {
     name: Arc<Galley>,
     warning: Option<Arc<Galley>>,
+    /// What has come in and not been looked at, and where it is.
+    news: Vec<(SidePanel, usize)>,
     width: f32,
 }
 
 impl Handle {
     const GRIP: f32 = 32.0;
     const GAP: f32 = 8.0;
+    /// An icon with its count.
+    const NEWS: f32 = 42.0;
 
     fn new(ctx: &egui::Context, p: &Palette, session: &SessionUi, room: f32, said: bool) -> Self {
         let name = Face::Small.line_galley(
@@ -302,16 +444,29 @@ impl Handle {
         let warning = warning(session)
             .filter(|_| !said)
             .map(|text| Face::SmallStrong.line_galley(ctx, text, p.warn, f32::INFINITY));
-        let extra = warning.as_ref().map_or(0.0, |w| w.size().x + Self::GAP);
+        let news: Vec<_> = [
+            (SidePanel::Files, session.files_to_see()),
+            (SidePanel::Chat, session.unread),
+        ]
+        .into_iter()
+        .filter(|(panel, count)| *count > 0 && *panel != session.panel)
+        .collect();
+        let extra = warning.as_ref().map_or(0.0, |w| w.size().x + Self::GAP)
+            + news.len() as f32 * Self::NEWS;
         let width = 28.0 + Self::GRIP + Self::GAP + name.size().x + extra;
         Self {
             name,
             warning,
+            news,
             width: width.ceil(),
         }
     }
 
-    fn show(self, ui: &Ui, p: &Palette, rect: Rect, down: bool) -> Response {
+    fn says_something(&self) -> bool {
+        self.warning.is_some() || !self.news.is_empty()
+    }
+
+    fn show(self, ui: &Ui, p: &Palette, rect: Rect, down: bool, out: &mut Vec<Action>) -> Response {
         let response = ui.interact(rect, ui.id().with("handle"), Sense::click());
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, !down, "Show the session toolbar")
@@ -333,6 +488,30 @@ impl Handle {
             let size = galley.size();
             painter.galley(pos2(x, middle - size.y / 2.0), galley, p.text_2);
             x += size.x + Self::GAP;
+        }
+        for (panel, count) in self.news {
+            let (glyph, name) = match panel {
+                SidePanel::Files if count == 1 => (icons::FILE, "1 file to look at".to_owned()),
+                SidePanel::Files => (icons::FILE, format!("{count} files to look at")),
+                _ if count == 1 => (icons::CHAT_CIRCLE, "1 new message".to_owned()),
+                _ => (icons::CHAT_CIRCLE, format!("{count} new messages")),
+            };
+            let place = Rect::from_min_size(
+                pos2(x - Self::GAP / 2.0, rect.top()),
+                vec2(Self::NEWS, rect.height()),
+            );
+            // Straight to what it counts, without the toolbar in between.
+            let open = ui.interact(place, ui.id().with(("news", &name)), Sense::click());
+            open.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &name));
+            icon_fill(painter, pos2(x + 8.0, middle), glyph, 15.0, p.text);
+            badge(ui, p, pos2(x + 25.0, middle), count);
+            if tip(open, name)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                out.push(Action::SetPanel(panel));
+            }
+            x += Self::NEWS;
         }
         response
     }
@@ -378,6 +557,11 @@ impl<'a> Tool<'a> {
 
     pub fn dimmed(mut self, dim: bool) -> Self {
         self.dim = dim;
+        self
+    }
+
+    pub fn named(mut self, name: String) -> Self {
+        self.name = Some(name);
         self
     }
 
@@ -466,6 +650,8 @@ struct Bar {
     squeeze: Squeeze,
     width: f32,
     who: Who,
+    /// The other desk's displays, where they are drawn rather than counted.
+    displays: Option<Drawing>,
 }
 
 /// The desk at the left end: its screen, its name, and how the connection is.
@@ -534,7 +720,13 @@ impl Who {
 const VIEW: &str = "view";
 
 impl Bar {
-    fn fit(ctx: &egui::Context, p: &Palette, session: &SessionUi, room: f32) -> Self {
+    fn fit(
+        ctx: &egui::Context,
+        p: &Palette,
+        state: &AppState,
+        session: &SessionUi,
+        room: f32,
+    ) -> Self {
         let who = Who::new(ctx, p, session);
         let least = if room < ROOMY {
             Squeeze::Icons
@@ -545,6 +737,7 @@ impl Bar {
             squeeze: least,
             width: 0.0,
             who,
+            displays: None,
         };
         for squeeze in [
             Squeeze::None,
@@ -556,7 +749,12 @@ impl Bar {
                 continue;
             }
             bar.squeeze = squeeze;
-            bar.width = bar.measure(ctx, session);
+            bar.displays = if squeeze < Squeeze::OneDisplayButton {
+                displays::drawing(session, bar.height())
+            } else {
+                None
+            };
+            bar.width = bar.measure(ctx, state, session);
             if bar.width <= room - 16.0 {
                 break;
             }
@@ -572,10 +770,6 @@ impl Bar {
         }
     }
 
-    fn displays_menu(&self, session: &SessionUi) -> bool {
-        session.displays.len() > DRAWN_DISPLAYS || self.squeeze == Squeeze::OneDisplayButton
-    }
-
     fn who_width(&self) -> f32 {
         let name = if self.squeeze >= Squeeze::Nameless {
             0.0
@@ -586,29 +780,25 @@ impl Bar {
     }
 
     fn displays_width(&self, ctx: &egui::Context, session: &SessionUi) -> f32 {
-        if !has_choice(session) {
-            0.0
-        } else if self.displays_menu(session) {
-            Tool::width(ctx, &display_count(session), self.squeeze) + DIVIDER
-        } else {
-            let n = session.displays.len() as f32;
-            n * MINI.x + (n - 1.0) * MINI_GAP + 8.0 + DIVIDER
+        match &self.displays {
+            _ if !has_choice(session) => 0.0,
+            Some(drawing) => drawing.size.x + 8.0 + DIVIDER,
+            None => Tool::width(ctx, &display_count(session), self.squeeze) + 2.0 + DIVIDER,
         }
     }
 
-    const TOOLS: [&'static [&'static str]; 3] = [
-        &["Actual", "Keys", "Clipboard", "Muted"],
-        &["Files", "Chat"],
-        &["View only", "Full screen", "Pin"],
-    ];
-
-    fn measure(&self, ctx: &egui::Context, session: &SessionUi) -> f32 {
-        let tools: f32 = Self::TOOLS
+    fn measure(&self, ctx: &egui::Context, state: &AppState, session: &SessionUi) -> f32 {
+        let groups: [&[&str]; 3] = [
+            &["Actual", "Keys", "Clipboard", "Muted"],
+            &["Files", "Chat"],
+            &["View only", full_label(state), "Pin"],
+        ];
+        let tools: f32 = groups
             .iter()
             .flat_map(|group| group.iter())
             .map(|label| Tool::width(ctx, label, self.squeeze) + 2.0)
             .sum();
-        let dividers = Self::TOOLS.len() as f32 * DIVIDER;
+        let dividers = groups.len() as f32 * DIVIDER;
         2.0 * PADDING
             + self.who_width()
             + self.displays_width(ctx, session)
@@ -654,10 +844,10 @@ impl Bar {
         self.who(&mut row, session);
         row.divider();
         if has_choice(session) {
-            if self.displays_menu(session) {
-                displays_menu(&mut row, session, out);
-            } else {
-                displays(&mut row, session, out);
+            let platform = &state.platform;
+            match &self.displays {
+                Some(drawing) => displays::draw(&mut row, session, drawing, platform, out),
+                None => displays::button(&mut row, session, platform, out),
             }
             row.divider();
         }
@@ -672,7 +862,7 @@ impl Bar {
             "How the other screen is shown here",
         );
         let view = row.tool_as(VIEW, "Actual", tool);
-        view_menu(&view, p, session, out);
+        view_menu(&view, p, state, session, out);
         let can_type = session.input_reaches_host();
         let keys = row.tool(Tool {
             off: !can_type,
@@ -701,15 +891,15 @@ impl Bar {
         session_sound::menu(&sound, p, state, session, out);
         row.divider();
 
-        let offers = session.pending_offers();
+        let waiting = session.files_to_see();
         let sendable = can_send_files(session);
         panel_tool(
             &mut row,
             session,
             SidePanel::Files,
             Tool {
-                badge: offers,
-                name: (offers > 0).then(|| format!("Files, {offers} waiting")),
+                badge: waiting,
+                name: (waiting > 0).then(|| format!("Files, {waiting} to look at")),
                 dim: sendable.is_err(),
                 ..Tool::new(
                     icons::FILE,
@@ -757,10 +947,8 @@ impl Bar {
         } else {
             (icons::CORNERS_OUT, "Fill this screen with the other one")
         };
-        let full = row.tool(Tool {
-            name: state.fullscreen.then(|| "Leave full screen".to_owned()),
-            ..Tool::new(glyph, "Full screen", about)
-        });
+        let about = format!("{about}\n{}", shortcut(&state.platform, "F"));
+        let full = row.tool(Tool::new(glyph, full_label(state), about));
         if full.clicked() {
             out.push(Action::ToggleFullscreen);
         }
@@ -776,7 +964,7 @@ impl Bar {
                     } else {
                         "Keep the toolbar here"
                     },
-                    shortcut_name(&state.platform)
+                    shortcut(&state.platform, "M")
                 ),
             )
         });
@@ -819,8 +1007,8 @@ impl Bar {
             pos2(rect.left() + 6.0, rect.center().y - size.y / 2.0),
             size,
         );
-        let saved = session.remote_alias.as_deref().unwrap_or_default();
-        screens::paint_screen(row.ui.painter(), screen, Some(session.remote), saved);
+        let name = session.remote_name().unwrap_or_default();
+        screens::paint_screen(row.ui.painter(), screen, Some(session.remote), name);
         if self.squeeze < Squeeze::Nameless {
             let x = screen.right() + 10.0;
             let second = !self.who.line.is_empty();
@@ -845,12 +1033,22 @@ impl Bar {
     }
 }
 
+/// The button that fills the screen, and the one thing about it that has to be
+/// plain while it is filled.
+fn full_label(state: &AppState) -> &'static str {
+    if state.fullscreen {
+        "Leave full screen"
+    } else {
+        "Full screen"
+    }
+}
+
 /// Where the next button goes.
-struct Row<'a> {
-    ui: &'a mut Ui,
-    p: &'a Palette,
-    x: f32,
-    rect: Rect,
+pub(super) struct Row<'a> {
+    pub ui: &'a mut Ui,
+    pub p: &'a Palette,
+    pub x: f32,
+    pub rect: Rect,
     squeeze: Squeeze,
     /// The first button that can be pressed, for the keyboard to start on.
     first: Option<Id>,
@@ -875,7 +1073,7 @@ impl Row<'_> {
 
     /// `widest` is the longest word this button ever carries, so that
     /// changing it moves nothing.
-    fn tool_as(&mut self, key: &str, widest: &str, tool: Tool<'_>) -> Response {
+    pub fn tool_as(&mut self, key: &str, widest: &str, tool: Tool<'_>) -> Response {
         let width = Tool::width(self.ui.ctx(), widest, self.squeeze);
         let height = if self.squeeze == Squeeze::None {
             52.0
@@ -894,7 +1092,7 @@ impl Row<'_> {
         response
     }
 
-    fn note(&mut self, response: &Response, usable: bool) {
+    pub fn note(&mut self, response: &Response, usable: bool) {
         if usable && self.first.is_none() {
             self.first = Some(response.id);
         }
@@ -915,7 +1113,7 @@ fn panel_tool(
     }
 }
 
-fn menu(tool: &Response, p: &Palette, add: impl FnOnce(&mut Ui)) {
+pub(super) fn menu(tool: &Response, p: &Palette, add: impl FnOnce(&mut Ui)) {
     show_menu(egui::Popup::menu(tool), p, add);
 }
 
@@ -951,7 +1149,13 @@ pub(super) fn aside(ui: &mut Ui, p: &Palette, words: &str) {
         });
 }
 
-fn view_menu(tool: &Response, p: &Palette, session: &SessionUi, out: &mut Vec<Action>) {
+fn view_menu(
+    tool: &Response,
+    p: &Palette,
+    state: &AppState,
+    session: &SessionUi,
+    out: &mut Vec<Action>,
+) {
     menu(tool, p, |ui| {
         for (mode, label) in [
             (ViewMode::Fit, "Fit to window"),
@@ -960,6 +1164,18 @@ fn view_menu(tool: &Response, p: &Palette, session: &SessionUi, out: &mut Vec<Ac
             let chosen = session.view_mode == mode;
             if MenuRow::new(label).ticked(chosen).show(ui, p).clicked() && !chosen {
                 out.push(Action::SetViewMode(mode));
+            }
+        }
+        if arrangement::is_known(&session.displays) {
+            menu_divider(ui, p);
+            let on = state.saved.follow_displays;
+            let follow = MenuRow::new("Next display at the edge")
+                .ticked(on)
+                .show(ui, p);
+            let about = "Pushing the pointer against the edge of the picture shows the display \
+                         that stands there";
+            if tip(follow, about).clicked() {
+                out.push(Action::FollowDisplays(!on));
             }
         }
         menu_divider(ui, p);
@@ -1097,182 +1313,6 @@ fn clipboard_menu(
     });
 }
 
-/// Only shown when there is a choice to make: one monitor needs no picker.
-fn has_choice(session: &SessionUi) -> bool {
-    session.displays.len() >= 2
-}
-
-/// Whether `display` can be chosen now, and if not, why not.
-fn display_choice(session: &SessionUi, display: &DisplayInfo) -> Result<(), &'static str> {
-    if session.pending_display.is_some() {
-        return Err("A switch is already under way");
-    }
-    if !session.permissions.display_switch {
-        return Err("The other desk does not let you choose its display");
-    }
-    if !crate::displays::fits_encoder(display.width, display.height) {
-        return Err("Too large for the other desk to stream");
-    }
-    Ok(())
-}
-
-/// Asks for `display`, releasing the host first: the next click after a
-/// switch lands on another screen, and a button still down would drag
-/// across to it.
-fn choose_display(session: &SessionUi, display: &DisplayInfo, out: &mut Vec<Action>) {
-    if display.id == session.active_display || display_choice(session, display).is_err() {
-        return;
-    }
-    out.push(Action::RemoteInput(InputEvent::ReleaseAll));
-    out.push(Action::SwitchDisplay(display.id.clone()));
-}
-
-/// A host that reported no name for a monitor still needs one in the list.
-pub(super) fn display_name(all: &[DisplayInfo], display: &DisplayInfo) -> String {
-    if !display.name.trim().is_empty() {
-        return display.name.clone();
-    }
-    let index = all.iter().position(|d| d.id == display.id).unwrap_or(0);
-    format!("Display {}", index + 1)
-}
-
-fn display_details(session: &SessionUi, display: &DisplayInfo) -> String {
-    let mut details = format!(
-        "{}\n{} by {}",
-        display_name(&session.displays, display),
-        display.width,
-        display.height
-    );
-    if !display.accepts_input {
-        details.push('\n');
-        details.push_str(Hold::Unplaceable(display.input_block).sentence());
-    }
-    if let Err(why) = display_choice(session, display) {
-        details.push('\n');
-        details.push_str(why);
-    }
-    details
-}
-
-/// The host's displays as small numbered screens.
-fn displays(row: &mut Row<'_>, session: &SessionUi, out: &mut Vec<Action>) {
-    row.x += 4.0;
-    for (index, display) in session.displays.iter().enumerate() {
-        let rect = Rect::from_min_size(
-            pos2(row.x, (row.rect.center().y - MINI.y / 2.0).round()),
-            MINI,
-        );
-        row.x += MINI.x + MINI_GAP;
-        let active = display.id == session.active_display;
-        let usable = display_choice(session, display).is_ok();
-        let pending = session
-            .pending_display
-            .as_ref()
-            .is_some_and(|p| p.display_id == display.id);
-        let sense = if usable {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        // A little more than is drawn, being small.
-        let response = row.ui.interact(
-            rect.expand2(vec2(MINI_GAP / 2.0, 6.0)),
-            row.ui.id().with(("display", index)),
-            sense,
-        );
-        let name = format!(
-            "Display {}: {}",
-            index + 1,
-            display_name(&session.displays, display)
-        );
-        response
-            .widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, usable, active, &name));
-        row.note(&response, usable);
-
-        let p = row.p;
-        let painter = row.ui.painter();
-        let pulse = if pending {
-            row.ui.ctx().request_repaint();
-            let time = row.ui.input(|i| i.time) as f32;
-            0.55 + 0.45 * (time * 5.0).sin()
-        } else {
-            1.0
-        };
-        let (fill, line, ink) = if active {
-            (Color32::WHITE, Color32::WHITE, p.blue_pressed)
-        } else if usable && response.hovered() {
-            (p.hover, Color32::WHITE, p.text)
-        } else if usable || pending {
-            (
-                Color32::TRANSPARENT,
-                p.text_3.gamma_multiply(pulse),
-                p.text_2,
-            )
-        } else {
-            (Color32::TRANSPARENT, p.line, p.text_3)
-        };
-        painter.rect(rect, 5.0, fill, Stroke::new(2.0, line), StrokeKind::Inside);
-        let font = Face::SmallStrong.font(row.ui.ctx());
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            index + 1,
-            font,
-            ink.gamma_multiply(pulse),
-        );
-        focus_ring(row.ui, &response, rect, 5, p.link);
-        let response = tip(response, display_details(session, display));
-        if usable && !active {
-            response.clone().on_hover_cursor(CursorIcon::PointingHand);
-        }
-        if response.clicked() {
-            choose_display(session, display, out);
-        }
-    }
-    row.x += 4.0 - MINI_GAP;
-}
-
-fn display_count(session: &SessionUi) -> String {
-    let active = session
-        .displays
-        .iter()
-        .position(|d| d.id == session.active_display);
-    match active {
-        Some(index) => format!("{} of {}", index + 1, session.displays.len()),
-        None => format!("{} displays", session.displays.len()),
-    }
-}
-
-/// The same choice where there is no room to draw them all.
-fn displays_menu(row: &mut Row<'_>, session: &SessionUi, out: &mut Vec<Action>) {
-    let count = display_count(session);
-    let tool = Tool {
-        name: Some(format!("Display {count}")),
-        ..Tool::new(icons::MONITOR, &count, "The other desk's displays")
-    };
-    let button = row.tool_as("displays", &count, tool);
-    let p = row.p;
-    menu(&button, p, |ui| {
-        for display in &session.displays {
-            let active = display.id == session.active_display;
-            let choice = display_choice(session, display);
-            let name = display_name(&session.displays, display);
-            let entry = MenuRow::new(&name)
-                .ticked(active)
-                .shortcut(if display.accepts_input {
-                    ""
-                } else {
-                    "Watch only"
-                })
-                .enabled(active || choice.is_ok(), choice.err().unwrap_or_default())
-                .show(ui, p);
-            if entry.clicked() {
-                choose_display(session, display, out);
-            }
-        }
-    });
-}
-
 /// Turns only watching on or off. The host lets go of everything first: once
 /// it is on there is nothing left that would lift a key or button held now.
 pub(super) fn set_view_only(on: bool, out: &mut Vec<Action>) {
@@ -1282,19 +1322,42 @@ pub(super) fn set_view_only(on: bool, out: &mut Vec<Action>) {
     out.push(Action::SetViewOnly(on));
 }
 
-fn shortcut_name(platform: &str) -> &'static str {
-    if platform == "macos" {
-        "Cmd+Option+Shift+M"
+/// How the shortcut with this letter is written. All of the session's own ones
+/// share modifiers nobody presses together for anything else, because every
+/// other combination belongs to the other desk.
+pub(super) fn shortcut(platform: &str, letter: &str) -> String {
+    let modifiers = if platform == "macos" {
+        "Cmd+Option+Shift"
     } else {
-        "Ctrl+Alt+Shift+M"
-    }
+        "Ctrl+Alt+Shift"
+    };
+    format!("{modifiers}+{letter}")
 }
 
-/// Whether the shortcut that brings the toolbar was pressed, which takes it
+/// Whether the session's shortcut with this letter was pressed, which takes it
 /// out of what the other desk is sent.
-pub(super) fn summoned(ctx: &egui::Context) -> bool {
+pub(super) fn summoned_by(ctx: &egui::Context, letter: egui::Key) -> bool {
     let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::ALT | egui::Modifiers::SHIFT;
-    ctx.input_mut(|i| i.consume_key(modifiers, egui::Key::M))
+    let pressed = |event: &egui::Event| match event {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers: held,
+            ..
+        } if *key == letter && held.matches_logically(modifiers) => Some(!repeat),
+        _ => None,
+    };
+    ctx.input_mut(|i| {
+        let presses: Vec<bool> = i.events.iter().filter_map(pressed).collect();
+        if !presses.is_empty() {
+            // On some layouts these keys together also write a letter.
+            i.events
+                .retain(|e| pressed(e).is_none() && !matches!(e, egui::Event::Text(_)));
+        }
+        // Held down it is still one press, or full screen would flicker.
+        presses.contains(&true)
+    })
 }
 
 #[cfg(test)]
@@ -1304,11 +1367,10 @@ mod tests {
     use remu_proto::DeskOs;
 
     use super::*;
-    use crate::state::PendingSwitch;
     use crate::views::session;
-    use crate::views::test_support::{click_in, peer};
+    use crate::views::test_support::{click_in, peer, with_displays};
 
-    const SIZE: Vec2 = vec2(1200.0, 800.0);
+    const SIZE: egui::Vec2 = vec2(1200.0, 800.0);
 
     fn controlling(change: impl FnOnce(&mut SessionUi)) -> AppState {
         let mut session = SessionUi::new(peer(987_654_321), true);
@@ -1501,7 +1563,10 @@ mod tests {
         }
     }
 
-    const TOP: f32 = 0.0;
+    const TOP: Rect = Rect {
+        min: Pos2::ZERO,
+        max: pos2(1200.0, 800.0),
+    };
     const AWAY: Option<Pos2> = Some(pos2(600.0, 400.0));
 
     fn quiet(now: f64) -> Moment {
@@ -1511,6 +1576,7 @@ mod tests {
             pressed: None,
             held: false,
             picture: true,
+            full: false,
         }
     }
 
@@ -1582,119 +1648,167 @@ mod tests {
     fn the_handle_says_the_most_important_thing_first() {
         let mut s = SessionUi::new(peer(987_654_321), true);
         assert_eq!(warning(&s), None);
-        s.unread = 2;
-        assert_eq!(warning(&s), Some("New message"));
         s.view_only = true;
         assert_eq!(warning(&s), Some("View only"));
         s.permissions.input = false;
         assert_eq!(warning(&s), Some("They don't allow control"));
     }
 
+    fn full(now: f64, pointer: Option<Pos2>) -> Moment {
+        Moment {
+            pointer,
+            full: true,
+            ..quiet(now)
+        }
+    }
+
+    #[test]
+    fn filling_the_screen_any_part_of_the_top_edge_brings_the_toolbar() {
+        let mut reveal = placed();
+        reveal.step(TOP, quiet(0.0));
+        let beside = Some(pos2(40.0, 0.0));
+        reveal.step(TOP, full(10.0, beside));
+        assert!(reveal.step(TOP, full(10.2, beside)));
+
+        let mut windowed = placed();
+        windowed.step(TOP, quiet(0.0));
+        let at = |now| Moment {
+            pointer: beside,
+            ..quiet(now)
+        };
+        windowed.step(TOP, at(10.0));
+        assert!(!windowed.step(TOP, at(10.2)));
+    }
+
+    #[test]
+    fn a_pointer_thrown_past_the_camera_of_a_mac_still_brings_the_toolbar() {
+        let mut reveal = placed();
+        reveal.step(TOP, quiet(0.0));
+        reveal.step(TOP, full(10.0, Some(pos2(500.0, 90.0))));
+        reveal.step(TOP, full(10.05, None));
+        assert!(reveal.step(TOP, full(10.2, None)));
+        assert!(!reveal.step(TOP, full(20.0, None)), "it is not coming back");
+
+        // Out at the side, to another monitor.
+        let mut reveal = placed();
+        reveal.step(TOP, quiet(0.0));
+        reveal.step(TOP, full(10.0, Some(pos2(1190.0, 90.0))));
+        reveal.step(TOP, full(10.05, None));
+        assert!(!reveal.step(TOP, full(10.2, None)));
+    }
+
+    /// The words under the toolbar say why nothing works here, and a notice says
+    /// that something came in: neither may lie over the other.
+    #[test]
+    fn a_notice_never_lies_over_the_line_under_the_toolbar() {
+        use remu_proto::{InputDevice, WatchOnly};
+        let on = |display: usize| {
+            move |s: &mut SessionUi| {
+                *s = SessionUi {
+                    pinned: true,
+                    ..with_displays()
+                };
+                s.displays[1].input_block = Some(WatchOnly::TwoAlike);
+                s.active_display = s.displays[display].id.clone();
+                s.held_by_person = Some(InputDevice::Other);
+            }
+        };
+        for display in [0, 1] {
+            for width in (640..=1700).step_by(20) {
+                let state = controlling(on(display));
+                let session = SessionUi::new(state.session.as_ref().unwrap().remote, true);
+                click_in(vec2(width as f32, 700.0), state, session::show, |h| {
+                    let reveal = Reveal::load(&h.ctx, &session);
+                    let area = h.ctx.content_rect();
+                    assert!(reveal.line.is_positive(), "it was said");
+                    let notice = Rect::from_min_max(
+                        pos2(area.right() - 352.0, reveal.clear_of(area)),
+                        area.max,
+                    );
+                    assert!(
+                        !reveal.line.intersects(notice) && !reveal.bar.intersects(notice),
+                        "{width} wide: {:?} and {notice:?}",
+                        reveal.line
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_notice_stays_where_it_is_when_the_person_there_takes_the_mouse() {
+        for width in [640.0, 900.0, 1200.0] {
+            let tops = [None, Some(remu_proto::InputDevice::Other)].map(|person| {
+                let state = controlling(|s| s.held_by_person = person);
+                let session = SessionUi::new(state.session.as_ref().unwrap().remote, true);
+                let mut top = 0.0;
+                click_in(vec2(width, 700.0), state, session::show, |h| {
+                    top = Reveal::load(&h.ctx, &session).clear_of(h.ctx.content_rect());
+                });
+                top
+            });
+            assert_eq!(tops[0], tops[1], "{width} wide");
+        }
+    }
+
+    fn in_full(change: impl FnOnce(&mut SessionUi)) -> AppState {
+        let mut state = controlling(|s| {
+            s.pinned = false;
+            change(s);
+        });
+        state.fullscreen = true;
+        state
+    }
+
+    #[test]
+    fn full_screen_shows_nothing_but_the_picture_until_there_is_something_to_say() {
+        let handle = "Show the session toolbar";
+        click_in(SIZE, in_full(|_| {}), session::show, |h| {
+            assert!(h.query_by_label(handle).is_none());
+        });
+        click_in(SIZE, in_full(|s| s.unread = 2), session::show, |h| {
+            assert!(h.query_by_label(handle).is_some());
+        });
+    }
+
+    #[test]
+    fn it_says_how_to_leave_full_screen_and_then_stops_saying_it() {
+        let words = "Touch the top edge for the toolbar. Ctrl+Alt+Shift+F leaves full screen.";
+        let mut state = in_full(|_| {});
+        state.platform = "windows".into();
+        click_in(SIZE, state, session::show, |h| {
+            h.run_steps(20);
+            assert!(h.query_by_label(words).is_some());
+            h.run_steps(400);
+            assert!(h.query_by_label(words).is_none());
+        });
+    }
+
+    #[test]
+    fn the_toolbar_in_full_screen_has_the_way_out_on_it() {
+        let mut state = in_full(|s| s.pinned = true);
+        state.platform = "windows".into();
+        assert_eq!(
+            pressed(state, &["Leave full screen"]),
+            [Action::ToggleFullscreen]
+        );
+    }
+
+    #[test]
+    fn what_came_in_is_counted_on_the_handle_and_opened_from_it() {
+        let state = controlling(|s| {
+            s.pinned = false;
+            s.unread = 3;
+        });
+        assert_eq!(
+            pressed(state, &["3 new messages"]),
+            [Action::SetPanel(SidePanel::Chat)]
+        );
+    }
+
     #[test]
     fn a_shortcut_is_told_from_the_name_it_belongs_to() {
         assert_eq!(split_shortcut("Run (Windows+R)"), ("Run", "Windows+R"));
         assert_eq!(split_shortcut("Alt+Tab"), ("Alt+Tab", ""));
-    }
-
-    fn with_displays() -> SessionUi {
-        let mut session = SessionUi::new(peer(987_654_321), true);
-        session.channels_open = true;
-        let display = |n: u32, name: &str, [width, height]: [u32; 2], accepts_input| DisplayInfo {
-            id: format!("display:{n}"),
-            name: name.into(),
-            width,
-            height,
-            primary: n == 1,
-            accepts_input,
-            input_block: None,
-        };
-        session.apply_display_list(
-            vec![
-                display(1, "Built-in Retina", [3024, 1964], true),
-                display(2, "DELL U2720Q", [3840, 2160], false),
-                display(3, "LG UltraFine 5K", [5120, 2880], true),
-            ],
-            "display:1".into(),
-        );
-        session
-    }
-
-    fn switching(display: &str) -> Option<PendingSwitch> {
-        Some(PendingSwitch {
-            display_id: display.into(),
-            since: std::time::Instant::now(),
-        })
-    }
-
-    #[test]
-    fn choosing_another_display_releases_the_host_before_asking_to_switch() {
-        let session = with_displays();
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
-        assert_eq!(
-            out,
-            vec![
-                Action::RemoteInput(InputEvent::ReleaseAll),
-                Action::SwitchDisplay("display:2".into())
-            ]
-        );
-    }
-
-    #[test]
-    fn choosing_the_display_already_shown_asks_for_nothing() {
-        let session = with_displays();
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[0], &mut out);
-        assert!(out.is_empty(), "{out:?}");
-    }
-
-    #[test]
-    fn nothing_is_asked_while_a_switch_is_pending() {
-        let mut session = with_displays();
-        session.pending_display = switching("display:2");
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
-        assert!(out.is_empty(), "{out:?}");
-        assert!(display_choice(&session, &session.displays[1]).is_err());
-    }
-
-    #[test]
-    fn nothing_is_asked_when_the_host_forbids_choosing_a_display() {
-        let mut session = with_displays();
-        session.permissions.display_switch = false;
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
-        assert!(out.is_empty(), "{out:?}");
-    }
-
-    #[test]
-    fn a_display_too_large_to_stream_cannot_be_chosen() {
-        let session = with_displays();
-        assert_eq!(
-            display_choice(&session, &session.displays[2]),
-            Err("Too large for the other desk to stream")
-        );
-        let mut out = Vec::new();
-        choose_display(&session, &session.displays[2], &mut out);
-        assert!(out.is_empty(), "{out:?}");
-    }
-
-    #[test]
-    fn a_single_display_needs_no_picker() {
-        let mut session = with_displays();
-        assert!(has_choice(&session));
-        session.displays.truncate(1);
-        assert!(!has_choice(&session));
-        session.displays.clear();
-        assert!(!has_choice(&session));
-    }
-
-    #[test]
-    fn an_unnamed_monitor_still_gets_a_label() {
-        let mut displays = with_displays().displays;
-        displays[0].name = String::new();
-        displays[1].name = "  ".into();
-        assert_eq!(display_name(&displays, &displays[0]), "Display 1");
-        assert_eq!(display_name(&displays, &displays[1]), "Display 2");
     }
 }

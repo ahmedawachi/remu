@@ -298,6 +298,12 @@ pub fn to_display_info(
         primary: target.primary,
         accepts_input: blocked.is_none(),
         input_block: blocked,
+        bounds: target.desktop_rect.map(|rect| remu_proto::DisplayBounds {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }),
     }
 }
 

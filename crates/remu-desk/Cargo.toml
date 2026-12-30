@@ -23,6 +23,7 @@ remu-input = { workspace = true }
 remu-clipboard = { workspace = true }
 remu-autostart = { workspace = true }
 remu-audio = { workspace = true }
+remu-notify = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui-phosphor = { workspace = true }
@@ -38,6 +39,7 @@ thiserror = { workspace = true }
 async-trait = "0.1"
 sha2 = { workspace = true }
 zeroize = { workspace = true }
+chrono = { workspace = true }
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store"] }
 
 [build-dependencies]

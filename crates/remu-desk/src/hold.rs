@@ -35,7 +35,7 @@ impl Hold {
         if session.view_only {
             return Some(Self::Watching);
         }
-        if session.pending_display.is_some() {
+        if session.switching() {
             return Some(Self::Switching);
         }
         let shown = session.active_display_info();
@@ -115,6 +115,7 @@ mod tests {
                 primary: false,
                 accepts_input,
                 input_block,
+                bounds: None,
             }],
             "display:2".into(),
         );

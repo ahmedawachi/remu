@@ -19,20 +19,23 @@ const PAD: f32 = 14.0;
 
 /// What a desk is called in a list.
 pub fn title(record: &ConnectionRecord) -> &str {
-    saved_name(record).unwrap_or("Unnamed desk")
+    shown_name(record).unwrap_or("Unnamed desk")
 }
 
-pub fn saved_name(record: &ConnectionRecord) -> Option<&str> {
-    record
-        .alias
-        .as_deref()
+/// The name this user gave it, else the one it gave itself. Its ID is always
+/// beside it, which is what makes the second one good enough here.
+pub fn shown_name(record: &ConnectionRecord) -> Option<&str> {
+    let present = |name: &'_ Option<String>| name.as_deref().is_some_and(|n| !n.trim().is_empty());
+    [&record.alias, &record.announced_name]
+        .into_iter()
+        .find(|name| present(name))
+        .and_then(|name| name.as_deref())
         .map(str::trim)
-        .filter(|name| !name.is_empty())
 }
 
 /// What a button about this desk says it is about.
 pub fn spoken(record: &ConnectionRecord) -> String {
-    saved_name(record).map_or_else(|| record.peer_id.grouped(), str::to_owned)
+    shown_name(record).map_or_else(|| record.peer_id.grouped(), str::to_owned)
 }
 
 /// A grid of equal cards, as many across as there is room for.
@@ -92,17 +95,17 @@ fn show(
         ),
         screen_size(52.0),
     );
-    let saved = saved_name(record);
+    let shown = shown_name(record);
     paint_screen(
         ui.painter(),
         screen,
         Some(record.peer_id),
-        saved.unwrap_or_default(),
+        shown.unwrap_or_default(),
     );
 
     let left = screen.right() + 14.0;
     let room = drawn.right() - left;
-    let ink = if saved.is_some() { p.text } else { p.text_2 };
+    let ink = if shown.is_some() { p.text } else { p.text_2 };
     let lines = [
         Face::Strong.line_galley(&ctx, title(record), ink, room - 30.0),
         Face::SmallMono.line_galley(&ctx, &record.peer_id.grouped(), p.text_2, room - PAD),
@@ -295,6 +298,7 @@ mod tests {
             alias: Some("Reception PC".into()),
             last_connected_at: 0,
             favorite: false,
+            announced_name: None,
         }
     }
 
@@ -335,5 +339,20 @@ mod tests {
         };
         assert_eq!(title(&blank), "Unnamed desk");
         assert_eq!(spoken(&blank), "987 654 321");
+    }
+
+    #[test]
+    fn a_name_the_user_saved_wins_over_the_one_the_desk_announces() {
+        let announced = ConnectionRecord {
+            alias: None,
+            announced_name: Some("IT-1.OFFICE".into()),
+            ..record()
+        };
+        assert_eq!(title(&announced), "IT-1.OFFICE");
+        let both = ConnectionRecord {
+            alias: Some("Reception PC".into()),
+            ..announced
+        };
+        assert_eq!(title(&both), "Reception PC");
     }
 }

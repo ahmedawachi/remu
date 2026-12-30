@@ -4,9 +4,10 @@
 use egui::text::{CCursor, CCursorRange};
 use egui::{pos2, vec2, Color32, Id, Key, Rect, ScrollArea, Sense, Stroke, StrokeKind, UiBuilder};
 use egui_phosphor::regular as icons;
+use remu_proto::name::MAX_NAME_CHARS;
 use remu_proto::AcceptPolicy;
 
-use crate::controls::{icon, icon_fill, link, text, text_line, Button, Field};
+use crate::controls::{focus_ring, icon, icon_fill, link, text, text_line, tip, Button, Field};
 use crate::mac_setup;
 use crate::screens::desk_screen;
 use crate::state::{
@@ -212,6 +213,8 @@ fn hero(ui: &mut egui::Ui, state: &AppState, shape: &Shape, out: &mut Vec<Action
 /// The text under this desk's ID, measured before the field behind it is
 /// drawn, because a long line makes the field taller.
 struct Lines {
+    /// The part of the outline the connect pane leaves free.
+    width: f32,
     status: Status,
     status_text: std::sync::Arc<egui::Galley>,
     /// What became of the ID, and more about it under the pointer.
@@ -247,6 +250,7 @@ impl Lines {
             )
         });
         Self {
+            width,
             status,
             status_text,
             notice,
@@ -357,15 +361,8 @@ fn mine(
     let ui = &mut ui;
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
-    ui.horizontal(|ui| {
-        ui.set_height(22.0);
-        text(ui, Face::Heading, Color32::WHITE, "Your desk");
-        let alias = state.saved.alias.trim();
-        if !alias.is_empty() {
-            ui.add_space(8.0);
-            text_line(ui, Face::Body, p.hero_text_2, alias);
-        }
-    });
+    let (top, _) = ui.allocate_exact_size(vec2(rect.width(), 22.0), Sense::hover());
+    my_name(ui, state, top.with_max_x(rect.left() + lines.width), out);
     ui.add_space(4.0);
 
     let online = !matches!(
@@ -432,7 +429,90 @@ fn mine(
             at,
             egui::Label::new(std::sync::Arc::clone(galley)).selectable(false),
         );
-        crate::controls::tip(response, more);
+        tip(response, more);
+    }
+}
+
+fn name_field() -> Id {
+    Id::new("my-name")
+}
+
+/// "Your desk" and what it is called, which is changed where it stands.
+fn my_name(ui: &mut egui::Ui, state: &AppState, row: Rect, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    let ctx = ui.ctx().clone();
+    let mut line = ui.new_child(
+        UiBuilder::new()
+            .id_salt("my-name-row")
+            .max_rect(row.expand2(vec2(0.0, 4.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let ui = &mut line;
+    ui.spacing_mut().item_spacing.x = 8.0;
+    text(ui, Face::Heading, Color32::WHITE, "Your desk");
+
+    if let Some(draft) = &state.name_draft {
+        const SAVE: f32 = 44.0;
+        let mut typed = draft.clone();
+        let hint = state.computer_name.as_deref().unwrap_or("Name");
+        let output = Field::new(name_field(), "This desk's name")
+            .hint(hint)
+            .height(30.0)
+            .width((ui.available_width() - SAVE).clamp(80.0, 260.0))
+            .show(ui, p, &mut typed);
+        if appeared(&ctx, name_field()) {
+            output.response.request_focus();
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(typed.chars().count()));
+            let mut kept = output.state;
+            kept.cursor.set_char_range(Some(all));
+            kept.store(&ctx, name_field());
+        }
+        if output.response.changed() {
+            let short = typed.chars().take(MAX_NAME_CHARS).collect();
+            out.push(Action::Edit(Edit::MyName(short)));
+        }
+        let save = link(ui, Face::SmallStrong, "Save", Color32::WHITE);
+        if output.response.lost_focus() {
+            // Leaving the field keeps what was typed, as Enter does.
+            out.push(if ui.input(|i| i.key_pressed(Key::Escape)) {
+                Action::KeepMyName
+            } else {
+                Action::SaveMyName
+            });
+        } else if save.clicked() {
+            out.push(Action::SaveMyName);
+        }
+        return;
+    }
+
+    let (words, about) = match state.my_name() {
+        Some(name) => (name, "What other desks see. Click to change it."),
+        None => (
+            "Name this desk",
+            "So that other desks can tell who this is.",
+        ),
+    };
+    let room = (ui.available_width() - 24.0).max(40.0);
+    let galley = Face::Body.line_galley(&ctx, words, Color32::PLACEHOLDER, room);
+    let size = vec2(galley.size().x + 22.0, 24.0);
+    let response = ui.allocate_response(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Rename this desk")
+    });
+    let ink = if response.hovered() || response.has_focus() {
+        Color32::WHITE
+    } else {
+        p.hero_text_2
+    };
+    let at = response.rect;
+    let baseline = at.center().y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(at.left(), baseline), galley, ink);
+    let pencil = pos2(at.right() - 8.0, at.center().y);
+    icon(ui.painter(), pencil, icons::PENCIL_SIMPLE, 16.0, ink);
+    focus_ring(ui, &response, at, 4, Color32::WHITE);
+    let response = tip(response, format!("{words}\n{about}"));
+    if response.on_hover_cursor(egui::CursorIcon::Text).clicked() {
+        out.push(Action::EditMyName);
     }
 }
 
@@ -593,7 +673,7 @@ fn regroup(raw: &str, caret: usize) -> (String, usize) {
 
 fn ringing(ui: &mut egui::Ui, state: &AppState, call: CallingUi, out: &mut Vec<Action>) {
     let p = &state.palette;
-    let name = state.name_of(call.peer);
+    let name = state.called(call.peer);
     let height = ui.available_height();
     ui.horizontal(|ui| {
         ui.set_height(height);
@@ -712,13 +792,58 @@ mod tests {
                 let from = out.len();
                 show(ui, state, out);
                 for action in &out[from..] {
-                    if let Action::Edit(edit) = action {
-                        state.apply_edit(edit.clone());
+                    match action {
+                        Action::Edit(edit) => state.apply_edit(edit.clone()),
+                        Action::SaveMyName | Action::KeepMyName => state.name_draft = None,
+                        _ => {}
                     }
                 }
             },
             (state, Vec::new()),
         )
+    }
+
+    fn naming(draft: &str) -> AppState {
+        AppState {
+            computer_name: Some("WIN-7F3K".into()),
+            name_draft: Some(draft.into()),
+            ..AppState::default()
+        }
+    }
+
+    #[test]
+    fn this_desks_name_is_changed_where_it_stands() {
+        let state = AppState {
+            computer_name: Some("WIN-7F3K".into()),
+            ..AppState::default()
+        };
+        let out = click_in(WINDOW, state, show, |h| {
+            h.get_by_label("Rename this desk").click();
+        });
+        assert!(out.contains(&Action::EditMyName), "{out:?}");
+
+        let out = click_in(WINDOW, naming("IT-1"), show, |h| {
+            h.key_press(Key::End);
+            h.event(egui::Event::Text("2".into()));
+        });
+        assert!(
+            out.contains(&Action::Edit(Edit::MyName("IT-12".into()))),
+            "the keyboard is already in the field: {out:?}"
+        );
+    }
+
+    #[test]
+    fn enter_saves_a_name_and_escape_keeps_the_old_one() {
+        for (key, expected) in [
+            (Key::Enter, Action::SaveMyName),
+            (Key::Escape, Action::KeepMyName),
+        ] {
+            let mut h = harness(naming("IT-1"));
+            h.run_steps(2);
+            h.key_press(key);
+            h.run_steps(2);
+            assert_eq!(h.state().1, [expected]);
+        }
     }
 
     #[test]
@@ -876,6 +1001,7 @@ mod tests {
                     alias: None,
                     last_connected_at: 1,
                     favorite: false,
+                    announced_name: None,
                 })
                 .collect(),
             ..AppState::default()

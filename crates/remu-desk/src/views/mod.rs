@@ -6,14 +6,17 @@
 //! against a hand-built [`AppState`].
 
 pub mod about;
+mod banners;
 pub mod desk_card;
 pub mod desks;
 pub mod ended;
 pub mod home;
 pub mod incoming_dialog;
 pub mod mac_setup;
+pub mod popup;
 pub mod rail;
 pub mod session;
+mod session_displays;
 mod session_panels;
 mod session_sound;
 mod session_toolbar;
@@ -263,6 +266,7 @@ pub(crate) mod test_support {
                 primary: true,
                 accepts_input: true,
                 input_block: None,
+                bounds: None,
             },
             DisplayInfo {
                 id: "display:2".into(),
@@ -272,6 +276,7 @@ pub(crate) mod test_support {
                 primary: false,
                 accepts_input: true,
                 input_block: None,
+                bounds: None,
             },
             DisplayInfo {
                 id: "display:3".into(),
@@ -281,6 +286,7 @@ pub(crate) mod test_support {
                 primary: false,
                 accepts_input: false,
                 input_block: None,
+                bounds: None,
             },
         ];
         session.active_display = "display:1".into();
@@ -304,12 +310,14 @@ pub(crate) mod test_support {
                     alias: Some("Reception PC".into()),
                     last_connected_at: 1_700_000_000_000,
                     favorite: true,
+                    announced_name: None,
                 },
                 ConnectionRecord {
                     peer_id: peer(111_222_333),
                     alias: None,
                     last_connected_at: 0,
                     favorite: false,
+                    announced_name: None,
                 },
             ],
             toasts: vec![
@@ -354,6 +362,32 @@ pub(crate) mod test_support {
             secret_backend_is_keychain: false,
             ..AppState::default()
         }
+    }
+
+    /// A session with three displays: one to control, one only to watch and
+    /// one too large to stream.
+    pub fn with_displays() -> SessionUi {
+        let mut session = SessionUi::new(peer(987_654_321), true);
+        session.channels_open = true;
+        let display = |n: u32, name: &str, [width, height]: [u32; 2], accepts_input| DisplayInfo {
+            id: format!("display:{n}"),
+            name: name.into(),
+            width,
+            height,
+            primary: n == 1,
+            accepts_input,
+            input_block: None,
+            bounds: None,
+        };
+        session.apply_display_list(
+            vec![
+                display(1, "Built-in Retina", [3024, 1964], true),
+                display(2, "DELL U2720Q", [3840, 2160], false),
+                display(3, "LG UltraFine 5K", [5120, 2880], true),
+            ],
+            "display:1".into(),
+        );
+        session
     }
 
     /// A session with the files panel open and one row in every phase.

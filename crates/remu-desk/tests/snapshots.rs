@@ -19,20 +19,23 @@
 //! available rather than failing a CI box that has no display.
 
 use egui_kittest::{Harness, SnapshotResults};
+use remu_desk::attention::{Banner, Topic};
 use remu_desk::autostart::Autostart;
 use remu_desk::mac_setup::AppLocation;
+use remu_desk::notices::Popup;
 use remu_desk::reconnect::Reconnect;
 use remu_desk::runtime::EndedBy;
 use remu_desk::sound::SoundUi;
 use remu_desk::state::{
     Action, AppState, CallingUi, ChatLine, DeskForm, EndedUi, IdStanding, IncomingRequest,
-    LinkStatus, RefusedField, RefusedUi, Route, Section, SessionUi, SidePanel, Toast, ToastKind,
-    TransferFailure, TransferPhase, TransferRow,
+    LinkStatus, PendingSwitch, RefusedField, RefusedUi, Route, Section, SessionUi, SidePanel,
+    Toast, ToastKind, TransferFailure, TransferPhase, TransferRow,
 };
 use remu_desk::theme::Palette;
 use remu_desk::{theme, views};
 use remu_input::permissions::PermissionState;
-use remu_proto::{AcceptPolicy, ConnectionRecord, DisplayInfo, PeerId, SessionId};
+use remu_notify::Access;
+use remu_proto::{AcceptPolicy, ConnectionRecord, DisplayBounds, DisplayInfo, PeerId, SessionId};
 use std::time::{Duration, Instant};
 
 /// Matches the default window, so the snapshots show what a user opening the
@@ -176,6 +179,7 @@ fn base(route: Route) -> AppState {
         palette: Palette::DARK,
         version: "0.3.0".to_owned(),
         platform: "macos".to_owned(),
+        computer_name: Some("Sam's MacBook Pro".to_owned()),
         ..AppState::default()
     }
 }
@@ -200,6 +204,7 @@ fn lived_in(route: Route) -> AppState {
         (115_640_982, "Site office", false, DAY + DAY / 3),
         (330_918_456, "Meeting room", false, 4 * DAY + DAY / 2),
         (652_207_419, "Front desk Mac", false, 15 * DAY),
+        // Not saved under a name, so it goes by the one it gives itself.
         (428_516_093, "", false, 22 * DAY),
     ]
     .into_iter()
@@ -208,6 +213,7 @@ fn lived_in(route: Route) -> AppState {
         alias: (!alias.is_empty()).then(|| alias.to_owned()),
         last_connected_at: now_ms() - age,
         favorite,
+        announced_name: alias.is_empty().then(|| "IT-1.OFFICE".to_owned()),
     })
     .collect();
     state
@@ -245,6 +251,20 @@ fn home_with_the_pointer_on_a_desk() {
     harness.hover_at(egui::pos2(260.0, 590.0));
     harness.run_steps(4);
     harness.snapshot("home_hover");
+}
+
+#[test]
+fn home_while_naming_this_desk() {
+    let state = || {
+        let mut state = lived_in(Route::Home);
+        state.name_draft = Some("IT-1.OFFICE".into());
+        state
+    };
+    shots([
+        shoot("home_naming", state()),
+        shoot_light("home_naming", state()),
+        shoot_narrow("home_naming", state()),
+    ]);
 }
 
 fn calling() -> AppState {
@@ -433,6 +453,38 @@ fn settings_who_can_connect() {
     });
 }
 
+/// The rows about notifications, on a Mac that has said no to them.
+#[test]
+fn settings_notifications() {
+    let state = || {
+        let mut state = settings_section(Section::General);
+        state.notifications = Access::Refused;
+        state
+    };
+    // Tall enough for all of it: a snapshot cannot scroll.
+    let tall = |name: &str, width: f32, mut state: AppState, palette| {
+        state.palette = palette;
+        let mut harness = window(egui::vec2(width, 1180.0), state);
+        harness.snapshot(name);
+        harness.take_snapshot_results()
+    };
+    shots([
+        tall("settings_notifications", 1180.0, state(), Palette::DARK),
+        tall(
+            "settings_notifications_light",
+            1180.0,
+            state(),
+            Palette::LIGHT,
+        ),
+        tall(
+            "settings_notifications_narrow",
+            700.0,
+            state(),
+            Palette::DARK,
+        ),
+    ]);
+}
+
 /// The shorter sections, dark and light.
 #[test]
 fn settings_other_sections() {
@@ -509,6 +561,7 @@ fn display(n: u32, name: &str, accepts_input: bool) -> DisplayInfo {
         primary: n == 1,
         accepts_input,
         input_block: (!accepts_input).then_some(remu_proto::WatchOnly::PlaceUnknown),
+        bounds: None,
     }
 }
 
@@ -526,14 +579,35 @@ fn controlling() -> AppState {
         rtt_ms: 18,
         dropped_frames: 0,
     });
-    session.apply_display_list(
-        vec![
-            display(1, "Dell U2720Q", true),
-            display(2, "HP E24", true),
-            display(3, "Projector", false),
-        ],
-        "display:1".into(),
-    );
+    // A laptop on the right of its monitor, and a projector over both.
+    let standing = [
+        (0, 0, 2560, 1440),
+        (2560, 500, 1512, 982),
+        (900, -1080, 1920, 1080),
+    ];
+    let displays = [
+        ("Dell U2720Q", true),
+        ("Built-in display", true),
+        ("Projector", false),
+    ]
+    .into_iter()
+    .zip(standing)
+    .zip(1..)
+    .map(
+        |(((name, accepts_input), (x, y, width, height)), n)| DisplayInfo {
+            bounds: Some(DisplayBounds {
+                x,
+                y,
+                width,
+                height,
+            }),
+            width,
+            height,
+            ..display(n, name, accepts_input)
+        },
+    )
+    .collect();
+    session.apply_display_list(displays, "display:1".into());
     state.session = Some(session);
     state.link = LinkStatus::Connected;
     state
@@ -615,10 +689,11 @@ fn chat() -> Vec<ChatLine> {
         (false, "Printing. Thank you!"),
     ]
     .into_iter()
-    .map(|(mine, text)| ChatLine {
+    .enumerate()
+    .map(|(n, (mine, text))| ChatLine {
         mine,
         text: text.to_owned(),
-        at: 1_700_000_000_000,
+        at: 1_700_000_000_000 + n as u64 * 40_000,
     })
     .collect()
 }
@@ -640,7 +715,11 @@ fn session() {
 /// window's own buttons.
 #[test]
 fn session_in_a_window_the_toolbar_just_fits() {
-    let mut harness = window(egui::vec2(1000.0, 760.0), controlling());
+    let state = with_session(controlling(), |s| {
+        // From a host that does not say where they stand.
+        s.displays.iter_mut().for_each(|d| d.bounds = None);
+    });
+    let mut harness = window(egui::vec2(1000.0, 760.0), state);
     harness.snapshot("session_1000");
 }
 
@@ -681,6 +760,35 @@ fn session_with_a_host_that_takes_no_input() {
         s.input_blocked = Some(remu_proto::InputBlock::NotAllowed);
     });
     shoot("session_no_input", state);
+}
+
+/// The other desk's screens: pointed at, on the way to another, and where the
+/// toolbar has no room to draw them.
+#[test]
+fn session_displays() {
+    use egui_kittest::kittest::Queryable;
+    let mut pointed = window(SIZE, controlling());
+    pointed.get_by_label("Display 2: Built-in display").hover();
+    pointed.run_steps(60);
+    pointed.snapshot("session_displays");
+
+    let mut going = window(
+        SIZE,
+        with_session(controlling(), |s| {
+            s.pending_display = Some(PendingSwitch {
+                display_id: "display:2".into(),
+                since: Instant::now(),
+            });
+        }),
+    );
+    going.run_steps(3);
+    going.snapshot("session_switching");
+
+    let mut counted = window(egui::vec2(640.0, 640.0), controlling());
+    counted.get_by_label("Display 1 of 3").click();
+    counted.run_steps(4);
+    counted.snapshot("session_displays_narrow");
+    shots([pointed, going, counted].map(|mut h| h.take_snapshot_results()));
 }
 
 /// The toolbar is away, and what must not be missed is on the handle.
@@ -765,6 +873,167 @@ fn settings_where_the_mouse_and_keyboard_cannot_be_watched() {
     shoot("settings_access_wayland", state);
 }
 
+fn banner(panel: SidePanel, title: &str, body: &str) -> Banner {
+    Banner {
+        panel,
+        title: title.into(),
+        body: body.into(),
+        more: 0,
+        offer: None,
+        saved: None,
+        failed: false,
+        until: Instant::now() + Duration::from_secs(600),
+    }
+}
+
+/// A message and a file that came while neither was being looked at.
+fn told(state: AppState) -> AppState {
+    let mut state = with_session(state, |s| {
+        s.unread = 3;
+        s.transfers = files().split_off(4);
+    });
+    state.banners = vec![
+        Banner {
+            more: 2,
+            ..banner(
+                SidePanel::Chat,
+                "Reception PC",
+                "The printer says it is out of paper but it is not. Can you look?",
+            )
+        },
+        Banner {
+            offer: Some(uuid::Uuid::from_u128(5)),
+            ..banner(
+                SidePanel::Files,
+                "Reception PC wants to send you a file",
+                "invoice-0419.pdf, 89.1 KB",
+            )
+        },
+    ];
+    state
+}
+
+#[test]
+fn session_with_news() {
+    let mut full = told(controlling());
+    full.fullscreen = true;
+    if let Some(session) = full.session.as_mut() {
+        session.pinned = false;
+    }
+    let mut full = window(egui::vec2(1280.0, 720.0), full);
+    full.run_steps(60);
+    full.snapshot("session_news_full");
+    shots([
+        shoot("session_news", told(controlling())),
+        shoot_narrow("session_news", told(controlling())),
+        full.take_snapshot_results(),
+    ]);
+}
+
+/// A file that arrived, and under the toolbar why nothing done here has any
+/// effect: the two never lie over each other.
+#[test]
+fn session_with_a_file_that_arrived_while_the_person_there_uses_the_mouse() {
+    let mut state = with_somebody_there(true);
+    state.banners = vec![Banner {
+        saved: Some("/Users/ana/Downloads/budget.xlsx".into()),
+        ..banner(
+            SidePanel::Files,
+            "A file from Reception PC arrived",
+            "budget.xlsx, saved in Downloads",
+        )
+    }];
+    shoot_narrow("session_file_arrived", state);
+}
+
+/// A file that failed, on the desk that is being controlled.
+#[test]
+fn being_controlled_with_news() {
+    shoot_all("sharing_news", || {
+        let mut state = told(being_controlled());
+        state.banners[0].title = "Site office".into();
+        state.banners[1] = Banner {
+            failed: true,
+            ..banner(
+                SidePanel::Files,
+                "A file did not arrive",
+                "site-survey.mov: No space left on device",
+            )
+        };
+        state
+    });
+}
+
+/// The small window for a system that shows no notifications.
+#[test]
+fn popup() {
+    let one = |name: &str, palette: Palette, topic, title: &str, body: &str| {
+        let popup = Popup {
+            topic,
+            title: title.into(),
+            body: body.into(),
+            until: Instant::now(),
+        };
+        let ready = std::cell::Cell::new(false);
+        let mut harness = Harness::builder()
+            .with_size(views::popup::SIZE)
+            .build_ui(move |ui| {
+                if !ready.replace(true) {
+                    remu_desk::fonts::install(ui.ctx());
+                    theme::apply(ui.ctx(), palette);
+                }
+                let whole = ui.ctx().content_rect();
+                let mut window = ui.new_child(egui::UiBuilder::new().max_rect(whole));
+                window.set_clip_rect(whole);
+                views::popup::show(&mut window, &palette, &popup, &mut Vec::new());
+            });
+        harness.run_steps(3);
+        harness.snapshot(name);
+        harness.take_snapshot_results()
+    };
+    shots([
+        one(
+            "popup",
+            Palette::DARK,
+            Topic::Chat,
+            "Reception PC",
+            "The printer says it is out of paper but it is not. Can you look?",
+        ),
+        one(
+            "popup_light",
+            Palette::LIGHT,
+            Topic::Request,
+            "555 666 777 wants to connect",
+            "It calls itself \u{201c}Reception PC\u{201d}. Open Remu to accept or decline.",
+        ),
+    ]);
+}
+
+/// The picture has the whole screen: as it is entered, with the toolbar down,
+/// and with something waiting while it is away.
+#[test]
+fn session_in_full_screen() {
+    let full = |change: fn(&mut SessionUi)| {
+        let mut state = with_session(controlling(), change);
+        state.fullscreen = true;
+        // The shape of the screen, as a monitor that is filled would be.
+        window(egui::vec2(1280.0, 720.0), state)
+    };
+    let mut entered = full(|s| s.pinned = false);
+    entered.run_steps(16);
+    entered.snapshot("session_full");
+    let mut down = full(|_| {});
+    down.snapshot("session_full_toolbar");
+    let mut waiting = full(|s| {
+        s.pinned = false;
+        s.unread = 2;
+        s.unseen_files = 1;
+    });
+    waiting.run_steps(60);
+    waiting.snapshot("session_full_news");
+    shots([entered, down, waiting].map(|mut h| h.take_snapshot_results()));
+}
+
 #[test]
 fn session_menus() {
     use egui_kittest::kittest::Queryable;
@@ -824,11 +1093,17 @@ fn session_with_the_files_open() {
 
 #[test]
 fn session_with_the_chat_open() {
-    let state = with_session(controlling(), |s| {
-        s.chat = chat();
-        s.panel = SidePanel::Chat;
-    });
-    shoot("session_chat", state);
+    let talking = |state| {
+        with_session(state, |s| {
+            s.chat = chat();
+            s.panel = SidePanel::Chat;
+        })
+    };
+    shots([
+        shoot("session_chat", talking(controlling())),
+        shoot_narrow("session_chat", talking(controlling())),
+        shoot_light("sharing_chat", talking(being_controlled())),
+    ]);
 }
 
 #[test]

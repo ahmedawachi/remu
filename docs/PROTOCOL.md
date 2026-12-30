@@ -286,7 +286,7 @@ Ordered, reliable, JSON. One message per send. Tagged by `kind` in kebab-case.
 | Kind | Direction | Meaning |
 |---|---|---|
 | `input` | controller → host | One `InputEvent`. |
-| `chat` | either | Text plus a Unix-ms timestamp. |
+| `chat` | either | Text plus the sender's Unix-ms timestamp. Remu shows when a message arrived, by the receiver's own clock. |
 | `clipboard` | either | Short clipboard text; see [Clipboard](#clipboard). |
 | `clipboard-offer` | either | The clipboard holds something else: long text, a picture, files. |
 | `clipboard-fetch` | either | Send what was offered. |
@@ -341,10 +341,10 @@ no deployed peer can meet a value it does not know.
 
 ### What a desk says about itself
 
-Each side sends `desk-info` once, as soon as the channels open:
+Each side sends `desk-info` as soon as the channels open, and again if it is renamed meanwhile:
 
 ```json
-{"kind":"desk-info","os":"windows","unattended":true,"clipboardOffers":true}
+{"kind":"desk-info","os":"windows","unattended":true,"clipboardOffers":true,"name":"IT-1.OFFICE"}
 ```
 
 `os` is `macos`, `windows`, `linux` or `other`; a name the receiver does not know decodes as `other`.
@@ -353,6 +353,14 @@ Keys menu, which sends the combinations the controller's own system would act on
 `clipboardOffers` says that this desk understands `clipboard-offer`; without it, it is sent none.
 `unattended` is the host saying it let this session in without asking anyone. A controller sends
 `false`, and a host ignores it.
+
+`name` is what the desk calls itself: the name its user chose, or the computer's own, which since 0.4
+is also what a desk registers as its `alias` when its user chose none. It is optional,
+and absent from every build before 0.4. It is a claim, like the `alias` that reaches a host through the
+relay, and a receiver treats it as hostile: `claimed_name` cuts it to one line of 64 visible
+characters, without bidirectional-text controls, and drops one that could be read as a desk ID. Remu
+shows it where the user has saved no name of their own for that desk, and wherever it decides who gets
+in, the ID stands beside it and the screen says that the name is the caller's own.
 
 The keys themselves are ordinary `input` events: a `release-all`, each `key-down` in order, and
 60 ms later each `key-up` in reverse. Ctrl+Alt+Del is not offered for a Windows host: Windows takes it
@@ -546,6 +554,12 @@ show:
 
 A reason this build does not know decodes as a generic one. A host before 0.4 sends none, and one of
 those on Windows cannot place input on any display but its primary.
+
+An entry may also carry `bounds`, `{"x":0,"y":0,"width":1728,"height":1117}`: the display's rectangle on
+the host's desktop, in the desktop's own units, which need not be the pixels it is streamed at. A
+controller uses it only to draw the displays the way they stand, and to know which one lies past which
+edge. It is absent when the host does not know, and from every build before 0.4; a controller then
+draws the displays in a row.
 
 `switch-display` carries a `sourceId` from the last `display-list`. The host acts on it only when
 its own "Let the other desk choose which display it sees" setting allows it —

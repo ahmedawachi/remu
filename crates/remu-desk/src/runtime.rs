@@ -193,6 +193,8 @@ pub enum Update {
     },
     /// Controller side: the system the host runs.
     HostOs(DeskOs),
+    /// What the other desk calls itself: a claim, already cut to one line.
+    RemoteName(String),
     /// Controller side: what the host currently allows.
     Permissions(HostPermissions),
     /// Controller side: the person at the host is using this, so what is
@@ -322,6 +324,7 @@ impl std::fmt::Debug for Update {
             Update::Reconnect(state) => write!(f, "Reconnect({state:?})"),
             Update::FrameReady { width, height } => write!(f, "FrameReady({width}x{height})"),
             Update::HostOs(os) => write!(f, "HostOs({os:?})"),
+            Update::RemoteName(name) => write!(f, "RemoteName({name:?})"),
             Update::Permissions(p) => write!(f, "Permissions({p:?})"),
             Update::InputHeld(_) => write!(f, "InputHeld"),
             Update::InputBlocked(why) => write!(f, "InputBlocked({why:?})"),
@@ -372,6 +375,7 @@ impl Update {
             | Update::Permissions(_)
             | Update::InputHeld(_)
             | Update::Sound(_)
+            | Update::RemoteName(_)
             | Update::ScreenRecordingRefused
             | Update::ControlAsked => Some(Shed::Other),
             // The only answer a pending switch will get, so it must arrive.
@@ -1029,6 +1033,10 @@ async fn drive(
                     }
                     Command::ApplySettings(next) => {
                         let relay_changed = relay_identity_changed(&settings, &next);
+                        let renamed = settings.alias != next.alias;
+                        let renamed_only = renamed
+                            && settings.relay_url == next.relay_url
+                            && settings.relay_token == next.relay_token;
                         let permissions_changed =
                             settings.host_permissions() != next.host_permissions();
                         settings = *next;
@@ -1038,12 +1046,19 @@ async fn drive(
                         if relay_changed {
                             if active.is_some() || pending.is_some() {
                                 relay_reconnect_pending = true;
-                                ui.toast(false, "The new relay settings apply when this session ends");
+                                // The other desk hears a new name at once, so
+                                // that alone is nothing to warn about.
+                                if !renamed_only {
+                                    ui.toast(false, "The new relay settings apply when this session ends");
+                                }
                             } else {
                                 relay_ready = false;
                                 relay.shutdown();
                                 (relay, relay_events, relay_name) = connect_relay(&settings, identity.clone(), &desk_ids, &ui);
                             }
+                        }
+                        if let Some(a) = active.as_ref().filter(|a| renamed && a.channels_open) {
+                            say_what_this_is(a, &settings).await;
                         }
                         // The protocol promises the controller hears about a
                         // changed toggle, so it can stop offering what will be
@@ -2824,14 +2839,7 @@ async fn on_channels_open(
     ui: &Emitter,
     sound: &SoundEvents,
 ) {
-    let info = ControlMessage::DeskInfo {
-        os: DeskOs::current(),
-        unattended: !active.controller && active.auto_accept_files,
-        clipboard_offers: true,
-    };
-    if let Err(err) = active.peer.send_control(&info).await {
-        tracing::debug!(%err, "could not say what this desk runs");
-    }
+    say_what_this_is(active, settings).await;
     if active.controller {
         let decoded_any = active.decoded_any.load(Ordering::Relaxed);
         if active.keyframes.tick(Instant::now(), decoded_any) {
@@ -2872,6 +2880,24 @@ async fn announce_sound(active: &mut Active, ui: &Emitter) {
         if let Err(err) = active.peer.send_control(&message).await {
             tracing::debug!(%err, "could not say what became of the sound");
         }
+    }
+}
+
+fn desk_info(unattended: bool, settings: &Settings) -> ControlMessage {
+    let name = remu_proto::name::one_line(&settings.alias, remu_proto::name::MAX_NAME_CHARS);
+    ControlMessage::DeskInfo {
+        os: DeskOs::current(),
+        unattended,
+        clipboard_offers: true,
+        name: (!name.is_empty()).then_some(name),
+    }
+}
+
+/// Tells the other desk what this one runs and what it is called.
+async fn say_what_this_is(active: &Active, settings: &Settings) {
+    let info = desk_info(!active.controller && active.auto_accept_files, settings);
+    if let Err(err) = active.peer.send_control(&info).await {
+        tracing::debug!(%err, "could not say what this desk runs");
     }
 }
 
@@ -3096,8 +3122,12 @@ async fn handle_control(
             os,
             unattended,
             clipboard_offers,
+            name,
         } => {
             active.exchange.peer_takes_offers(clipboard_offers);
+            if let Some(name) = name.as_deref().and_then(remu_proto::claimed_name) {
+                ui.send(Update::RemoteName(name));
+            }
             // A host has no use for its controller's claim to be unattended.
             active.remote_info = Some(RemoteInfo {
                 unattended: active.controller && unattended,
@@ -4172,6 +4202,23 @@ mod tests {
             change(&mut after);
             assert!(relay_identity_changed(&before, &after));
         }
+    }
+
+    #[test]
+    fn a_desk_says_its_name_in_a_line_and_nothing_when_it_has_none() {
+        let name = |alias: &str| {
+            let settings = Settings {
+                alias: alias.into(),
+                ..Settings::default()
+            };
+            match desk_info(false, &settings) {
+                ControlMessage::DeskInfo { name, .. } => name,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(name(" IT-1.OFFICE\n").as_deref(), Some("IT-1.OFFICE"));
+        assert_eq!(name(" \t"), None);
+        assert_eq!(name(&"x".repeat(9_000)).map(|n| n.len()), Some(64));
     }
 
     #[test]

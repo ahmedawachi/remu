@@ -14,10 +14,14 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::attention::{News, Topic};
 use crate::autostart;
+use crate::clock;
+use crate::device_name;
 use crate::instance::Instance;
 use crate::mac_setup::{self, AppLocation, ChainStep, Permission};
-use crate::runtime::{now_ms, Command, Runtime, Update, Withdrawn};
+use crate::notices::Notices;
+use crate::runtime::{now_ms, Command, EndedBy, Runtime, SessionEnd, Update, Withdrawn};
 use crate::special_keys;
 use crate::state::{
     input_blocked_text, transfer_toast, Action, AppState, CallingUi, DeskForm, DeskIdUi, Edit,
@@ -27,7 +31,8 @@ use crate::state::{
 use crate::store::Store;
 use crate::theme::{self, Palette};
 use crate::views;
-use remu_proto::{IdStatus, InputEvent, Migration, PeerId};
+use remu_proto::name::{one_line, MAX_NAME_CHARS};
+use remu_proto::{claimed_name, IdStatus, InputEvent, Migration, PeerId, Settings};
 use zeroize::Zeroize;
 
 /// The icon the window, the taskbar and the macOS Dock show while Remu runs.
@@ -87,6 +92,12 @@ pub struct DeskApp {
     /// back when the session does. One the user filled the screen with
     /// themselves is left alone.
     fullscreen_for_session: bool,
+    /// Says what happens to somebody who is not looking.
+    notices: Notices,
+    /// The desk this user has just let in, so that they are not told of it.
+    let_in: Option<PeerId>,
+    /// Where the window was when it was last on a screen.
+    window_at: Option<egui::Rect>,
 }
 
 impl DeskApp {
@@ -111,6 +122,8 @@ impl DeskApp {
             palette,
             settings: store.settings().clone(),
             saved: store.settings().clone(),
+            computer_name: device_name::of_this_computer(),
+            utc_offset: clock::utc_offset(),
             history: store.history().to_vec(),
             secret_backend_is_keychain: matches!(
                 store.secret_backend(),
@@ -132,9 +145,8 @@ impl DeskApp {
         // The engine runs off the UI thread and wakes it when something
         // arrives, so the app repaints on events rather than spinning.
         let ctx = cc.egui_ctx.clone();
-        let engine = Runtime::start(store.settings().clone(), identity.secret, move || {
-            ctx.request_repaint()
-        });
+        let settings = device_name::named(store.settings().clone(), state.computer_name.as_deref());
+        let engine = Runtime::start(settings, identity.secret, move || ctx.request_repaint());
 
         if let Some(instance) = instance.as_mut() {
             let ctx = cc.egui_ctx.clone();
@@ -143,6 +155,9 @@ impl DeskApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             });
         }
+
+        let ctx = cc.egui_ctx.clone();
+        let notices = Notices::start(move || ctx.request_repaint());
 
         let mut app = Self {
             _instance: instance,
@@ -156,6 +171,9 @@ impl DeskApp {
             permissions_read_at: Instant::now(),
             first_frame_at: None,
             fullscreen_for_session: false,
+            notices,
+            let_in: None,
+            window_at: None,
         };
         // Read once up front. Neither probe prompts, and without this the
         // setup card could not know whether to show on the first frame.
@@ -220,14 +238,16 @@ impl DeskApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
-                    // Bouncing in the Dock or flashing in the taskbar, and not
-                    // taking the keyboard from whatever they are doing.
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Critical,
-                    ));
+                    let claims = alias.as_deref().and_then(claimed_name);
+                    let news = News::Asked {
+                        by: from,
+                        saved: self.state.name_of(from).map(str::to_owned),
+                        claims: claims.clone(),
+                    };
+                    self.happened(ctx, &news);
                     self.state.incoming = Some(crate::state::IncomingRequest {
                         from,
-                        from_alias: alias,
+                        from_alias: claims,
                         session_id,
                         // The dialog warns when the caller did not prove the
                         // password, so invert: "needs" means "did not present".
@@ -237,6 +257,7 @@ impl DeskApp {
                 }
                 Update::IncomingWithdrawn(why) => {
                     self.state.incoming = None;
+                    self.request_is_over(ctx);
                     let text = match why {
                         Withdrawn::HungUp => "The caller hung up",
                         Withdrawn::NoAnswer => "A connection request was not answered in time",
@@ -252,7 +273,7 @@ impl DeskApp {
                     controller,
                 } => {
                     let mut session = SessionUi::new(remote, controller);
-                    session.claims = alias;
+                    session.claims = alias.as_deref().and_then(claimed_name);
                     // The host's card describes its own settings; a controller
                     // starts from the protocol default until the host says.
                     if !controller {
@@ -261,6 +282,7 @@ impl DeskApp {
                     self.state.begin_session(session);
                 }
                 Update::SessionEnded(end) => {
+                    self.tell_of_the_end(ctx, &end);
                     self.state.end_session(&end, Instant::now());
                 }
                 Update::Reconnect(state) => {
@@ -275,6 +297,12 @@ impl DeskApp {
                     if let Some(session) = self.state.session.as_mut() {
                         session.host_os = Some(os);
                     }
+                }
+                Update::RemoteName(name) => {
+                    if let Some(session) = self.state.session.as_mut() {
+                        session.claims = Some(name);
+                    }
+                    self.remember_remote_name();
                 }
                 Update::Permissions(permissions) => {
                     if let Some(session) = self.state.session.as_mut() {
@@ -331,16 +359,18 @@ impl DeskApp {
                         format!("Could not switch displays: {reason}"),
                     );
                 }
-                Update::Chat { text, at } => {
+                Update::Chat { text, .. } => {
                     if let Some(session) = self.state.session.as_mut() {
-                        session.chat.push(crate::state::ChatLine {
+                        let news = News::Message { text: text.clone() };
+                        session.say(crate::state::ChatLine {
                             mine: false,
                             text,
-                            at,
+                            at: now_ms(),
                         });
                         if session.panel != SidePanel::Chat {
                             session.unread += 1;
                         }
+                        self.happened(ctx, &news);
                     }
                 }
                 Update::Stats(stats) => {
@@ -355,25 +385,47 @@ impl DeskApp {
                     let Some(new) = session.apply_transfer(row.clone()) else {
                         continue;
                     };
-                    // The rows say it all when the panel is open; otherwise a
-                    // toast does, and an offer opens the panel if nothing else
-                    // is using the space.
+                    // The rows say it all when the panel is open. The desk
+                    // being controlled has nothing else to show, so an offer
+                    // opens it there; over the other desk's picture a notice
+                    // is enough, and leaves the picture its size.
                     let panel_open = session.panel == SidePanel::Files;
-                    if row.phase == TransferPhase::Offered && session.panel == SidePanel::None {
+                    let offered = row.phase == TransferPhase::Offered;
+                    if offered && !session.role_is_controller && session.panel == SidePanel::None {
                         session.panel = SidePanel::Files;
                     }
-                    if let Some((kind, text)) = transfer_toast(&row, new, &session.remote_label()) {
-                        if kind == ToastKind::Error || !panel_open {
-                            self.toast(kind, text);
-                            if let TransferPhase::Saved(path) = row.phase {
-                                self.offer_on_toast("Show in folder", Action::ShowInFolder(path));
-                            }
+                    let controlling = session.role_is_controller;
+                    let text = transfer_toast(&row, new, &session.remote_label());
+                    match News::of_transfer(&row) {
+                        // Whoever controls copied it there a moment ago, and
+                        // may have gone to where they want it. The person at
+                        // the other end of a paste asked for nothing.
+                        Some(news @ News::Copied { .. }) if controlling => {
+                            self.happened(ctx, &news);
                         }
+                        Some(News::Copied { .. }) | None => {}
+                        Some(news) => {
+                            if !offered && !panel_open {
+                                session.unseen_files += 1;
+                            }
+                            self.happened(ctx, &news);
+                            continue;
+                        }
+                    }
+                    // Whatever became of an offer, there is nothing left to
+                    // answer.
+                    let answered = |b: &crate::attention::Banner| b.offer == Some(row.transfer_id);
+                    if self.state.banners.iter().any(answered) {
+                        self.notices.looked_at(&mut self.state, Topic::Files);
+                    }
+                    if let Some((kind, text)) = text.filter(|_| !panel_open) {
+                        self.toast(kind, text);
                     }
                 }
                 Update::ChannelsOpen => {
                     if let Some(session) = self.state.session.as_mut() {
                         let remote = session.remote;
+                        let controlling = session.role_is_controller;
                         if session.role_is_controller {
                             // They have done their work. The engine keeps its
                             // own copy of the password, for as long as a lost
@@ -382,13 +434,22 @@ impl DeskApp {
                             self.state.connect_id.clear();
                         }
                         self.state.open_session(Instant::now());
+                        // Whoever has just pressed Accept knows.
+                        if self.let_in.take() != Some(remote) {
+                            self.happened(ctx, &News::Connected { controlling });
+                        }
+                        // Here and not at the first launch: this is where there
+                        // begins to be something to be told of.
+                        if self.notices.ask_once(&self.state) {
+                            self.keep_now(|s| s.notifications_asked = true);
+                        }
                         // Only a connection that actually happened is worth
                         // remembering, which is why this is here and not where
                         // the call was placed.
                         if let Err(err) = self.store.touch_contact(remote, now_ms()) {
                             tracing::warn!(%err, "could not remember this desk");
                         }
-                        self.state.history = self.store.history().to_vec();
+                        self.remember_remote_name();
                     }
                 }
                 Update::DownloadDirPicked(path) => match path.to_str() {
@@ -429,6 +490,210 @@ impl DeskApp {
                 }
             }
         }
+    }
+
+    /// Keeps what the other desk calls itself with its entry in the lists.
+    fn remember_remote_name(&mut self) {
+        let named = self.state.session.as_ref().filter(|s| s.channels_open);
+        if let Some((remote, name)) = named.and_then(|s| Some((s.remote, s.claims.as_deref()?))) {
+            if let Err(err) = self.store.remember_announced_name(remote, name) {
+                tracing::warn!(%err, "could not save what a desk calls itself");
+            }
+        }
+        self.state.history = self.store.history().to_vec();
+    }
+
+    /// Changes a setting where it stands, in force at once, and leaves whatever
+    /// else the Settings page holds unsaved as it is. None of those is a
+    /// secret.
+    fn keep_now(&mut self, change: impl Fn(&mut Settings)) {
+        change(&mut self.state.settings);
+        if let Err(err) = self.store.update_plain_settings(&change) {
+            self.toast(ToastKind::Error, format!("Could not save: {err}"));
+        }
+        self.state.saved = self.store.settings().clone();
+    }
+
+    /// Settings as the engine is given them.
+    fn for_engine(&self, settings: &Settings) -> Box<Settings> {
+        let computer = self.state.computer_name.as_deref();
+        Box::new(device_name::named(settings.clone(), computer))
+    }
+
+    /// Takes the name typed on Home, leaving whatever else Settings holds
+    /// unsaved as it is.
+    fn save_my_name(&mut self) {
+        let Some(draft) = self.state.name_draft.take() else {
+            return;
+        };
+        let typed = one_line(&draft, MAX_NAME_CHARS);
+        // The computer's own name is not a choice of another one.
+        let own = self.state.computer_name.as_deref() == Some(typed.as_str());
+        let alias = if own { String::new() } else { typed };
+        if alias == self.state.saved.alias {
+            return;
+        }
+        let kept = self
+            .store
+            .update_plain_settings(|s| s.alias.clone_from(&alias));
+        if let Err(err) = kept {
+            self.toast(ToastKind::Error, format!("Could not save: {err}"));
+            return;
+        }
+        self.state.settings.alias = alias;
+        self.state.saved = self.store.settings().clone();
+        let settings = self.for_engine(&self.state.saved);
+        self.engine.send(Command::ApplySettings(settings));
+    }
+
+    /// Whether somebody is looking at Remu.
+    fn in_front(ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+    }
+
+    /// Says what happened, wherever it will be seen.
+    fn happened(&mut self, ctx: &egui::Context, news: &News) {
+        let who = self
+            .state
+            .session
+            .as_ref()
+            .map_or_else(String::new, SessionUi::remote_label);
+        self.happened_with(ctx, news, &who);
+    }
+
+    fn happened_with(&mut self, ctx: &egui::Context, news: &News, who: &str) {
+        let in_front = Self::in_front(ctx);
+        let wave = self
+            .notices
+            .happened(&mut self.state, news, who, in_front, Instant::now());
+        if let Some(wave) = wave {
+            // Not taking the keyboard from whatever they are doing.
+            let kind = if wave.urgent {
+                egui::UserAttentionType::Critical
+            } else {
+                egui::UserAttentionType::Informational
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+        }
+    }
+
+    /// Nobody is asking any more, so nothing calls for an answer.
+    fn request_is_over(&mut self, ctx: &egui::Context) {
+        self.notices.looked_at(&mut self.state, Topic::Request);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Reset,
+        ));
+    }
+
+    /// The news in the end of a session or of a call for one, unless this user
+    /// ended it or it is one more try at the same thing.
+    fn tell_of_the_end(&mut self, ctx: &egui::Context, end: &SessionEnd) {
+        let trying_again = self.state.ended.is_some();
+        if end.by == EndedBy::You || trying_again {
+            return;
+        }
+        let who = match self.state.session.as_ref() {
+            Some(session) => session.remote_label(),
+            None => self
+                .state
+                .called(end.remote)
+                .map_or_else(|| end.remote.grouped(), str::to_owned),
+        };
+        let why = match (end.by, end.why.trim()) {
+            (EndedBy::Them, "") => "They ended it.",
+            (_, "") => "The connection was lost.",
+            (_, why) => why,
+        }
+        .to_owned();
+        let news = if end.never_opened {
+            News::NoAnswer { why }
+        } else {
+            News::Ended { why }
+        };
+        self.happened_with(ctx, &news, &who);
+    }
+
+    /// Brings Remu forward, at what a notice was about.
+    fn open_notice(&mut self, ctx: &egui::Context, topic: Topic) {
+        let root = egui::ViewportId::ROOT;
+        ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Focus);
+        if let Some(panel) = topic.panel() {
+            self.show_panel(panel);
+        }
+        self.state.popup = None;
+    }
+
+    fn show_panel(&mut self, panel: SidePanel) {
+        if let Some(session) = self.state.session.as_mut() {
+            session.panel = panel;
+            match panel {
+                SidePanel::Chat => session.unread = 0,
+                SidePanel::Files => session.unseen_files = 0,
+                SidePanel::None => return,
+            }
+            let topic = if panel == SidePanel::Chat {
+                Topic::Chat
+            } else {
+                Topic::Files
+            };
+            self.notices.looked_at(&mut self.state, topic);
+        }
+    }
+
+    /// Keeps the notices going, whether or not the window is showing.
+    fn attend(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let in_front = Self::in_front(ctx);
+        if let Some(topic) = self.notices.poll(&mut self.state, in_front, now) {
+            self.open_notice(ctx, topic);
+        }
+        let (minimized, at) = ctx.input(|i| {
+            (
+                i.viewport().minimized == Some(true),
+                i.viewport().outer_rect,
+            )
+        });
+        if !minimized {
+            self.window_at = at.or(self.window_at);
+        }
+        if let Some(action) = self.popup_window(ctx) {
+            match action {
+                Action::OpenNotice(topic) => self.open_notice(ctx, topic),
+                _ => self.state.popup = None,
+            }
+        }
+        if let Some(next) = self.notices.next(&self.state) {
+            // Never in the past: a notice that waits for somebody to come has
+            // nothing to be drawn for meanwhile.
+            let wait = next.saturating_duration_since(now);
+            ctx.request_repaint_after(wait.max(Duration::from_millis(100)));
+        }
+    }
+
+    /// The small window for a notice the system will not show. It comes up over
+    /// other windows without taking the keyboard from them.
+    fn popup_window(&self, ctx: &egui::Context) -> Option<Action> {
+        let popup = self.state.popup.as_ref()?;
+        let size = views::popup::SIZE;
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Remu")
+            .with_app_id("dev.remu.desk")
+            .with_inner_size(size)
+            .with_min_inner_size(size)
+            .with_position(views::popup::place(self.window_at))
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_active(false)
+            .with_window_type(egui::X11WindowType::Notification)
+            .with_always_on_top();
+        let id = egui::ViewportId::from_hash_of("remu-popup");
+        let mut out = Vec::new();
+        ctx.show_viewport_immediate(id, builder, |ui, _class| {
+            views::popup::show(ui, &self.state.palette, popup, &mut out);
+        });
+        out.pop()
     }
 
     fn on_id_standing(
@@ -479,6 +744,7 @@ impl DeskApp {
         }
         let image =
             egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+        session.picture_arrived();
         match session.frame.as_mut() {
             Some((handle, dims)) if *dims == [width, height] => {
                 handle.set(image, egui::TextureOptions::LINEAR);
@@ -590,6 +856,10 @@ impl DeskApp {
                 if route != Route::Desks {
                     self.state.desk_form = None;
                 }
+                if route != Route::Home {
+                    // As leaving the field does.
+                    self.save_my_name();
+                }
                 if route == Route::Settings {
                     self.refresh_autostart();
                 }
@@ -623,15 +893,20 @@ impl DeskApp {
                 {
                     session.permissions = self.state.saved.host_permissions();
                 }
-                self.engine.send(Command::ApplySettings(Box::new(
-                    self.state.settings.clone(),
-                )));
+                let settings = self.for_engine(&self.state.settings);
+                self.engine.send(Command::ApplySettings(settings));
             }
             Action::DiscardSettings => {
                 self.state.settings = self.state.saved.clone();
                 self.sync_palette(ctx);
             }
             Action::ShowSection(section) => self.state.section = section,
+            Action::EditMyName => {
+                let name = self.state.my_name().unwrap_or_default().to_owned();
+                self.state.name_draft = Some(name);
+            }
+            Action::SaveMyName => self.save_my_name(),
+            Action::KeepMyName => self.state.name_draft = None,
             Action::CopyMyId => match self.state.my_id {
                 Some(id) => {
                     ctx.copy_text(id.grouped());
@@ -740,13 +1015,24 @@ impl DeskApp {
                 let on = !self.state.fullscreen;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
                 self.fullscreen_for_session = on;
+                if let Some(session) = self.state.session.as_mut().filter(|_| on) {
+                    // Kept down in a window, it would stand on the one thing
+                    // the whole screen was asked for. It can be pinned again.
+                    session.pinned = false;
+                }
             }
-            Action::SetPanel(panel) => {
-                if let Some(session) = self.state.session.as_mut() {
-                    session.panel = panel;
-                    if panel == SidePanel::Chat {
-                        session.unread = 0;
-                    }
+            Action::SetPanel(panel) => self.show_panel(panel),
+            Action::DismissBanner(panel) => {
+                self.state.banners.retain(|b| b.panel != panel);
+            }
+            Action::OpenNotice(topic) => self.open_notice(ctx, topic),
+            Action::DismissPopup => self.state.popup = None,
+            Action::AllowNotifications => {
+                if !self.notices.allow() {
+                    self.toast(
+                        ToastKind::Info,
+                        "Notifications are switched on in this computer's own settings.",
+                    );
                 }
             }
             Action::Connect { peer, password } => match remu_proto::PeerId::parse_lenient(&peer) {
@@ -759,17 +1045,20 @@ impl DeskApp {
                 self.call(peer, String::new());
             }
             Action::AcceptIncoming => {
+                self.let_in = self.state.incoming.as_ref().map(|i| i.from);
                 self.state.answer_incoming();
+                self.request_is_over(ctx);
                 self.engine.send(Command::AcceptIncoming);
             }
             Action::DeclineIncoming => {
                 self.state.answer_incoming();
+                self.request_is_over(ctx);
                 self.engine.send(Command::DeclineIncoming);
             }
             Action::EndSession => self.engine.send(Command::EndSession),
             Action::SendChat(text) => {
                 if let Some(session) = self.state.session.as_mut() {
-                    session.chat.push(crate::state::ChatLine {
+                    session.say(crate::state::ChatLine {
                         mine: true,
                         text: text.clone(),
                         at: now_ms(),
@@ -788,6 +1077,9 @@ impl DeskApp {
                     });
                 }
                 self.engine.send(Command::SwitchDisplay(id));
+            }
+            Action::FollowDisplays(on) => {
+                self.keep_now(|s| s.follow_displays = on);
             }
             Action::Paste { text, keys } => {
                 let goes = self
@@ -846,17 +1138,12 @@ impl DeskApp {
                 }
             }
             Action::ShareSound(on) => {
-                // Only this field: the draft may hold edits nobody has saved.
-                self.state.settings.share_sound = on;
-                if let Err(err) = self.store.update_plain_settings(|s| s.share_sound = on) {
-                    self.toast(ToastKind::Error, format!("Could not save: {err}"));
-                }
-                self.state.saved = self.store.settings().clone();
+                self.keep_now(|s| s.share_sound = on);
                 if let Some(session) = self.state.session.as_mut() {
                     session.permissions.sound = on;
                 }
-                self.engine
-                    .send(Command::ApplySettings(Box::new(self.state.saved.clone())));
+                let settings = self.for_engine(&self.state.saved);
+                self.engine.send(Command::ApplySettings(settings));
             }
             Action::PinToolbar(on) => {
                 if let Some(session) = self.state.session.as_mut() {
@@ -885,8 +1172,8 @@ impl DeskApp {
                 }
             }
             Action::ReconnectRelay => {
-                self.engine
-                    .send(Command::ConnectRelay(Box::new(self.state.saved.clone())));
+                let settings = self.for_engine(&self.state.saved);
+                self.engine.send(Command::ConnectRelay(settings));
             }
             // Both dialogs are built here, on the UI thread, because on macOS
             // rfd opens the sheet as the future is created; the engine awaits
@@ -912,8 +1199,14 @@ impl DeskApp {
                 }
             }
             Action::SendFiles(paths) => self.engine.send(Command::SendFiles(paths)),
-            Action::AcceptFile(id) => self.engine.send(Command::AcceptFile(id)),
-            Action::DeclineFile(id) => self.engine.send(Command::DeclineFile(id)),
+            Action::AcceptFile(id) => {
+                self.notices.looked_at(&mut self.state, Topic::Files);
+                self.engine.send(Command::AcceptFile(id));
+            }
+            Action::DeclineFile(id) => {
+                self.notices.looked_at(&mut self.state, Topic::Files);
+                self.engine.send(Command::DeclineFile(id));
+            }
             Action::CancelTransfer(id) => self.engine.send(Command::CancelTransfer(id)),
             Action::ToggleRecording => {
                 // Recording is not implemented; saying so beats a button that
@@ -961,7 +1254,8 @@ impl DeskApp {
                     Some(alias)
                 },
                 favorite: true,
-                last_connected_at: existing.map_or(0, |r| r.last_connected_at),
+                last_connected_at: existing.as_ref().map_or(0, |r| r.last_connected_at),
+                announced_name: existing.and_then(|r| r.announced_name),
             })
         };
         match saved {
@@ -1104,6 +1398,7 @@ impl DeskApp {
 
 impl eframe::App for DeskApp {
     fn on_exit(&mut self) {
+        self.notices.leave();
         self.engine.shutdown();
     }
 
@@ -1111,10 +1406,16 @@ impl eframe::App for DeskApp {
     /// that comes in then is still seen.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_engine(ctx);
+        self.attend(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // With the small window up this is drawn even while this window is
+        // hidden, and thrown away. A texture lost that way is lost for good.
+        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            return;
+        }
         // Here and not in `logic`: a texture uploaded while the window is
         // hidden never reaches the GPU.
         if let Some(frame) = self.engine.take_frame() {
@@ -1136,11 +1437,14 @@ impl eframe::App for DeskApp {
                 "The other desk did not answer the display switch. It may be running an older Remu.",
             );
         }
+        if let Some(session) = self.state.session.as_mut() {
+            session.expire_awaited_picture(now);
+        }
         if self
             .state
             .session
             .as_ref()
-            .is_some_and(|s| s.pending_display.is_some())
+            .is_some_and(SessionUi::switching)
         {
             // The timeout has to fire on a screen nothing else is repainting.
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1162,6 +1466,8 @@ impl eframe::App for DeskApp {
         if focused && !self.focused {
             // The user may be coming back from the system's own list.
             self.refresh_autostart();
+            // A laptop may have crossed a border since.
+            self.state.utc_offset = clock::utc_offset();
         }
         self.focused = focused;
         self.follow_clipboard_focus(focused);

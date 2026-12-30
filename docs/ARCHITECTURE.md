@@ -46,8 +46,8 @@ stays inside one process, in one language, with no serialization boundary anywhe
                                └────────────────┘
 ```
 
-`remu-audio`, `remu-clipboard` and `remu-autostart` are left out of the picture because they touch none of
-it: they depend on no crate here, and only the app depends on them.
+`remu-audio`, `remu-clipboard`, `remu-notify` and `remu-autostart` are left out of the picture because
+they touch none of it: they depend on no crate here, and only the app depends on them.
 
 Three constraints keep this graph honest:
 
@@ -185,6 +185,7 @@ speakers to headphones by itself.
 | Input injection | ✅ `remu-input` | |
 | Input capture | | ✅ egui event loop |
 | Start at sign-in | ✅ `remu-autostart` | |
+| Notifications | ✅ `remu-notify` | ✅ `remu-notify` |
 | Video track | sends | receives |
 | Sound track | sends, when its user shares it | receives |
 | Control channel | both | both |
@@ -206,6 +207,25 @@ first. It exists only while a session is hosted and that setting is on, and it d
 on that something was moved or pressed: on Windows the person's own pointer waits for it. Whose turn it
 is, and what of the controller's input still counts afterwards, are two small state machines in
 `remu-input` that are handed the time and never ask for it.
+
+## Being noticed
+
+`remu-desk`'s `attention` module decides what to do about something that happened: nothing if it is
+on the screen in front of somebody, a notice over the picture if Remu is in front, and otherwise the
+system's notifications. It is plain data in and out, so the rules, above all how a peer that sends a
+thousand messages is kept to a handful of notices, are tested without a screen.
+
+`remu-notify` only delivers. It reports whether the system will show anything, because the usual
+conditions do not all hold for a program downloaded as a zip:
+
+| | What it needs | Without it |
+|---|---|---|
+| macOS | a signed `Remu.app` (ad-hoc is enough) and the user's yes, asked for once, when the first session opens | the small window |
+| Windows | an application identity, which Remu writes to `HKCU\Software\Classes\AppUserModelId`, needing neither an installer nor a shortcut | the small window |
+| Linux | a notification server on the session bus | the small window |
+
+The small window is Remu's own: it comes up over the others and does not take the keyboard from them.
+On Wayland a program can place neither itself nor its windows on top, so there it is an ordinary one.
 
 ## Deliberate non-goals
 

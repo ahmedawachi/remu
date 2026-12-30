@@ -137,6 +137,7 @@ async fn host(
                             os: DeskOs::Windows,
                             unattended: true,
                             clipboard_offers: true,
+                            name: Some("Reception PC".into()),
                         },
                         ControlMessage::Permissions(HostPermissions::default()),
                         ControlMessage::InputStatus { blocked: Some(InputBlock::NotAllowed) },

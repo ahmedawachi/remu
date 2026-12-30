@@ -12,6 +12,8 @@ use egui::{
 use egui::{WidgetInfo, WidgetType};
 use egui_phosphor::regular as icons;
 use remu_autostart::State;
+use remu_notify::Access;
+use remu_proto::name::{reads_as_an_id, MAX_NAME_CHARS};
 use remu_proto::{AcceptPolicy, Quality, Settings, Theme};
 
 use crate::autostart::Autostart;
@@ -349,12 +351,27 @@ fn hint(p: &Palette, words: &str) -> Hint {
 fn general(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Action>) {
     let p = &state.palette;
     group(ui, p, "This desk", |g| {
+        let about = if reads_as_an_id(&draft.alias) {
+            let warning = "Other desks would take this for an ID, and do not show it.";
+            Some((warning.to_owned(), p.warn))
+        } else if state.computer_name.is_some() {
+            hint(
+                p,
+                "What other desks see. Leave it empty to go by the computer's own name.",
+            )
+        } else {
+            hint(p, "What other desks see.")
+        };
         g.field(
             "Name",
-            hint(p, "What the other desk is told this one is called."),
-            Field::new(Id::new("settings-alias"), "Name").hint("No name"),
+            about,
+            Field::new(Id::new("settings-alias"), "Name")
+                .hint(state.computer_name.as_deref().unwrap_or("No name")),
             &mut draft.alias,
         );
+        if draft.alias.chars().count() > MAX_NAME_CHARS {
+            draft.alias = draft.alias.chars().take(MAX_NAME_CHARS).collect();
+        }
         g.row("Your ID", id_line(state), 200.0, |ui| {
             if Button::secondary("Copy")
                 .name("Copy your ID")
@@ -397,7 +414,17 @@ fn general(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Ac
             hint(p, shortcuts_line(&state.platform)),
             &mut draft.match_shortcuts,
         );
+        g.switch(
+            "Show the next display at the edge",
+            hint(
+                p,
+                "Pushing the pointer against the edge of the picture shows the display that \
+                 stands there.",
+            ),
+            &mut draft.follow_displays,
+        );
     });
+    notifications(ui, state, draft, out);
     group(ui, p, "Appearance", |g| {
         g.row("Theme", None, 230.0, |ui| {
             segmented(
@@ -448,6 +475,72 @@ fn id_line(state: &AppState) -> Hint {
         // Both have been said by the notice above.
         IdStanding::Unknown | IdStanding::Temporary | IdStanding::InUseElsewhere => None,
     }
+}
+
+/// What is said about something that happens while nobody is looking.
+fn notifications(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    let system = match state.platform.as_str() {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        _ => "This desktop",
+    };
+    let way_out = "Until then a small window of Remu's own comes up instead.";
+    let about = if state.notifications == Access::Unavailable {
+        "This computer has nothing to show notifications with, so a small window of Remu's own \
+         comes up."
+    } else {
+        "Messages, files, requests to connect, and sessions that begin or end by themselves."
+    };
+    group(ui, p, "Notifications", |g| {
+        g.switch(
+            "Tell me when Remu is behind other windows",
+            hint(p, about),
+            &mut draft.notify_in_background,
+        );
+        let blocked = match state.notifications {
+            _ if !draft.notify_in_background => None,
+            Access::NotAsked => Some((
+                format!("{system} has not been asked yet. {way_out}"),
+                "Allow",
+            )),
+            Access::Refused => Some((
+                format!("{system} does not let Remu show notifications. {way_out}"),
+                "Open settings",
+            )),
+            Access::Allowed | Access::Unknown | Access::Unavailable => None,
+        };
+        if let Some((words, label)) = blocked {
+            let name = format!("Allowed by {system}");
+            g.row(&name, Some((words, p.warn)), 130.0, |ui| {
+                if Button::secondary(label)
+                    .name("Allow notifications")
+                    .show(ui, p)
+                    .clicked()
+                {
+                    out.push(Action::AllowNotifications);
+                }
+            });
+        }
+        if draft.notify_in_background {
+            g.switch(
+                "Show what messages say",
+                hint(
+                    p,
+                    "Off, a notification says who wrote and not what, and no names of files.",
+                ),
+                &mut draft.notify_previews,
+            );
+        }
+        g.switch(
+            "Sound for a new message",
+            hint(
+                p,
+                "A short one, and none while the chat is open in front of you.",
+            ),
+            &mut draft.notify_sound,
+        );
+    });
 }
 
 const AUTOSTART: &str = "Start Remu when I sign in to this computer";

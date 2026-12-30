@@ -10,8 +10,8 @@ use crate::screens::{desk_screen, screen_pair};
 use crate::state::{Action, AppState, SessionUi, SidePanel};
 use crate::theme::Face;
 use crate::views::session::{end_session, stage_in, PANEL_WIDTH};
-use crate::views::session_toolbar::display_name;
-use crate::views::{centred, session_panels, session_sound};
+use crate::views::session_displays::display_name;
+use crate::views::{banners, centred, session_panels, session_sound};
 
 /// The height of what stays along the top while a panel takes the room.
 const STRIP: f32 = 64.0;
@@ -24,12 +24,22 @@ pub(super) fn show(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut
         out.push(Action::SetPanel(SidePanel::None));
     }
     let stage = stage_in(window, state, panel);
+    // Under the strip that says who is in, where there is one.
+    let page = if panel && stage.right() >= window.right() {
+        Rect::from_min_max(
+            pos2(stage.left(), stage.top() + STRIP),
+            pos2(stage.right() - PANEL_WIDTH, stage.bottom()),
+        )
+    } else {
+        stage
+    };
+    banners::on_page(ui, state, page, out);
     if !panel {
         whole(ui, state, session, stage, out);
     } else if stage.right() < window.right() {
         whole(ui, state, session, stage, out);
         let side = Rect::from_min_max(pos2(stage.right(), window.top()), window.max);
-        session_panels::show(ui, p, session, side, out);
+        session_panels::show(ui, p, state, session, side, out);
     } else {
         // The other side can open the panel by offering a file, so it must
         // never be what hides who is in or the way to end it.
@@ -46,7 +56,7 @@ pub(super) fn show(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut
             let buttons = button_row(ui, p, panel_buttons(&chat, &files));
             choose_panel(session, &buttons, out);
         });
-        session_panels::show(ui, p, session, side, out);
+        session_panels::show(ui, p, state, session, side, out);
     }
 }
 
@@ -60,11 +70,10 @@ fn yours_first(state: &AppState) -> bool {
     state.saved.pauses_for_local_input() && state.local_input_unseen.is_none()
 }
 
-/// What a desk that is not saved calls itself, said as the claim it is.
-fn claim(session: &SessionUi) -> Option<String> {
-    let claim = session.claims.as_deref().map(str::trim).unwrap_or_default();
-    (session.remote_alias.is_none() && !claim.is_empty())
-        .then(|| format!("It calls itself \u{201c}{claim}\u{201d}. Not in your desks."))
+/// Whether the name on this screen is only what the other desk calls itself,
+/// which has to be said: a caller picks its name to be believed.
+fn named_by_itself(session: &SessionUi) -> bool {
+    session.remote_alias.is_none() && session.remote_name().is_some()
 }
 
 /// Who is in and the way to end it, for a window with no room for that beside
@@ -91,12 +100,13 @@ fn strip(ui: &mut Ui, state: &AppState, session: &SessionUi, rect: Rect, out: &m
             ui.vertical(|ui| {
                 ui.add_space((STRIP - Face::Strong.line() - Face::Small.line()) / 2.0);
                 text_line(ui, Face::Strong, p.text, session.remote_label());
-                let (words, ink) = match claim(session) {
-                    Some(claim) => (claim, p.warn),
-                    None if session.channels_open => {
-                        ("Connected to this desk".to_owned(), p.text_2)
-                    }
-                    None => ("Connecting to this desk".to_owned(), p.text_2),
+                let id = session.remote.grouped();
+                let (words, ink) = if named_by_itself(session) {
+                    (format!("{id}. Named by itself, not in your desks."), p.warn)
+                } else if session.channels_open {
+                    (format!("{id}. Connected to this desk."), p.text_2)
+                } else {
+                    (format!("{id}. Connecting to this desk."), p.text_2)
                 };
                 text_line(ui, Face::Small, ink, words);
             });
@@ -111,7 +121,7 @@ fn panel_labels(session: &SessionUi) -> (String, String) {
     };
     (
         count("Chat", session.unread),
-        count("Files", session.pending_offers()),
+        count("Files", session.files_to_see()),
     )
 }
 
@@ -149,9 +159,14 @@ fn whole(ui: &mut Ui, state: &AppState, session: &SessionUi, area: Rect, out: &m
             format!("{remote} is connecting to this desk")
         };
         text(ui, Face::Title, p.text, title);
-        if let Some(claim) = claim(session) {
+        if session.remote_name().is_some() {
             ui.add_space(2.0);
-            text(ui, Face::Body, p.warn, claim);
+            text(ui, Face::Mono, p.text_2, session.remote.grouped());
+        }
+        if named_by_itself(session) {
+            ui.add_space(2.0);
+            let warning = "That is the name it gives itself. It is not in your desks.";
+            text(ui, Face::Body, p.warn, warning);
         }
         ui.add_space(8.0);
         let blocked = blocked(state);
@@ -242,15 +257,27 @@ mod tests {
     const SIZE: egui::Vec2 = egui::vec2(1100.0, 700.0);
 
     #[test]
-    fn a_stranger_is_called_by_its_number_and_its_own_name_is_a_claim() {
+    fn a_strangers_own_name_stands_with_its_number_and_is_called_a_claim() {
+        let claim = "That is the name it gives itself. It is not in your desks.";
         let state = controlled(|s| s.claims = Some("Reception PC".into()));
         click_in(SIZE, state, session::show, |h| {
-            assert!(h
-                .query_by_label("555 666 777 is connected to this desk")
-                .is_some());
-            assert!(h
-                .query_by_label("It calls itself \u{201c}Reception PC\u{201d}. Not in your desks.")
-                .is_some());
+            for words in [
+                "Reception PC is connected to this desk",
+                "555 666 777",
+                claim,
+            ] {
+                assert!(h.query_by_label(words).is_some(), "{words}");
+            }
+        });
+        let saved = controlled(|s| {
+            s.claims = Some("Reception PC".into());
+            s.remote_alias = Some("Site office".into());
+        });
+        click_in(SIZE, saved, session::show, |h| {
+            let title = "Site office is connected to this desk";
+            assert!(h.query_by_label(title).is_some());
+            assert!(h.query_by_label("555 666 777").is_some());
+            assert!(h.query_by_label(claim).is_none());
         });
     }
 

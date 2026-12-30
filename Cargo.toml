@@ -20,6 +20,7 @@ remu-autostart = { path = "crates/remu-autostart" }
 remu-win32 = { path = "crates/remu-win32" }
 remu-clipboard = { path = "crates/remu-clipboard" }
 remu-audio = { path = "crates/remu-audio" }
+remu-notify = { path = "crates/remu-notify" }
 
 # --- serialization / errors ---
 serde = { version = "1", features = ["derive"] }
@@ -73,6 +74,9 @@ egui-phosphor = { version = "0.13", features = ["fill"] }
 egui_extras = { version = "0.35", features = ["image"] }
 
 # --- utility ---
+# The local clock, which std does not have: reads the system's time zone in
+# safe Rust on every platform, with no C library behind it.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bytes = "1"

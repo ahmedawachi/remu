@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use remu_input::permissions::PermissionState;
+use remu_notify::Access;
 use remu_proto::{
     ClipboardKind, ConnectionRecord, DeskOs, DisplayInfo, HostPermissions, IdStatus, InputBlock,
     InputDevice, InputEvent, PeerId, RejectReason, SessionId, SessionStats, Settings,
@@ -22,10 +23,12 @@ use remu_proto::{
 };
 use uuid::Uuid;
 
+use crate::attention::{Banner, Topic};
 use crate::autostart::Autostart;
 use crate::exchange::Note;
 use crate::hold::Hold;
 use crate::mac_setup::{MacSetup, Permission};
+use crate::notices::Popup;
 use crate::reconnect::Reconnect;
 use crate::runtime::{EndedBy, SessionEnd};
 use crate::sound::SoundUi;
@@ -318,9 +321,14 @@ pub struct IncomingRequest {
 pub struct ChatLine {
     pub mine: bool,
     pub text: String,
-    /// Unix milliseconds.
+    /// When it was sent, or when it arrived here, in Unix milliseconds. Not
+    /// what the other desk's clock says, which may be wrong.
     pub at: u64,
 }
+
+/// Lines of chat kept. A desk that never stops writing must not be able to
+/// fill this one's memory.
+const MAX_CHAT_LINES: usize = 1_000;
 
 /// Where a transfer stands, from this desk's side of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,31 +581,15 @@ fn file_name(path: &std::path::Path) -> String {
 /// The toast a transfer's change of phase deserves, if any.
 ///
 /// `new` is true when the row was not on screen before. Progress never
-/// toasts; a finished transfer, an offer and a failure do, because the files
-/// panel may well be closed when they happen.
+/// toasts. An offer, an arrival and a failure do not either: they are news, and
+/// [`crate::attention`] says those where they will be seen.
 pub fn transfer_toast(row: &TransferRow, new: bool, remote: &str) -> Option<(ToastKind, String)> {
     let name = &row.name;
     match &row.phase {
-        TransferPhase::Offered if !row.outgoing => Some((
-            ToastKind::Info,
-            format!(
-                "{remote} wants to send you {name} ({}). Accept it under Files.",
-                crate::widgets::format_bytes(row.size)
-            ),
-        )),
         // A row that appears already accepted was taken without asking, in a
         // session this desk accepted without asking either.
         TransferPhase::Accepted if new && !row.outgoing => {
             Some((ToastKind::Info, format!("Receiving {name} from {remote}")))
-        }
-        TransferPhase::Saved(path) => {
-            let folder = path
-                .parent()
-                .map_or_else(String::new, |p| p.display().to_string());
-            Some((
-                ToastKind::Ok,
-                format!("Saved {} in {folder}", file_name(path)),
-            ))
         }
         TransferPhase::Sent => Some((ToastKind::Ok, format!("Sent {name}"))),
         TransferPhase::Landed { folder, .. } => {
@@ -607,9 +599,6 @@ pub fn transfer_toast(row: &TransferRow, new: bool, remote: &str) -> Option<(Toa
             ToastKind::Ok,
             format!("{name} from {remote} is on your clipboard, ready to paste"),
         )),
-        TransferPhase::Failed(_) => {
-            Some((ToastKind::Error, format!("{name}: {}", row.status_text())))
-        }
         TransferPhase::Cancelled { by_peer: true } => {
             Some((ToastKind::Info, format!("{remote} cancelled {name}")))
         }
@@ -621,6 +610,10 @@ pub fn transfer_toast(row: &TransferRow, new: bool, remote: &str) -> Option<(Toa
 /// A host older than switching drops the request without a word, and the
 /// picker must not say "Switching…" forever.
 pub const SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the picture of a display just switched to is waited for. The host
+/// answers after it has sent it, so it is here already or about to be.
+pub const PICTURE_LATE: Duration = Duration::from_millis(400);
 
 /// Displays from the host's list that are shown; the rest are dropped. The
 /// list is peer input, and a picker of thousands is no use to anyone.
@@ -649,17 +642,23 @@ pub struct SessionUi {
     pub remote: PeerId,
     /// What this user saved the desk as.
     pub remote_alias: Option<String>,
-    /// What the desk calls itself. A claim, and only ever shown as one.
+    /// What the desk calls itself. A claim: wherever who it is matters, the ID
+    /// is beside it.
     pub claims: Option<String>,
     pub chat: Vec<ChatLine>,
     /// Messages that came in while the chat was closed.
     pub unread: usize,
+    /// Files that arrived or failed while the list of them was closed.
+    pub unseen_files: usize,
     pub chat_draft: String,
     pub transfers: Vec<TransferRow>,
     pub displays: Vec<DisplayInfo>,
     pub active_display: String,
     /// Controller side: a switch waiting for the host's answer.
     pub pending_display: Option<PendingSwitch>,
+    /// Controller side: when the host said it had switched, until the first
+    /// picture after that.
+    pub awaiting_picture: Option<Instant>,
     pub panel: SidePanel,
     pub stats: Option<SessionStats>,
     pub permissions: HostPermissions,
@@ -704,11 +703,13 @@ impl SessionUi {
             claims: None,
             chat: Vec::new(),
             unread: 0,
+            unseen_files: 0,
             chat_draft: String::new(),
             transfers: Vec::new(),
             displays: Vec::new(),
             active_display: String::new(),
             pending_display: None,
+            awaiting_picture: None,
             panel: SidePanel::None,
             stats: None,
             permissions: HostPermissions::default(),
@@ -728,13 +729,24 @@ impl SessionUi {
         }
     }
 
-    /// What to call the peer: the name this user saved, else the ID. Never the
-    /// name it gives itself.
-    pub fn remote_label(&self) -> String {
-        match self.remote_alias.as_deref().map(str::trim) {
-            Some(alias) if !alias.is_empty() => alias.to_owned(),
-            _ => self.remote.grouped(),
+    /// Puts a message on the end of the chat.
+    pub fn say(&mut self, line: ChatLine) {
+        if self.chat.len() >= MAX_CHAT_LINES {
+            self.chat.drain(..self.chat.len() + 1 - MAX_CHAT_LINES);
         }
+        self.chat.push(line);
+    }
+
+    /// What to call the peer: the name this user saved, else the one it gives
+    /// itself, else the ID.
+    pub fn remote_label(&self) -> String {
+        self.remote_name()
+            .map_or_else(|| self.remote.grouped(), str::to_owned)
+    }
+
+    /// The same, or nothing where there is only the ID.
+    pub fn remote_name(&self) -> Option<&str> {
+        present(&self.remote_alias).or_else(|| present(&self.claims))
     }
 
     /// Puts a transfer's latest row on screen, matched by id.
@@ -786,6 +798,10 @@ impl SessionUi {
         let answered = self.pending_display.as_ref().is_some_and(|pending| {
             pending.display_id == active || !displays.iter().any(|d| d.id == pending.display_id)
         });
+        let asked = self.pending_display.as_ref().map(|p| p.display_id.as_str());
+        if asked == Some(active.as_str()) {
+            self.awaiting_picture = Some(Instant::now());
+        }
         if answered {
             self.pending_display = None;
         }
@@ -819,6 +835,27 @@ impl SessionUi {
         None
     }
 
+    /// A picture came: if a switch was waiting for one, this is it.
+    pub fn picture_arrived(&mut self) {
+        self.awaiting_picture = None;
+    }
+
+    /// Stops waiting for a picture that must have come before the answer did,
+    /// which on a still screen is the only one for a while.
+    pub fn expire_awaited_picture(&mut self, now: Instant) {
+        if self
+            .awaiting_picture
+            .is_some_and(|since| since + PICTURE_LATE <= now)
+        {
+            self.awaiting_picture = None;
+        }
+    }
+
+    /// Whether what is on the screen is on its way to being another display.
+    pub fn switching(&self) -> bool {
+        self.pending_display.is_some() || self.awaiting_picture.is_some()
+    }
+
     /// Whether the controller's input should go to the host now.
     pub fn input_reaches_host(&self) -> bool {
         Hold::of(self).is_none()
@@ -846,6 +883,11 @@ impl SessionUi {
         Hold::of(self).map_or("", Hold::sentence)
     }
 
+    /// Files this user has something to do about, or has not seen the end of.
+    pub fn files_to_see(&self) -> usize {
+        self.pending_offers() + self.unseen_files
+    }
+
     /// Offers waiting on this desk's user.
     pub fn pending_offers(&self) -> usize {
         self.transfers
@@ -853,6 +895,11 @@ impl SessionUi {
             .filter(|r| !r.outgoing && r.phase == TransferPhase::Offered)
             .count()
     }
+}
+
+/// A name that has something in it.
+fn present(name: &Option<String>) -> Option<&str> {
+    name.as_deref().map(str::trim).filter(|n| !n.is_empty())
 }
 
 // `egui::TextureHandle` is not `Debug`, and a frame buffer would be noise in a
@@ -918,6 +965,7 @@ impl PermissionsUi {
 #[derive(Clone)]
 pub struct EndedUi {
     pub remote: PeerId,
+    /// What the desk was called while the session was up.
     pub alias: Option<String>,
     pub controller: bool,
     pub by: EndedBy,
@@ -969,10 +1017,7 @@ impl EndedUi {
     }
 
     pub fn remote_label(&self) -> String {
-        match self.alias.as_deref().map(str::trim) {
-            Some(alias) if !alias.is_empty() => alias.to_owned(),
-            _ => self.remote.grouped(),
-        }
+        present(&self.alias).map_or_else(|| self.remote.grouped(), str::to_owned)
     }
 }
 
@@ -994,6 +1039,12 @@ pub struct AppState {
     pub section: Section,
     pub history: Vec<ConnectionRecord>,
     pub toasts: Vec<Toast>,
+    /// What came in and is not on the screen, one for each panel at most.
+    pub banners: Vec<Banner>,
+    /// The same in a small window, where the system shows no notifications.
+    pub popup: Option<Popup>,
+    /// Whether the system shows notifications.
+    pub notifications: Access,
     pub incoming: Option<IncomingRequest>,
     pub session: Option<SessionUi>,
     /// The session that ended last, until the user leaves its screen.
@@ -1002,6 +1053,13 @@ pub struct AppState {
     pub refused: Option<RefusedUi>,
     /// The user has copied the ID since it changed, so they know it.
     pub id_seen: bool,
+    /// The computer's own name, which this desk goes by until its user picks
+    /// another.
+    pub computer_name: Option<String>,
+    /// How far this computer's clock is ahead of UTC, in seconds.
+    pub utc_offset: i32,
+    /// The name being typed on Home, while it is.
+    pub name_draft: Option<String>,
     /// The window fills the screen, whoever asked for that.
     pub fullscreen: bool,
     pub connect_id: String,
@@ -1038,12 +1096,18 @@ impl Default for AppState {
             section: Section::default(),
             history: Vec::new(),
             toasts: Vec::new(),
+            banners: Vec::new(),
+            popup: None,
+            notifications: Access::Unknown,
             incoming: None,
             session: None,
             ended: None,
             calling: None,
             refused: None,
             id_seen: false,
+            computer_name: None,
+            utc_offset: 0,
+            name_draft: None,
             fullscreen: false,
             connect_id: String::new(),
             connect_password: String::new(),
@@ -1093,6 +1157,10 @@ impl AppState {
     pub fn begin_session(&mut self, mut session: SessionUi) {
         self.incoming = None;
         session.remote_alias = self.name_of(session.remote).map(str::to_owned);
+        if session.claims.is_none() {
+            // Until it says so itself, what it said last time.
+            session.claims = self.called(session.remote).map(str::to_owned);
+        }
         session.with_password = session.role_is_controller
             && self
                 .calling
@@ -1151,9 +1219,10 @@ impl AppState {
             ended.reconnect = end.reconnect.clone();
         } else {
             let session = session.unwrap_or_else(|| SessionUi::new(end.remote, end.controller));
+            let alias = session.remote_name().map(str::to_owned);
             self.ended = Some(EndedUi {
                 remote: end.remote,
-                alias: session.remote_alias,
+                alias,
                 controller: end.controller,
                 by: end.by,
                 why: end.why.clone(),
@@ -1173,12 +1242,27 @@ impl AppState {
 
     /// What this user calls a desk, if they named it.
     pub fn name_of(&self, id: PeerId) -> Option<&str> {
-        self.history
-            .iter()
-            .find(|r| r.peer_id == id)
-            .and_then(|r| r.alias.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
+        self.known(id).and_then(|r| present(&r.alias))
+    }
+
+    /// What a desk goes by here: the name this user gave it, else the one it
+    /// gave itself when last connected to.
+    pub fn called(&self, id: PeerId) -> Option<&str> {
+        self.name_of(id)
+            .or_else(|| self.known(id).and_then(|r| present(&r.announced_name)))
+    }
+
+    fn known(&self, id: PeerId) -> Option<&ConnectionRecord> {
+        self.history.iter().find(|r| r.peer_id == id)
+    }
+
+    /// What this desk is called: what its user chose, else what the computer
+    /// is.
+    pub fn my_name(&self) -> Option<&str> {
+        match self.saved.alias.trim() {
+            "" => self.computer_name.as_deref(),
+            chosen => Some(chosen),
+        }
     }
 
     /// Whether Settings holds something that has not been saved.
@@ -1226,6 +1310,7 @@ impl AppState {
             Edit::NewContactId(value) => self.new_contact_id = value,
             Edit::NewContactAlias(value) => self.new_contact_alias = value,
             Edit::DeskFilter(value) => self.desk_filter = value,
+            Edit::MyName(value) => self.name_draft = Some(value),
             Edit::ChatDraft(value) => {
                 if let Some(session) = self.session.as_mut() {
                     session.chat_draft = value;
@@ -1247,6 +1332,7 @@ pub enum Edit {
     NewContactId(String),
     NewContactAlias(String),
     DeskFilter(String),
+    MyName(String),
     ChatDraft(String),
     Settings(Box<Settings>),
 }
@@ -1294,6 +1380,9 @@ pub enum Action {
     /// Choose the folder received files are saved to.
     ChooseDownloadDir,
     SwitchDisplay(String),
+    /// Whether the pointer at the edge of the picture moves to the display
+    /// past it. Kept at once, not with the Settings page.
+    FollowDisplays(bool),
     ToggleRecording,
     ToggleFullscreen,
     SetPanel(SidePanel),
@@ -1314,8 +1403,19 @@ pub enum Action {
     SetFavorite(PeerId, bool),
     ConnectTo(PeerId),
     CopyMyId,
+    /// Name this desk, on Home.
+    EditMyName,
+    SaveMyName,
+    KeepMyName,
     CopyId(PeerId),
     DismissToast(u64),
+    /// Take the notice about this panel off the picture.
+    DismissBanner(SidePanel),
+    /// Bring Remu forward, at what a notice is about.
+    OpenNotice(Topic),
+    DismissPopup,
+    /// Let the system show notifications: its question, or its settings.
+    AllowNotifications,
     /// The pointer is on a toast: somebody is reading it.
     HoldToast(u64),
     /// Ask macOS for a permission, which adds Remu to its list, and open the
@@ -1512,19 +1612,25 @@ mod tests {
     }
 
     #[test]
-    fn a_name_the_other_desk_gives_itself_never_stands_in_for_a_saved_one() {
+    fn a_name_the_other_desk_gives_itself_is_never_taken_for_a_saved_one() {
         let mut state = AppState::default();
         let mut session = SessionUi::new(peer(DESK), false);
         session.claims = Some("Your bank".into());
         state.begin_session(session);
         let session = state.session.as_ref().unwrap();
-        assert_eq!(session.remote_label(), "222 222 222");
+        assert_eq!(session.remote_label(), "Your bank");
+        assert_eq!(
+            session.remote_alias, None,
+            "so the screen can say whose it is"
+        );
+        assert_eq!(state.name_of(peer(DESK)), None);
 
         state.history = vec![ConnectionRecord {
             peer_id: peer(DESK),
             alias: Some("Site office".into()),
             last_connected_at: 0,
             favorite: false,
+            announced_name: None,
         }];
         let mut session = SessionUi::new(peer(DESK), false);
         session.claims = Some("Your bank".into());
@@ -1779,30 +1885,28 @@ mod tests {
     }
 
     #[test]
-    fn an_incoming_offer_toasts_who_is_sending_what_and_its_progress_does_not() {
-        let offer = transfer(1, "budget.xlsx", false, TransferPhase::Offered);
-        let (kind, text) = transfer_toast(&offer, true, "Reception PC").expect("an offer toasts");
-        assert_eq!(kind, ToastKind::Info);
-        assert!(text.contains("Reception PC"), "{text}");
-        assert!(text.contains("budget.xlsx"), "{text}");
-        assert!(
-            text.contains(&crate::widgets::format_bytes(1_000)),
-            "{text}"
-        );
-
-        let moving = transfer(1, "budget.xlsx", false, TransferPhase::Active);
-        assert_eq!(transfer_toast(&moving, false, "Reception PC"), None);
-
-        let failed = transfer(
-            1,
-            "budget.xlsx",
-            true,
-            TransferPhase::Failed(TransferFailure::Local("No space left on device".into())),
-        );
-        let (kind, text) =
-            transfer_toast(&failed, false, "Reception PC").expect("a failure toasts");
-        assert_eq!(kind, ToastKind::Error);
-        assert!(text.contains("No space left on device"), "{text}");
+    fn a_file_toasts_when_it_is_sent_or_stopped_and_what_is_news_is_not_said_twice() {
+        let toast = |phase, outgoing| {
+            transfer_toast(
+                &transfer(1, "budget.xlsx", outgoing, phase),
+                false,
+                "Reception PC",
+            )
+        };
+        let (kind, text) = toast(TransferPhase::Sent, true).expect("the end of our own doing");
+        assert_eq!((kind, text.as_str()), (ToastKind::Ok, "Sent budget.xlsx"));
+        let stopped = toast(TransferPhase::Cancelled { by_peer: true }, false);
+        assert!(stopped.unwrap().1.contains("Reception PC"));
+        for phase in [
+            TransferPhase::Offered,
+            TransferPhase::Saved(PathBuf::from("/tmp/budget.xlsx")),
+            TransferPhase::Failed(TransferFailure::Local("No space left".into())),
+        ] {
+            let row = transfer(1, "budget.xlsx", false, phase.clone());
+            assert_eq!(toast(phase, false), None);
+            assert!(crate::attention::News::of_transfer(&row).is_some());
+        }
+        assert_eq!(toast(TransferPhase::Active, false), None);
     }
 
     #[test]
@@ -1843,6 +1947,7 @@ mod tests {
             primary: n == 1,
             accepts_input,
             input_block: None,
+            bounds: None,
         }
     }
 
@@ -1941,6 +2046,11 @@ mod tests {
         });
         assert!(!session.input_reaches_host(), "mid-switch");
 
+        session.apply_display_list(vec![screen(1, true), screen(2, true)], "display:2".into());
+        assert!(!session.input_reaches_host(), "the old picture is still up");
+        session.picture_arrived();
+        assert!(session.input_reaches_host());
+
         session.apply_display_list(vec![screen(1, true), screen(2, false)], "display:2".into());
         assert!(!session.input_reaches_host(), "a view-only display");
 
@@ -1983,6 +2093,28 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_came_before_the_answer_is_not_waited_for_long() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        session.pending_display = Some(PendingSwitch {
+            display_id: "display:2".into(),
+            since: Instant::now(),
+        });
+        session.apply_display_list(vec![screen(1, true), screen(2, true)], "display:2".into());
+        assert!(session.switching());
+        session.expire_awaited_picture(Instant::now());
+        assert!(session.switching());
+        session.expire_awaited_picture(Instant::now() + PICTURE_LATE);
+        assert!(session.input_reaches_host());
+    }
+
+    #[test]
+    fn a_list_nobody_asked_for_waits_for_nothing() {
+        let mut session = SessionUi::new(peer(123_456_789), true);
+        session.apply_display_list(vec![screen(1, true)], "display:1".into());
+        assert!(!session.switching());
+    }
+
+    #[test]
     fn a_saved_row_names_the_file_it_was_saved_as_not_the_one_offered() {
         let row = transfer(
             1,
@@ -2003,8 +2135,57 @@ mod tests {
             "123 456 789",
             "a blank alias must not leave the label empty"
         );
+        session.claims = Some("RECEPTION-7".into());
+        assert_eq!(session.remote_label(), "RECEPTION-7");
         session.remote_alias = Some("Reception".into());
-        assert_eq!(session.remote_label(), "Reception");
+        assert_eq!(
+            session.remote_label(),
+            "Reception",
+            "saved here, so it wins"
+        );
+    }
+
+    #[test]
+    fn a_chat_that_never_stops_keeps_its_newest_lines() {
+        let mut session = SessionUi::new(peer(DESK), true);
+        for n in 0..2_500u64 {
+            session.say(ChatLine {
+                mine: false,
+                text: n.to_string(),
+                at: n,
+            });
+        }
+        assert_eq!(session.chat.len(), MAX_CHAT_LINES);
+        assert_eq!(session.chat.last().unwrap().text, "2499");
+        assert_eq!(session.chat[0].text, "1500");
+    }
+
+    #[test]
+    fn a_desk_goes_by_the_computers_name_until_its_user_picks_one() {
+        let mut state = AppState::default();
+        assert_eq!(state.my_name(), None);
+        state.computer_name = Some("WIN-7F3K".into());
+        assert_eq!(state.my_name(), Some("WIN-7F3K"));
+        state.saved.alias = " IT-1.OFFICE ".into();
+        assert_eq!(state.my_name(), Some("IT-1.OFFICE"));
+    }
+
+    #[test]
+    fn a_session_starts_with_the_name_the_desk_had_last_time() {
+        let mut state = AppState {
+            history: vec![ConnectionRecord {
+                peer_id: peer(DESK),
+                alias: None,
+                last_connected_at: 1,
+                favorite: false,
+                announced_name: Some("IT-1.OFFICE".into()),
+            }],
+            ..AppState::default()
+        };
+        state.begin_session(SessionUi::new(peer(DESK), true));
+        let session = state.session.as_ref().unwrap();
+        assert_eq!(session.remote_label(), "IT-1.OFFICE");
+        assert_eq!(session.remote_alias, None, "it was never saved");
     }
 
     #[test]

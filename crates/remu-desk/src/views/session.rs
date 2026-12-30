@@ -22,7 +22,9 @@ use crate::stage_view::{self, ViewMode};
 use crate::state::{Action, AppState, SessionUi, SidePanel};
 use crate::theme::{self, ease, motion, Face, Palette};
 use crate::views::session_toolbar::Reveal;
-use crate::views::{appeared, centred, ended, session_panels, session_toolbar, sharing};
+use crate::views::{
+    appeared, banners, centred, ended, session_displays, session_panels, session_toolbar, sharing,
+};
 use crate::widgets;
 
 pub const PANEL_WIDTH: f32 = 340.0;
@@ -103,9 +105,15 @@ fn controlling(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut Vec
     ui.painter().rect_filled(window, 0.0, p.stage);
 
     let mut reveal = Reveal::load(&ctx, session);
-    if session_toolbar::summoned(&ctx) {
+    if session_toolbar::summoned_by(&ctx, Key::M) {
         reveal.grab = true;
     }
+    if session_toolbar::summoned_by(&ctx, Key::F) {
+        // Whatever is held was held for the shortcut, not for the other desk.
+        out.push(Action::RemoteInput(InputEvent::ReleaseAll));
+        out.push(Action::ToggleFullscreen);
+    }
+    session_displays::on_shortcut(&ctx, session, out);
     let menu = egui::Popup::is_any_open(&ctx);
     let on_stage = ctx.memory(|m| m.has_focus(Id::new(STAGE)));
     let local =
@@ -125,13 +133,24 @@ fn controlling(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut Vec
     if panel {
         if window.width() >= DOCKS {
             let side = Rect::from_min_max(pos2(stage_rect.right(), window.top()), window.max);
-            session_panels::show(ui, &p, session, side, out);
+            session_panels::show(ui, &p, state, session, side, out);
         } else {
-            session_panels::float(&ctx, &p, session, window, out);
+            session_panels::float(&ctx, &p, state, session, window, out);
         }
     }
     let within = Rect::from_min_max(pos2(stage_rect.left(), window.top()), stage_rect.max);
     session_toolbar::show(ui, state, session, window, within, &mut reveal, out);
+    let floats = panel && window.width() < DOCKS;
+    let area = if floats {
+        // Beside the panel rather than over it.
+        Rect::from_min_max(
+            window.min,
+            pos2(window.right() - PANEL_WIDTH, window.bottom()),
+        )
+    } else {
+        within
+    };
+    banners::show(&ctx, &p, state, area, reveal.clear_of(area), out);
     reveal.panel_focused =
         panel && !reveal.focused && ctx.memory(|m| m.focused().is_some_and(|id| id != stage_id));
     reveal.store(&ctx, session);
@@ -175,6 +194,10 @@ fn stage(
         _ => egui::CursorIcon::Default,
     };
     let response = response.on_hover_cursor(cursor);
+    session_displays::switching(ui, &Palette::DARK, session, rect, picture);
+    if state.saved.follow_displays && session.frame.is_some() {
+        session_displays::follow(ui, session, picture, &response, out);
+    }
     forward_input(
         ui, state, session, rect, picture, panned, &response, grabbed, out,
     );
@@ -195,8 +218,8 @@ fn starting(
     let there = !appeared(ui.ctx(), id);
     let gap = 0.4 * (1.0 - ease(ui.ctx(), id.with("gap"), there, motion::SCREEN));
     centred(ui, id.with("height"), stage, 520.0, |ui| {
-        let saved = session.remote_alias.as_deref().unwrap_or_default();
-        screen_pair(ui, &p, p.stage, Some(session.remote), saved, gap);
+        let name = session.remote_name().unwrap_or_default();
+        screen_pair(ui, &p, p.stage, Some(session.remote), name, gap);
         ui.add_space(24.0);
         let remote = session.remote_label();
         text(ui, Face::Title, p.text, format!("Connecting to {remote}"));
@@ -461,10 +484,9 @@ mod tests {
     use super::*;
     use crate::state::{TransferPhase, TransferRow};
     use crate::views::session_toolbar::set_view_only;
-    use crate::views::test_support::{click_in, files_session, peer, populated};
+    use crate::views::test_support::{click_in, files_session, peer, populated, with_displays};
     use egui::Pos2;
     use egui_kittest::kittest::Queryable;
-    use remu_proto::DisplayInfo;
     use std::path::PathBuf;
     use uuid::Uuid;
 
@@ -844,6 +866,48 @@ mod tests {
     }
 
     #[test]
+    fn pushing_against_an_edge_shows_what_stands_there_only_for_who_asked_for_it() {
+        let bounds = |x| {
+            Some(remu_proto::DisplayBounds {
+                x,
+                y: 0,
+                width: 1500,
+                height: 1000,
+            })
+        };
+        for (follows, side, wanted) in [
+            (true, 898.0, Some("display:2")),
+            (true, 1.0, None),
+            (false, 898.0, None),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = large_picture(&ctx, false);
+            state.saved.follow_displays = follows;
+            state.fullscreen = true;
+            let session = state.session.as_mut().unwrap();
+            session.view_mode = ViewMode::Fit;
+            let list = with_displays().displays;
+            session.apply_display_list(list[..2].to_vec(), "display:1".into());
+            session.displays[0].bounds = bounds(0);
+            session.displays[1].bounds = bounds(1500);
+            run_frame(&ctx, &state, Vec::new());
+            let at = egui::Event::PointerMoved(pos2(side, 300.0));
+            let mut out = run_frame(&ctx, &state, vec![at]);
+            for _ in 0..60 {
+                out.extend(run_frame(&ctx, &state, Vec::new()));
+            }
+            let asked: Vec<_> = out
+                .iter()
+                .filter_map(|a| match a {
+                    Action::SwitchDisplay(id) => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(asked, Vec::from_iter(wanted), "{follows} at {side}");
+        }
+    }
+
+    #[test]
     fn fullscreen_fills_the_window_and_maps_the_pointer_to_it() {
         let ctx = egui::Context::default();
         let mut state = large_picture(&ctx, false);
@@ -1115,7 +1179,7 @@ mod tests {
 
     #[test]
     fn a_pending_offer_is_counted_on_the_files_button_of_both_desks() {
-        for (controller, label) in [(true, "Files, 1 waiting"), (false, "Files (1)")] {
+        for (controller, label) in [(true, "Files, 1 to look at"), (false, "Files (1)")] {
             let mut state = one_row_state(TransferPhase::Offered, false);
             if let Some(session) = state.session.as_mut() {
                 session.role_is_controller = controller;
@@ -1197,6 +1261,84 @@ mod tests {
     }
 
     #[test]
+    fn a_shortcut_held_down_is_pressed_once_and_writes_nothing_there() {
+        let state = AppState {
+            session: Some(with_displays()),
+            ..AppState::default()
+        };
+        let ctx = egui::Context::default();
+        run_frame(&ctx, &state, Vec::new());
+        let modifiers = Modifiers {
+            alt: true,
+            shift: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            command: true,
+        };
+        let down = |k| {
+            vec![
+                egui::Event::Key {
+                    key: k,
+                    physical_key: Some(k),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::Text("\u{143}".into()),
+            ]
+        };
+        for (k, does) in [
+            (Key::F, Action::ToggleFullscreen),
+            (Key::N, Action::SwitchDisplay("display:2".into())),
+        ] {
+            let first = run_frame(&ctx, &state, down(k));
+            assert_eq!(first.iter().filter(|a| **a == does).count(), 1, "{first:?}");
+            assert!(
+                inputs(&first).iter().all(|e| **e == InputEvent::ReleaseAll),
+                "{first:?}"
+            );
+            let held = run_frame(&ctx, &state, down(k));
+            assert!(!held.contains(&does), "{held:?}");
+            assert!(inputs(&held).is_empty(), "{held:?}");
+        }
+    }
+
+    #[test]
+    fn with_one_display_the_next_one_is_a_key_like_any_other() {
+        let state = controller_state();
+        let ctx = egui::Context::default();
+        run_frame(&ctx, &state, Vec::new());
+        run_frame(&ctx, &state, Vec::new());
+        let modifiers = Modifiers {
+            alt: true,
+            shift: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            command: true,
+        };
+        let pressed = egui::Event::Key {
+            key: Key::N,
+            physical_key: Some(Key::N),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let out = run_frame(&ctx, &state, vec![pressed]);
+        // After the modifiers it was pressed with.
+        let sent = inputs(&out);
+        assert!(
+            matches!(
+                sent.last(),
+                Some(InputEvent::KeyDown {
+                    code: remu_proto::KeyCode::N,
+                    ..
+                })
+            ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn escape_closes_the_chat_and_is_not_sent() {
         let mut state = controller_state();
         if let Some(session) = state.session.as_mut() {
@@ -1208,44 +1350,6 @@ mod tests {
         run_frame(&ctx, &state, Vec::new());
         let out = run_frame(&ctx, &state, vec![key(Key::Escape, true)]);
         assert_eq!(out, [Action::SetPanel(SidePanel::None)]);
-    }
-
-    fn with_displays() -> SessionUi {
-        let mut session = SessionUi::new(peer(987_654_321), true);
-        session.channels_open = true;
-        session.apply_display_list(
-            vec![
-                DisplayInfo {
-                    id: "display:1".into(),
-                    name: "Built-in Retina".into(),
-                    width: 3024,
-                    height: 1964,
-                    primary: true,
-                    accepts_input: true,
-                    input_block: None,
-                },
-                DisplayInfo {
-                    id: "display:2".into(),
-                    name: "DELL U2720Q".into(),
-                    width: 3840,
-                    height: 2160,
-                    primary: false,
-                    accepts_input: false,
-                    input_block: None,
-                },
-                DisplayInfo {
-                    id: "display:3".into(),
-                    name: "LG UltraFine 5K".into(),
-                    width: 5120,
-                    height: 2880,
-                    primary: false,
-                    accepts_input: true,
-                    input_block: None,
-                },
-            ],
-            "display:1".into(),
-        );
-        session
     }
 
     #[test]

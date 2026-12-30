@@ -297,7 +297,24 @@ impl Store {
             alias: existing.as_ref().and_then(|r| r.alias.clone()),
             favorite: existing.as_ref().is_some_and(|r| r.favorite),
             last_connected_at: now_ms,
+            announced_name: existing.and_then(|r| r.announced_name),
         })
+    }
+
+    /// Keeps what a known desk calls itself, for the lists that have no better
+    /// name for it.
+    pub fn remember_announced_name(
+        &mut self,
+        peer_id: PeerId,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        match self.history.iter_mut().find(|r| r.peer_id == peer_id) {
+            Some(rec) if rec.announced_name.as_deref() != Some(name) => {
+                rec.announced_name = Some(name.to_owned());
+                self.save_history()
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn remove_contact(&mut self, peer_id: PeerId) -> Result<(), StoreError> {
@@ -764,6 +781,7 @@ mod tests {
                 alias: Some("Reception".into()),
                 favorite: true,
                 last_connected_at: 0,
+                announced_name: Some("RECEPTION-7".into()),
             })
             .unwrap();
 
@@ -773,6 +791,7 @@ mod tests {
 
         let rec = store.contact(peer(123_456_789)).unwrap();
         assert_eq!(rec.alias.as_deref(), Some("Reception"));
+        assert_eq!(rec.announced_name.as_deref(), Some("RECEPTION-7"));
         assert!(rec.favorite);
         assert_eq!(rec.last_connected_at, 1_700_000_000_000);
         assert_eq!(

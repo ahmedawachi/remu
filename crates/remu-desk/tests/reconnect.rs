@@ -144,6 +144,7 @@ impl Host {
                 os: DeskOs::Linux,
                 unattended,
                 clipboard_offers: false,
+                name: Some("Reception\u{202E}\n PC".to_owned()),
             })
             .await
             .expect("the channel is open");
@@ -259,6 +260,41 @@ fn an_unattended_desk_that_vanishes_is_called_back_with_the_same_password() {
     wait_for(&engine, "the session to be back", |u| {
         matches!(u, Update::ChannelsOpen).then_some(())
     });
+}
+
+#[test]
+#[ignore = "binds real sockets and runs ICE; needs a usable network interface; run with --ignored"]
+fn each_desk_hears_what_the_other_is_called() {
+    let (tokio, engine, _host, mut session) = connected(Some(true));
+    // `connected` returns at the host's system, and the name goes before it.
+    let said = tokio.block_on(async {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let event = session.events.recv().await.expect("a session event");
+                if let SessionEvent::Control(ControlMessage::DeskInfo { name, .. }) = event {
+                    break name;
+                }
+            }
+        })
+        .await
+        .expect("the controller says what it is")
+    });
+    assert_eq!(said.as_deref(), Some("controller"));
+
+    tokio.block_on(async {
+        let info = ControlMessage::DeskInfo {
+            os: DeskOs::Linux,
+            unattended: true,
+            clipboard_offers: true,
+            name: Some("Front desk".to_owned()),
+        };
+        session.peer.send_control(&info).await.expect("a channel");
+    });
+    let name = wait_for(&engine, "the new name", |u| match u {
+        Update::RemoteName(name) => Some(name),
+        _ => None,
+    });
+    assert_eq!(name, "Front desk");
 }
 
 #[test]

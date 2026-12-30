@@ -151,6 +151,19 @@ pub struct Settings {
     /// launch. On by default, so a file from before the field reads as on;
     /// "Not now" on the setup card turns it off for good.
     pub mac_setup_auto_open: bool,
+    /// Whether something that happens while Remu is behind other windows is
+    /// announced by the system.
+    pub notify_in_background: bool,
+    /// Whether such a notification may say what a message says. It can be on
+    /// a locked screen, or in front of an audience.
+    pub notify_previews: bool,
+    /// Whether a new chat message makes a sound.
+    pub notify_sound: bool,
+    /// macOS has been asked, once, to let Remu show notifications.
+    pub notifications_asked: bool,
+    /// Whether pushing the pointer against the edge of the remote screen
+    /// moves to the display that stands there.
+    pub follow_displays: bool,
 }
 
 impl Default for Settings {
@@ -179,6 +192,11 @@ impl Default for Settings {
             desk_ids: BTreeMap::new(),
             password_desks: Vec::new(),
             mac_setup_auto_open: true,
+            notify_in_background: true,
+            notify_previews: true,
+            notify_sound: true,
+            notifications_asked: false,
+            follow_displays: false,
         }
     }
 }
@@ -289,6 +307,10 @@ pub struct ConnectionRecord {
     pub last_connected_at: u64,
     #[serde(default)]
     pub favorite: bool,
+    /// What the desk called itself when last connected to. Shown only where
+    /// this user gave it no name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_name: Option<String>,
 }
 
 impl ConnectionRecord {
@@ -522,6 +544,7 @@ mod tests {
             alias: Some("Reception".into()),
             last_connected_at: 0,
             favorite: true,
+            announced_name: None,
         };
         assert!(saved.never_connected());
         let json = serde_json::to_string(&saved).unwrap();
