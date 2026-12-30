@@ -26,7 +26,7 @@ wsl -l -v
 (Get-Content probe/client.sh -Raw) -replace "`r", '' | Set-Content C:\probe\client.sh -NoNewline
 wsl -d Ubuntu-24.04 -u root -- bash -c 'export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq xvfb freerdp3-x11 x11-xserver-utils >/dev/null; which xfreerdp3 Xvfb xrandr'
 $env:PW = $pw; $env:WSLENV = 'PW'
-Start-Process wsl -ArgumentList '-d', 'Ubuntu-24.04', '-u', 'root', '--', 'bash', '/mnt/c/probe/client.sh' -RedirectStandardOutput C:\probe\out\client.txt -RedirectStandardError C:\probe\out\client-err.txt -NoNewWindow
+Start-Process cmd.exe -ArgumentList '/c', 'wsl -d Ubuntu-24.04 -u root -- bash /mnt/c/probe/client.sh > C:\probe\out\client.txt 2> C:\probe\out\client-err.txt' -WindowStyle Hidden
 $up = $false
 foreach ($n in 1..40) { Start-Sleep 3; $q = quser 2>&1 | Out-String; if ($q -match 'tester.*Active') { $up = $true; break } }
 $q

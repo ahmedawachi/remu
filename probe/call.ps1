@@ -1,3 +1,4 @@
+quser
 $pw = [guid]::NewGuid().ToString('N'); Write-Host "::add-mask::$pw"
 Set-Content C:\probe\password.txt $pw -NoNewline
 Copy-Item probe\form.ps1, probe\call-inside.ps1 C:\probe\
