@@ -24,7 +24,10 @@ $one = @('--nocapture', '--test-threads=1')
 run 'pointer corners' 'lib-remu_desk' (@('displays', '--ignored') + $one)
 run 'capture' 'lib-remu_capture' (@('--ignored') + $one)
 run 'two monitors, a real session' 'test-probe_two' $one
-run 'notification' 'lib-remu_notify' (@('hardware_shows', '--ignored') + $one)
+$n = Start-Process C:\probe\lib-remu_notify.exe -ArgumentList 'hardware_shows', '--ignored', '--nocapture' -PassThru -WindowStyle Hidden
+Start-Sleep 5
+shoot 'notification'
+$n.WaitForExit()
 run 'chime' 'lib-remu_notify' (@('hardware_plays', '--ignored') + $one)
 
 # A second of A4, over and over.
