@@ -1,0 +1,25 @@
+name: probe
+on: { push: { branches: ['probe/**'] } }
+permissions: { contents: read }
+jobs:
+  two:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the tests
+        shell: pwsh
+        run: |
+          mkdir C:\probe | Out-Null
+          cargo test --no-run -p remu-desk -p remu-capture -p remu-audio -p remu-notify -p remu-input -p remu-clipboard --message-format=json |
+            ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } |
+            Where-Object { $_.executable -and -not ($_.target.kind[0] -eq 'bin' -and $_.profile.test) } |
+            ForEach-Object { Copy-Item $_.executable "C:\probe\$($_.target.kind[0])-$($_.target.name).exe"; "$($_.target.kind[0]) $($_.target.name)" }
+          dir C:\probe
+      - name: Two monitors
+        shell: pwsh
+        run: ./probe/two.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: probe, path: 'C:\probe\out' }
