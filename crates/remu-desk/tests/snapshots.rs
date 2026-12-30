@@ -19,7 +19,7 @@
 //! available rather than failing a CI box that has no display.
 
 use egui_kittest::{Harness, SnapshotResults};
-use remu_desk::attention::{Banner, Topic};
+use remu_desk::attention::{Attention, Banner, Effect, News, Scene, Topic, Wishes};
 use remu_desk::autostart::Autostart;
 use remu_desk::mac_setup::AppLocation;
 use remu_desk::notices::Popup;
@@ -1025,6 +1025,49 @@ fn being_controlled_with_news() {
         };
         state
     });
+}
+
+/// News from a desk this user has not saved: the number, and the name it gives
+/// itself as only that.
+#[test]
+fn being_controlled_with_news_from_a_stranger() {
+    let mut state = with_session(being_controlled(), |s| {
+        s.remote_alias = None;
+        s.claims = Some("Reception PC".to_owned());
+        s.unread = 1;
+        s.transfers = files().split_off(4);
+    });
+    let who = state
+        .session
+        .as_ref()
+        .map(SessionUi::who)
+        .expect("a session");
+    let news = [
+        News::Message {
+            text: "Can you accept the file I am sending?".to_owned(),
+        },
+        News::Offered {
+            id: uuid::Uuid::from_u128(5),
+            name: "invoice-0419.pdf".to_owned(),
+            size: 91_239,
+        },
+    ];
+    let scene = Scene {
+        in_front: true,
+        panel: SidePanel::None,
+    };
+    let wishes = Wishes::from(&state.saved);
+    for news in &news {
+        let effects =
+            Attention::default().consider(news, &who, scene, wishes, None, Instant::now());
+        state
+            .banners
+            .extend(effects.into_iter().filter_map(|e| match e {
+                Effect::Banner(banner) => Some(banner),
+                _ => None,
+            }));
+    }
+    shoot("sharing_news_stranger", state);
 }
 
 /// The small window for a system that shows no notifications.

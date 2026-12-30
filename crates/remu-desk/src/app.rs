@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::attention::{News, Topic};
+use crate::attention::{News, Topic, Who};
 use crate::autostart;
 use crate::clock;
 use crate::device_name;
@@ -255,12 +255,11 @@ impl DeskApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     let claims = alias.as_deref().and_then(claimed_name);
-                    let news = News::Asked {
-                        by: from,
-                        saved: self.state.name_of(from).map(str::to_owned),
+                    let who = Who {
                         claims: claims.clone(),
+                        ..self.state.who(from)
                     };
-                    self.happened(ctx, &news);
+                    self.happened_with(ctx, &News::Asked, &who);
                     self.state.incoming = Some(crate::state::IncomingRequest {
                         from,
                         from_alias: claims,
@@ -413,7 +412,7 @@ impl DeskApp {
                     let controlling = session.role_is_controller;
                     let remote = session.remote_label();
                     let text = transfer_toast(&row, new, &remote);
-                    match News::of_transfer(&row, &remote) {
+                    match News::of_transfer(&row, &session.who()) {
                         // Whoever controls copied it there a moment ago, and
                         // may have gone to where they want it. The person at
                         // the other end of a paste asked for nothing.
@@ -568,17 +567,14 @@ impl DeskApp {
         ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
     }
 
-    /// Says what happened, wherever it will be seen.
+    /// Says what happened in the session, wherever it will be seen.
     fn happened(&mut self, ctx: &egui::Context, news: &News) {
-        let who = self
-            .state
-            .session
-            .as_ref()
-            .map_or_else(String::new, SessionUi::remote_label);
-        self.happened_with(ctx, news, &who);
+        if let Some(who) = self.state.session.as_ref().map(SessionUi::who) {
+            self.happened_with(ctx, news, &who);
+        }
     }
 
-    fn happened_with(&mut self, ctx: &egui::Context, news: &News, who: &str) {
+    fn happened_with(&mut self, ctx: &egui::Context, news: &News, who: &Who) {
         let in_front = Self::in_front(ctx);
         let wave = self
             .notices
@@ -610,11 +606,8 @@ impl DeskApp {
             return;
         }
         let who = match self.state.session.as_ref() {
-            Some(session) => session.remote_label(),
-            None => self
-                .state
-                .called(end.remote)
-                .map_or_else(|| end.remote.grouped(), str::to_owned),
+            Some(session) => session.who(),
+            None => self.state.who(end.remote),
         };
         let why = match (end.by, end.why.trim()) {
             (EndedBy::Them, "") => "They ended it.",

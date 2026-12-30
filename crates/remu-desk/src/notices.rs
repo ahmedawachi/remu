@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Receiver;
 use remu_notify::{Access, App, Event, Note, Notifier};
 
-use crate::attention::{Attention, Effect, News, Scene, Topic, Wishes, BANNER};
+use crate::attention::{Attention, Effect, News, Scene, Topic, Who, Wishes, BANNER};
 use crate::state::{AppState, SidePanel};
 
 /// How long the small window stays.
@@ -78,7 +78,7 @@ impl Notices {
         &mut self,
         state: &mut AppState,
         news: &News,
-        who: &str,
+        who: &Who,
         in_front: bool,
         now: Instant,
     ) -> Option<Wave> {
@@ -331,7 +331,7 @@ mod tests {
         fn message(&mut self, text: &str, in_front: bool) -> Option<Wave> {
             let news = News::Message { text: text.into() };
             self.notices
-                .happened(&mut self.state, &news, "Ana", in_front, self.now)
+                .happened(&mut self.state, &news, &ana(), in_front, self.now)
         }
 
         fn poll(&mut self, in_front: bool, after: Duration) -> Option<Topic> {
@@ -341,6 +341,14 @@ mod tests {
     }
 
     const NO_TIME: Duration = Duration::ZERO;
+
+    fn ana() -> Who {
+        Who {
+            id: PeerId::new(987_654_321).unwrap(),
+            saved: Some("Ana".into()),
+            claims: None,
+        }
+    }
 
     #[test]
     fn the_notice_over_the_picture_waits_for_somebody_to_see_it() {
@@ -428,15 +436,10 @@ mod tests {
             needs_password: false,
             hears_sound: false,
         });
-        let news = News::Asked {
-            by,
-            saved: None,
-            claims: None,
-        };
         let now = desk.now;
         let wave = desk
             .notices
-            .happened(&mut desk.state, &news, "", false, now);
+            .happened(&mut desk.state, &News::Asked, &ana(), false, now);
         assert_eq!(wave, Some(Wave { urgent: true }));
         desk.poll(false, POPUP * 3);
         assert!(desk.state.popup.is_some());

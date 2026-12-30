@@ -23,7 +23,7 @@ use remu_proto::{
 };
 use uuid::Uuid;
 
-use crate::attention::{Banner, Topic};
+use crate::attention::{Banner, Topic, Who};
 use crate::autostart::Autostart;
 use crate::exchange::Note;
 use crate::hold::Hold;
@@ -752,6 +752,15 @@ impl SessionUi {
         present(&self.remote_alias).or_else(|| present(&self.claims))
     }
 
+    /// The same for a notice, which has to tell the two names apart.
+    pub fn who(&self) -> Who {
+        Who {
+            id: self.remote,
+            saved: present(&self.remote_alias).map(str::to_owned),
+            claims: present(&self.claims).map(str::to_owned),
+        }
+    }
+
     /// Puts a transfer's latest row on screen, matched by id.
     ///
     /// Returns `Some(true)` for a row not seen before, `Some(false)` when an
@@ -1256,6 +1265,16 @@ impl AppState {
     pub fn called(&self, id: PeerId) -> Option<&str> {
         self.name_of(id)
             .or_else(|| self.known(id).and_then(|r| present(&r.announced_name)))
+    }
+
+    /// The same for a notice, which has to tell the two names apart.
+    pub fn who(&self, id: PeerId) -> Who {
+        let announced = self.known(id).and_then(|r| present(&r.announced_name));
+        Who {
+            id,
+            saved: self.name_of(id).map(str::to_owned),
+            claims: announced.map(str::to_owned),
+        }
     }
 
     fn known(&self, id: PeerId) -> Option<&ConnectionRecord> {
@@ -1919,6 +1938,7 @@ mod tests {
 
     #[test]
     fn a_file_toasts_when_it_is_sent_or_stopped_and_what_is_news_is_not_said_twice() {
+        let session = SessionUi::new(peer(123_456_789), true);
         let toast = |phase, outgoing| {
             transfer_toast(
                 &transfer(1, "budget.xlsx", outgoing, phase),
@@ -1937,7 +1957,7 @@ mod tests {
         ] {
             let row = transfer(1, "budget.xlsx", false, phase.clone());
             assert_eq!(toast(phase, false), None);
-            assert!(crate::attention::News::of_transfer(&row, "Reception PC").is_some());
+            assert!(crate::attention::News::of_transfer(&row, &session.who()).is_some());
         }
         assert_eq!(toast(TransferPhase::Active, false), None);
     }

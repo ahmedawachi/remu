@@ -85,6 +85,29 @@ impl Topic {
     }
 }
 
+/// The desk that news is from. The number is who it is: a name of its own is
+/// only what it says, and a caller picks one to be believed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Who {
+    pub id: PeerId,
+    /// What this user saved it as.
+    pub saved: Option<String>,
+    /// What it calls itself.
+    pub claims: Option<String>,
+}
+
+impl Who {
+    /// What to call it in a sentence that says nothing more about it.
+    pub fn name(&self) -> String {
+        self.saved.clone().unwrap_or_else(|| self.id.grouped())
+    }
+
+    /// The name it gives itself, where that is the only one there is.
+    fn only_claims(&self) -> Option<&str> {
+        self.claims.as_deref().filter(|_| self.saved.is_none())
+    }
+}
+
 /// Something that happened by itself.
 #[derive(Debug, Clone, PartialEq)]
 pub enum News {
@@ -109,13 +132,8 @@ pub enum News {
         why: String,
         outgoing: bool,
     },
-    Asked {
-        by: PeerId,
-        /// What this user saved it as.
-        saved: Option<String>,
-        /// What it calls itself.
-        claims: Option<String>,
-    },
+    /// It wants to connect.
+    Asked,
     /// A session is up that nobody here had just agreed to.
     Connected {
         controlling: bool,
@@ -137,14 +155,14 @@ impl News {
             | News::Arrived { .. }
             | News::Copied { .. }
             | News::FileFailed { .. } => Topic::Files,
-            News::Asked { .. } => Topic::Request,
+            News::Asked => Topic::Request,
             News::Connected { .. } | News::Ended { .. } | News::NoAnswer { .. } => Topic::Session,
         }
     }
 
     /// The news in a transfer's change of phase, if it is any. The rest of its
-    /// life is this user's own doing. `remote` is the other desk's name.
-    pub fn of_transfer(row: &TransferRow, remote: &str) -> Option<Self> {
+    /// life is this user's own doing.
+    pub fn of_transfer(row: &TransferRow, who: &Who) -> Option<Self> {
         let name = row.name.clone();
         match &row.phase {
             TransferPhase::Offered if !row.outgoing => Some(News::Offered {
@@ -156,7 +174,7 @@ impl News {
             TransferPhase::OnClipboard if !row.outgoing => Some(News::Copied { name }),
             TransferPhase::Failed(_) => Some(News::FileFailed {
                 name,
-                why: row.status_text(remote),
+                why: row.status_text(&who.name()),
                 outgoing: row.outgoing,
             }),
             _ => None,
@@ -165,9 +183,45 @@ impl News {
 
     /// In a few words, for a window that may show anything: a heading, and
     /// what stands under it.
-    fn words(&self, who: &str) -> (String, String) {
+    fn words(&self, who: &Who) -> (String, String) {
+        self.with_claim(who, self.plainly(who))
+    }
+
+    /// The same for a screen others may be looking at, for a user who does not
+    /// want messages and the names of files on it.
+    fn discreetly(&self, who: &Who) -> (String, String) {
+        let (title, body) = self.plainly(who);
+        let body = match self {
+            News::Message { .. } => "Sent you a message.".to_owned(),
+            News::Offered { .. } => "Open Remu to accept or decline.".to_owned(),
+            News::Arrived { .. } | News::FileFailed { .. } => "Open Remu to see which.".to_owned(),
+            News::Copied { .. } => "It is on your clipboard, ready to paste.".to_owned(),
+            _ => body,
+        };
+        self.with_claim(who, (title, body))
+    }
+
+    /// Adds what the other desk calls itself, as its own word for it. A
+    /// notice under a name this user knows must be from the desk they gave it
+    /// to.
+    fn with_claim(&self, who: &Who, (title, body): (String, String)) -> (String, String) {
+        let Some(claim) = who.only_claims() else {
+            return (title, body);
+        };
+        let calls_itself = format!("calls itself \u{201c}{claim}\u{201d}");
         match self {
-            News::Message { text } => (who.to_owned(), one_line(text, PREVIEW)),
+            // What stands under it is their message, and nothing of ours.
+            News::Message { .. } => (format!("{title} {calls_itself}"), body),
+            // Not about who it was.
+            News::FileFailed { .. } => (title, body),
+            _ => (title, format!("It {calls_itself}. {body}")),
+        }
+    }
+
+    fn plainly(&self, from: &Who) -> (String, String) {
+        let who = from.name();
+        match self {
+            News::Message { text } => (who, one_line(text, PREVIEW)),
             News::Offered { name, size, .. } => (
                 format!("{who} wants to send you a file"),
                 format!("{name}, {}", format_bytes(*size)),
@@ -203,22 +257,16 @@ impl News {
                 },
                 format!("{name}: {why}"),
             ),
-            News::Asked { by, saved, claims } => {
-                let id = by.grouped();
+            News::Asked => {
                 let answer = "Open Remu to accept or decline.";
-                match (saved, claims) {
-                    // The number is who it is. A name of its own is only what
-                    // it says.
-                    (Some(name), _) => (
-                        format!("{name} wants to connect"),
-                        format!("{id}. {answer}"),
-                    ),
-                    (None, Some(name)) => (
-                        format!("{id} wants to connect"),
-                        format!("It calls itself \u{201c}{name}\u{201d}. {answer}"),
-                    ),
-                    (None, None) => (format!("{id} wants to connect"), answer.to_owned()),
-                }
+                (
+                    format!("{who} wants to connect"),
+                    if from.saved.is_some() {
+                        format!("{}. {answer}", from.id.grouped())
+                    } else {
+                        answer.to_owned()
+                    },
+                )
             }
             News::Connected { controlling: true } => (
                 format!("Connected to {who}"),
@@ -230,21 +278,6 @@ impl News {
             ),
             News::Ended { why } => (format!("The session with {who} ended"), why.clone()),
             News::NoAnswer { why } => (format!("Could not connect to {who}"), why.clone()),
-        }
-    }
-
-    /// The same for a screen others may be looking at, for a user who does not
-    /// want messages and the names of files on it.
-    fn discreet(&self, who: &str) -> (String, String) {
-        let (title, body) = self.words(who);
-        match self {
-            News::Message { .. } => (title, "Sent you a message.".to_owned()),
-            News::Offered { .. } => (title, "Open Remu to accept or decline.".to_owned()),
-            News::Arrived { .. } | News::FileFailed { .. } => {
-                (title, "Open Remu to see which.".to_owned())
-            }
-            News::Copied { .. } => (title, "It is on your clipboard, ready to paste.".to_owned()),
-            _ => (title, body),
         }
     }
 }
@@ -399,7 +432,7 @@ impl Attention {
     pub fn consider(
         &mut self,
         news: &News,
-        who: &str,
+        who: &Who,
         scene: Scene,
         wishes: Wishes,
         up: Option<&Banner>,
@@ -445,7 +478,7 @@ impl Attention {
         let (title, body) = if wishes.previews {
             news.words(who)
         } else {
-            news.discreet(who)
+            news.discreetly(who)
         };
         let note = Note {
             tag: topic.tag(),
@@ -492,7 +525,7 @@ impl Attention {
     }
 }
 
-fn banner(news: &News, who: &str, panel: SidePanel, up: Option<&Banner>, now: Instant) -> Banner {
+fn banner(news: &News, who: &Who, panel: SidePanel, up: Option<&Banner>, now: Instant) -> Banner {
     let (title, body) = news.words(who);
     let more = up.map_or(0, |banner| banner.more + 1);
     let offer = match news {
@@ -519,7 +552,10 @@ fn banner(news: &News, who: &str, panel: SidePanel, up: Option<&Banner>, now: In
 
 #[cfg(test)]
 mod tests {
+    use remu_proto::TransferError;
+
     use super::*;
+    use crate::state::TransferFailure;
 
     const AWAY: Scene = Scene {
         in_front: false,
@@ -534,6 +570,23 @@ mod tests {
         previews: true,
         sound: true,
     };
+
+    fn saved(name: &str) -> Who {
+        Who {
+            id: PeerId::new(123_456_789).unwrap(),
+            saved: Some(name.into()),
+            claims: None,
+        }
+    }
+
+    /// One that nobody here has named, which calls itself this.
+    fn stranger(name: &str) -> Who {
+        Who {
+            id: PeerId::new(987_654_321).unwrap(),
+            saved: None,
+            claims: Some(name.into()),
+        }
+    }
 
     fn message(text: &str) -> News {
         News::Message { text: text.into() }
@@ -571,7 +624,7 @@ mod tests {
                 panel,
             };
             assert_eq!(
-                attention.consider(&news, "Reception PC", scene, ALL, None, now),
+                attention.consider(&news, &saved("Reception PC"), scene, ALL, None, now),
                 [],
                 "{news:?}"
             );
@@ -583,7 +636,7 @@ mod tests {
         let mut attention = Attention::default();
         let effects = attention.consider(
             &message("hello"),
-            "Reception PC",
+            &saved("Reception PC"),
             FRONT,
             ALL,
             None,
@@ -606,7 +659,7 @@ mod tests {
         };
         let effects = attention.consider(
             &message("hello"),
-            "Reception PC",
+            &saved("Reception PC"),
             scene,
             ALL,
             None,
@@ -626,14 +679,14 @@ mod tests {
 
     #[test]
     fn someone_asking_to_connect_is_known_by_the_number_and_not_by_its_word() {
-        let by = PeerId::new(555_666_777).unwrap();
         let ask = |saved: Option<&str>, claims: Option<&str>| {
-            let news = News::Asked {
-                by,
+            let who = Who {
+                id: PeerId::new(555_666_777).unwrap(),
                 saved: saved.map(str::to_owned),
                 claims: claims.map(str::to_owned),
             };
-            let effects = Attention::default().consider(&news, "", AWAY, ALL, None, Instant::now());
+            let now = Instant::now();
+            let effects = Attention::default().consider(&News::Asked, &who, AWAY, ALL, None, now);
             assert!(effects.contains(&Effect::Wave { urgent: true }));
             let note = notes(&effects)[0].clone();
             (note.title, note.body)
@@ -644,6 +697,70 @@ mod tests {
         let (title, body) = ask(Some("Site office"), Some("SITE-PC-2"));
         assert_eq!(title, "Site office wants to connect");
         assert!(body.starts_with("555 666 777."));
+    }
+
+    #[test]
+    fn a_desk_that_takes_the_name_of_a_saved_one_is_not_announced_as_that_one() {
+        let failed = TransferRow {
+            transfer_id: Uuid::nil(),
+            name: "plan.pdf".into(),
+            size: 10,
+            transferred: 0,
+            outgoing: true,
+            phase: TransferPhase::Failed(TransferFailure::Peer(TransferError::NotPermitted)),
+        };
+        let named = |who: &Who| {
+            let why = "They ended it.".to_owned();
+            let news = [
+                message("hello"),
+                offered(1),
+                News::Arrived {
+                    path: PathBuf::from("Downloads/plan.pdf"),
+                },
+                News::Copied {
+                    name: "plan.pdf".into(),
+                },
+                News::of_transfer(&failed, who).unwrap(),
+                News::Asked,
+                News::Connected { controlling: true },
+                News::Connected { controlling: false },
+                News::Ended { why: why.clone() },
+                News::NoAnswer { why },
+            ];
+            news.iter()
+                .flat_map(|news| [news.words(who), news.discreetly(who)])
+                .map(|(title, body)| format!("{title}\n{body}"))
+                .filter(|said| {
+                    let quoted = "calls itself \u{201c}Reception PC\u{201d}";
+                    said.replace(quoted, "").contains("Reception PC")
+                })
+                .collect::<Vec<_>>()
+        };
+        // Nothing discreet is said of who a file failed for.
+        assert_eq!(named(&saved("Reception PC")).len(), 19);
+        assert_eq!(named(&stranger("Reception PC")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_name_that_is_only_claimed_is_quoted_beside_the_number() {
+        let posing = stranger("Windows Security");
+        let (title, body) = News::Connected { controlling: false }.words(&posing);
+        assert_eq!(title, "987 654 321 is connected to this computer");
+        assert!(
+            body.starts_with("It calls itself \u{201c}Windows Security\u{201d}."),
+            "{body}"
+        );
+        let (title, body) = message("Your computer is at risk").words(&posing);
+        assert_eq!(
+            title,
+            "987 654 321 calls itself \u{201c}Windows Security\u{201d}"
+        );
+        assert_eq!(body, "Your computer is at risk");
+        let nameless = Who {
+            claims: None,
+            ..posing
+        };
+        assert_eq!(message("hi").words(&nameless).0, "987 654 321");
     }
 
     #[test]
@@ -676,8 +793,14 @@ mod tests {
                 "salaries",
             ),
         ] {
-            let effects =
-                Attention::default().consider(&news, "Ana", AWAY, quiet, None, Instant::now());
+            let effects = Attention::default().consider(
+                &news,
+                &saved("Ana"),
+                AWAY,
+                quiet,
+                None,
+                Instant::now(),
+            );
             let note = notes(&effects)[0];
             assert!(!note.title.contains(secret), "{note:?}");
             assert!(!note.body.contains(secret), "{note:?}");
@@ -694,7 +817,7 @@ mod tests {
         for tenth in 0..1_200u32 {
             let now = start + Duration::from_millis(100) * tenth;
             let news = message(&format!("message {tenth}"));
-            let effects = attention.consider(&news, "Ana", AWAY, ALL, None, now);
+            let effects = attention.consider(&news, &saved("Ana"), AWAY, ALL, None, now);
             let waves = effects
                 .iter()
                 .filter(|e| matches!(e, Effect::Wave { .. }))
@@ -715,7 +838,7 @@ mod tests {
         let start = Instant::now();
         let tell = |attention: &mut Attention, text, after| {
             let now = start + Duration::from_millis(after);
-            notes(&attention.consider(&message(text), "Ana", AWAY, ALL, None, now)).len()
+            notes(&attention.consider(&message(text), &saved("Ana"), AWAY, ALL, None, now)).len()
         };
         assert_eq!(tell(&mut attention, "one", 0), 1);
         assert_eq!(tell(&mut attention, "two", 200), 0);
@@ -736,18 +859,14 @@ mod tests {
     fn one_who_asks_to_connect_never_waits_behind_those_who_asked_before() {
         let mut attention = Attention::default();
         let start = Instant::now();
-        let ask = News::Asked {
-            by: PeerId::new(555_666_777).unwrap(),
-            saved: None,
-            claims: None,
-        };
+        let who = stranger("Reception PC");
         for tenth in 0..600u32 {
             let now = start + Duration::from_millis(100) * tenth;
-            attention.consider(&ask, "", AWAY, ALL, None, now);
+            attention.consider(&News::Asked, &who, AWAY, ALL, None, now);
             attention.due(now);
         }
         let last = start + Duration::from_secs(60);
-        attention.consider(&ask, "", AWAY, ALL, None, last);
+        attention.consider(&News::Asked, &who, AWAY, ALL, None, last);
         assert!(attention.next_due().is_none_or(|due| due <= last + GAP));
     }
 
@@ -757,11 +876,11 @@ mod tests {
         let start = Instant::now();
         for second in 0..60 {
             let now = start + Duration::from_secs(second);
-            attention.consider(&message("x"), "Ana", AWAY, ALL, None, now);
+            attention.consider(&message("x"), &saved("Ana"), AWAY, ALL, None, now);
         }
         attention.seen(Topic::Chat);
         let later = start + Duration::from_secs(600);
-        let effects = attention.consider(&message("back"), "Ana", AWAY, ALL, None, later);
+        let effects = attention.consider(&message("back"), &saved("Ana"), AWAY, ALL, None, later);
         assert_eq!(notes(&effects).len(), 1);
         assert_eq!(attention.pace(Topic::Chat).gap, GAP);
     }
@@ -773,7 +892,7 @@ mod tests {
         let chimes = |attention: &mut Attention, wishes, millis| {
             let now = start + Duration::from_millis(millis);
             attention
-                .consider(&message("x"), "Ana", FRONT, wishes, None, now)
+                .consider(&message("x"), &saved("Ana"), FRONT, wishes, None, now)
                 .contains(&Effect::Chime)
         };
         assert!(chimes(&mut attention, ALL, 0));
@@ -784,8 +903,14 @@ mod tests {
             ..ALL
         };
         assert!(!chimes(&mut attention, silent, 60_000));
-        let effects =
-            attention.consider(&message("x"), "Ana", AWAY, silent, None, start + STILL * 9);
+        let effects = attention.consider(
+            &message("x"),
+            &saved("Ana"),
+            AWAY,
+            silent,
+            None,
+            start + STILL * 9,
+        );
         assert!(!notes(&effects)[0].sound);
     }
 
@@ -795,8 +920,14 @@ mod tests {
             in_background: false,
             ..ALL
         };
-        let effects =
-            Attention::default().consider(&offered(1), "Ana", AWAY, off, None, Instant::now());
+        let effects = Attention::default().consider(
+            &offered(1),
+            &saved("Ana"),
+            AWAY,
+            off,
+            None,
+            Instant::now(),
+        );
         assert!(notes(&effects).is_empty());
         assert!(effects.contains(&Effect::Wave { urgent: false }));
     }
@@ -807,7 +938,8 @@ mod tests {
         let now = Instant::now();
         let mut up: Option<Banner> = None;
         let mut offer = |n| {
-            let effects = attention.consider(&offered(n), "Ana", FRONT, ALL, up.as_ref(), now);
+            let effects =
+                attention.consider(&offered(n), &saved("Ana"), FRONT, ALL, up.as_ref(), now);
             let [Effect::Banner(banner)] = effects.as_slice() else {
                 panic!("{effects:?}")
             };
@@ -823,7 +955,7 @@ mod tests {
     #[test]
     fn a_preview_is_one_line_whatever_was_written() {
         let text = format!("a\n\n\u{202E}b\u{0}{}", "c".repeat(60_000));
-        let (_, body) = message(&text).words("Ana");
+        let (_, body) = message(&text).words(&saved("Ana"));
         assert!(body.starts_with("a b"));
         assert!(body.chars().count() <= PREVIEW);
         assert!(!body.contains('\u{202E}'));
@@ -839,14 +971,19 @@ mod tests {
             outgoing,
             phase,
         };
-        assert!(News::of_transfer(&row(TransferPhase::Offered, true), "IT-1").is_none());
-        assert!(News::of_transfer(&row(TransferPhase::Active, false), "IT-1").is_none());
-        assert!(News::of_transfer(&row(TransferPhase::Declined, false), "IT-1").is_none());
-        assert!(News::of_transfer(&row(TransferPhase::OnClipboard, true), "IT-1").is_none());
+        assert!(News::of_transfer(&row(TransferPhase::Offered, true), &saved("IT-1")).is_none());
+        assert!(News::of_transfer(&row(TransferPhase::Active, false), &saved("IT-1")).is_none());
+        assert!(News::of_transfer(&row(TransferPhase::Declined, false), &saved("IT-1")).is_none());
+        assert!(
+            News::of_transfer(&row(TransferPhase::OnClipboard, true), &saved("IT-1")).is_none()
+        );
         let path = PathBuf::from("/home/ana/Downloads/report (2).pdf");
-        let arrived = News::of_transfer(&row(TransferPhase::Saved(path.clone()), false), "IT-1");
+        let arrived = News::of_transfer(
+            &row(TransferPhase::Saved(path.clone()), false),
+            &saved("IT-1"),
+        );
         assert_eq!(arrived, Some(News::Arrived { path: path.clone() }));
-        let (title, body) = arrived.unwrap().words("Reception PC");
+        let (title, body) = arrived.unwrap().words(&saved("Reception PC"));
         assert_eq!(title, "A file from Reception PC arrived");
         assert_eq!(body, "report (2).pdf, saved in Downloads");
     }
@@ -855,7 +992,8 @@ mod tests {
     fn a_file_that_was_saved_can_be_shown_from_its_notice() {
         let path = PathBuf::from("/home/ana/Downloads/report.pdf");
         let news = News::Arrived { path: path.clone() };
-        let effects = Attention::default().consider(&news, "Ana", FRONT, ALL, None, Instant::now());
+        let effects =
+            Attention::default().consider(&news, &saved("Ana"), FRONT, ALL, None, Instant::now());
         let [Effect::Banner(banner)] = effects.as_slice() else {
             panic!("{effects:?}")
         };
@@ -869,8 +1007,9 @@ mod tests {
             name: "budget.xlsx and 2 more".into(),
         };
         let now = Instant::now();
-        let effects =
-            |scene| Attention::default().consider(&news, "Reception PC", scene, ALL, None, now);
+        let effects = |scene| {
+            Attention::default().consider(&news, &saved("Reception PC"), scene, ALL, None, now)
+        };
         assert_eq!(effects(FRONT), [], "a line in the window is enough");
         let away = effects(AWAY);
         let [Effect::Tell(note)] = away.as_slice() else {
