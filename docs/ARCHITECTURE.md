@@ -55,11 +55,11 @@ Three constraints keep this graph honest:
 definition of the wire format that the relay, the desk app and any future third-party client all
 compile against, rather than three copies that drift.
 
-**Remu's own unsafe code for Windows is in `remu-win32`.** Where a monitor is, a pointer move that
-reaches all of them, telling a hand on the mouse from an injected event, and with what rights the
-program in front runs are Win32 calls no safe crate offers. They are there, with no decisions in them, so that `remu-capture` and `remu-input`, which
-make the decisions, can go on forbidding unsafe code. It is not in the graph above because it exists on
-one platform only.
+**Remu's own unsafe code for Windows is in `remu-win32`.** Where a monitor is and what it is called, a
+pointer move that reaches all of them, telling a hand on the mouse from an injected event, and with
+what rights the program in front runs are Win32 calls no safe crate offers. They are there, with no
+decisions in them, so that `remu-capture` and `remu-input`, which make the decisions, can go on
+forbidding unsafe code. It is not in the graph above because it exists on one platform only.
 
 **`remu-session` is transport only.** It does not depend on `remu-codec` or `remu-capture`;
 it moves opaque encoded samples. The wiring between "a frame was captured" and "bytes went on the
@@ -213,7 +213,8 @@ is, and what of the controller's input still counts afterwards, are two small st
 `remu-desk`'s `attention` module decides what to do about something that happened: nothing if it is
 on the screen in front of somebody, a notice over the picture if Remu is in front, and otherwise the
 system's notifications. It is plain data in and out, so the rules, above all how a peer that sends a
-thousand messages is kept to a handful of notices, are tested without a screen.
+thousand messages is kept to a handful of notices, are tested without a screen. A desk this user has not
+saved goes by its number there, with the name it gives itself quoted as its own word.
 
 `remu-notify` only delivers. It reports whether the system will show anything, because the usual
 conditions do not all hold for a program downloaded as a zip:
