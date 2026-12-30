@@ -16,8 +16,9 @@ use crate::theme::{ease, motion, radius, Face, Palette};
 use crate::views::session::let_go;
 use crate::views::session_toolbar::{menu, shortcut, summoned_by, Row, Tool};
 
-/// The least a drawn screen may be and still be hit.
-const LEAST: Vec2 = vec2(17.0, 11.0);
+/// The least a drawn screen may be and still be easy to hit. Displays that
+/// stand on top of each other come out smaller than this, and go in a row.
+const LEAST: Vec2 = vec2(30.0, 20.0);
 const WIDEST: f32 = 190.0;
 
 /// Only shown when there is a choice to make: one monitor needs no picker.
