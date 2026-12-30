@@ -84,23 +84,61 @@ pub(crate) struct Settling {
 /// also count for as long as they are held: they repeat, and egui takes a
 /// repeat for a press.
 pub(crate) fn settling(ctx: &egui::Context, id: egui::Id) -> Settling {
+    let fresh = appeared(ctx, id);
+    let (held, busy) = ctx.input(|i| {
+        let answers = [egui::Key::Enter, egui::Key::Space, egui::Key::Escape];
+        let held = i.pointer.any_down() || answers.into_iter().any(|key| i.key_down(key));
+        let key = |event: &egui::Event| matches!(event, egui::Event::Key { .. });
+        let busy = held || i.pointer.any_released() || i.events.iter().any(key);
+        (held, busy)
+    });
+    Settling {
+        fresh,
+        settled: quiet_for_long_enough(ctx, id, fresh, held, busy),
+    }
+}
+
+/// The same for what comes up beside something this user goes on typing at,
+/// which takes none of those keys: only the mouse can be on its way to
+/// something else.
+///
+/// `offers` stands for what a click there does, and where. Once that changes
+/// it is as good as new.
+pub(crate) fn settling_beside(ctx: &egui::Context, id: egui::Id, offers: egui::Id) -> Settling {
+    let fresh = appeared(ctx, id);
+    let kept = id.with("offers");
+    let before: Option<egui::Id> = ctx.data(|d| d.get_temp(kept));
+    ctx.data_mut(|d| d.insert_temp(kept, offers));
+    let changed = fresh || before != Some(offers);
+    let (held, busy) = ctx.input(|i| {
+        let held = i.pointer.any_down();
+        (held, held || i.pointer.any_released())
+    });
+    Settling {
+        fresh,
+        settled: quiet_for_long_enough(ctx, id, changed, held, busy),
+    }
+}
+
+/// Whether nothing has been pressed for [`SETTLE`], beginning now if `anew`.
+/// Once it has, whatever is pressed later was meant.
+fn quiet_for_long_enough(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anew: bool,
+    held: bool,
+    busy: bool,
+) -> bool {
     #[derive(Clone, Copy)]
     struct Quiet {
         since: f64,
         held: bool,
     }
-    let fresh = appeared(ctx, id);
     let id = id.with("settling");
-    let (now, held, busy) = ctx.input(|i| {
-        let answers = [egui::Key::Enter, egui::Key::Space, egui::Key::Escape];
-        let held = i.pointer.any_down() || answers.into_iter().any(|key| i.key_down(key));
-        let key = |event: &egui::Event| matches!(event, egui::Event::Key { .. });
-        let busy = held || i.pointer.any_released() || i.events.iter().any(key);
-        (i.time, held, busy)
-    });
+    let now = ctx.input(|i| i.time);
     let mut quiet = ctx
         .data(|d| d.get_temp::<Quiet>(id))
-        .filter(|_| !fresh)
+        .filter(|_| !anew)
         .unwrap_or(Quiet { since: now, held });
     let waiting = quiet.held || now - quiet.since < SETTLE;
     if waiting && busy {
@@ -108,10 +146,7 @@ pub(crate) fn settling(ctx: &egui::Context, id: egui::Id) -> Settling {
     }
     quiet.held = waiting && held;
     ctx.data_mut(|d| d.insert_temp(id, quiet));
-    Settling {
-        fresh,
-        settled: !quiet.held && now - quiet.since >= SETTLE,
-    }
+    !quiet.held && now - quiet.since >= SETTLE
 }
 
 /// Draws `add` in the middle of `area`, `width` wide and as tall as it turns

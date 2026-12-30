@@ -3,7 +3,9 @@
 //!
 //! In an [`egui::Area`] of its own, so that a click on a notice is not also a
 //! click on the other desk, and one beside it still is. It never asks for the
-//! keyboard: whoever is typing on the other desk goes on typing there.
+//! keyboard: whoever is typing on the other desk goes on typing there. And it
+//! comes up by itself, under a pointer that was on its way to something else,
+//! so for a moment it only stands there.
 
 use egui::{pos2, vec2, Align, CursorIcon, Id, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use egui::{CornerRadius, UiBuilder, WidgetInfo, WidgetType};
@@ -13,7 +15,7 @@ use crate::attention::Banner;
 use crate::controls::{focus_ring, icon_fill, Button, IconButton};
 use crate::state::{Action, AppState, SidePanel};
 use crate::theme::{ease, motion, radius, Face, Palette};
-use crate::views::appeared;
+use crate::views::{settling_beside, Settling};
 
 const WIDTH: f32 = 340.0;
 const PAD: f32 = 14.0;
@@ -56,8 +58,10 @@ fn one(
     out: &mut Vec<Action>,
 ) -> f32 {
     let id = Id::new(("remu-banner", banner.panel as u8));
-    let there = !appeared(ctx, id);
-    let t = ease(ctx, id.with("in"), there, motion::DIALOG);
+    let place = at.round();
+    let offers = Id::new((&banner.offer, &banner.saved, place.x as i32, place.y as i32));
+    let Settling { fresh, settled } = settling_beside(ctx, id, offers);
+    let t = ease(ctx, id.with("in"), !fresh, motion::DIALOG);
 
     let room = width - 2.0 * PAD - LEAD;
     let wrapped = |words: &str, face: Face, ink, rows| {
@@ -142,20 +146,21 @@ fn one(
                     .layout(egui::Layout::left_to_right(Align::Center)),
             );
             row.spacing_mut().item_spacing.x = 8.0;
+            let mut pressed = Vec::new();
             if let Some(offer) = banner.offer {
                 if Button::primary("Accept").show(&mut row, p).clicked() {
-                    out.push(Action::AcceptFile(offer));
+                    pressed.push(Action::AcceptFile(offer));
                 }
                 if Button::secondary("Decline").show(&mut row, p).clicked() {
-                    out.push(Action::DeclineFile(offer));
+                    pressed.push(Action::DeclineFile(offer));
                 }
             } else if let Some(path) = &banner.saved {
                 if Button::secondary("Show in folder")
                     .show(&mut row, p)
                     .clicked()
                 {
-                    out.push(Action::ShowInFolder(path.clone()));
-                    out.push(Action::DismissBanner(banner.panel));
+                    pressed.push(Action::ShowInFolder(path.clone()));
+                    pressed.push(Action::DismissBanner(banner.panel));
                 }
             }
             let close = IconButton::new(icons::X, "Dismiss").size(24.0).show_at(
@@ -165,10 +170,13 @@ fn one(
                 id.with("close"),
             );
             if close.clicked() {
-                out.push(Action::DismissBanner(banner.panel));
+                pressed.push(Action::DismissBanner(banner.panel));
             }
             if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                out.push(Action::SetPanel(banner.panel));
+                pressed.push(Action::SetPanel(banner.panel));
+            }
+            if settled {
+                out.append(&mut pressed);
             }
         });
     size.y
@@ -188,6 +196,8 @@ pub(super) fn on_page(ui: &Ui, state: &AppState, page: Rect, out: &mut Vec<Actio
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use egui_kittest::kittest::Queryable;
@@ -197,7 +207,7 @@ mod tests {
     use super::*;
     use crate::state::SessionUi;
     use crate::views::session;
-    use crate::views::test_support::{click_in, peer};
+    use crate::views::test_support::{click_in, peer, settle};
 
     const SIZE: egui::Vec2 = vec2(1100.0, 700.0);
 
@@ -230,6 +240,7 @@ mod tests {
             ] {
                 let state = told(controller, panel, None);
                 let out = click_in(SIZE, state, session::show, |h| {
+                    settle(h);
                     h.get_by_label(name).click();
                 });
                 assert!(out.contains(&Action::SetPanel(panel)), "{out:?}");
@@ -251,6 +262,7 @@ mod tests {
         ] {
             let state = told(true, SidePanel::Files, Some(offer));
             let out = click_in(SIZE, state, session::show, |h| {
+                settle(h);
                 h.get_by_label(label).click();
             });
             assert!(out.contains(&action), "{label}: {out:?}");
@@ -264,6 +276,7 @@ mod tests {
         let mut state = told(true, SidePanel::Files, None);
         state.banners[0].saved = Some(path.clone());
         let out = click_in(SIZE, state, session::show, |h| {
+            settle(h);
             h.get_by_label("Show in folder").click();
         });
         assert!(out.contains(&Action::ShowInFolder(path)), "{out:?}");
@@ -271,6 +284,123 @@ mod tests {
             !out.contains(&Action::SetPanel(SidePanel::Files)),
             "{out:?}"
         );
+    }
+
+    /// What was done to a notice, or to the other desk through it.
+    fn done(out: &[Action]) -> Vec<&Action> {
+        let moved = |a: &&Action| {
+            matches!(a, Action::RemoteInput(event)
+                if !matches!(event, InputEvent::MouseDown { .. }))
+        };
+        out.iter().filter(|a| !moved(a)).collect()
+    }
+
+    #[test]
+    fn a_click_on_a_notice_that_has_only_just_come_up_does_nothing() {
+        for controller in [true, false] {
+            for label in [
+                "Accept",
+                "Decline",
+                "Dismiss",
+                "Open files: Reception PC, are you there?",
+            ] {
+                let state = told(controller, SidePanel::Files, Some(Uuid::from_u128(7)));
+                let out = click_in(SIZE, state, session::show, |h| {
+                    h.get_by_label(label).click();
+                });
+                assert_eq!(done(&out), Vec::<&Action>::new(), "{label}");
+            }
+        }
+    }
+
+    /// Draws a session whose notices `change` once `before` is done with it,
+    /// and says what came out of `after`.
+    fn as_it_changes(
+        state: AppState,
+        change: impl FnOnce(&mut AppState),
+        before: impl Fn(&mut Harness),
+        after: impl Fn(&mut Harness),
+    ) -> Vec<Action> {
+        let shared = Rc::new(RefCell::new(state));
+        let shown = Rc::clone(&shared);
+        let view = move |ui: &mut Ui, _: &AppState, out: &mut Vec<Action>| {
+            session::show(ui, &shown.borrow(), out);
+        };
+        click_in(SIZE, AppState::default(), view, |h| {
+            settle(h);
+            before(h);
+            change(&mut shared.borrow_mut());
+            h.run_steps(2);
+            after(h);
+        })
+    }
+
+    type Harness = egui_kittest::Harness<'static, Vec<Action>>;
+
+    #[test]
+    fn a_press_meant_for_one_file_does_not_accept_the_next() {
+        let offer = Uuid::from_u128(7);
+        let arrived = || {
+            let mut state = told(true, SidePanel::Files, None);
+            state.banners[0].saved = Some("/tmp/budget.xlsx".into());
+            state
+        };
+        let next = |state: &mut AppState| {
+            state.banners[0].saved = None;
+            state.banners[0].offer = Some(offer);
+        };
+        let press = |h: &mut Harness| {
+            let there = h.get_by_label("Show in folder").rect().center();
+            h.hover_at(there);
+            h.step();
+            h.drag_at(there);
+            h.step();
+        };
+        let release = |h: &mut Harness| {
+            settle(h);
+            let there = h.get_by_label("Accept").rect().center();
+            h.drop_at(there);
+            h.step();
+        };
+        let out = as_it_changes(arrived(), next, press, release);
+        assert_eq!(done(&out), Vec::<&Action>::new());
+
+        let accept = |h: &mut Harness| h.get_by_label("Accept").click();
+        let out = as_it_changes(arrived(), next, |_| {}, accept);
+        assert_eq!(done(&out), Vec::<&Action>::new(), "it was not there before");
+        let once_read = |h: &mut Harness| {
+            settle(h);
+            accept(h);
+        };
+        let out = as_it_changes(arrived(), next, |_| {}, once_read);
+        assert_eq!(done(&out), [&Action::AcceptFile(offer)]);
+    }
+
+    #[test]
+    fn a_notice_that_moves_up_under_the_pointer_has_to_settle_again() {
+        let mut state = told(true, SidePanel::Chat, None);
+        let below = told(true, SidePanel::Files, Some(Uuid::from_u128(7)));
+        state.banners.extend(below.banners);
+        let gone = |state: &mut AppState| {
+            state.banners.remove(0);
+        };
+        let accept = |h: &mut Harness| h.get_by_label("Accept").click();
+        let out = as_it_changes(state, gone, |_| {}, accept);
+        assert_eq!(done(&out), Vec::<&Action>::new());
+    }
+
+    #[test]
+    fn somebody_who_goes_on_typing_can_still_answer_a_notice() {
+        let offer = Uuid::from_u128(7);
+        let state = told(true, SidePanel::Files, Some(offer));
+        let out = click_in(SIZE, state, session::show, |h| {
+            for _ in 0..20 {
+                h.key_press(egui::Key::A);
+                h.run_steps(2);
+            }
+            h.get_by_label("Accept").click();
+        });
+        assert!(out.contains(&Action::AcceptFile(offer)), "{out:?}");
     }
 
     #[test]
