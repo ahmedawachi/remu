@@ -3,11 +3,11 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/remu-app/remu"
+repository = "https://github.com/ahmedawachi/remu"
 authors = ["The Remu contributors"]
 
 [workspace.dependencies]
@@ -16,6 +16,12 @@ remu-capture = { path = "crates/remu-capture" }
 remu-codec = { path = "crates/remu-codec" }
 remu-input = { path = "crates/remu-input" }
 remu-session = { path = "crates/remu-session" }
+remu-autostart = { path = "crates/remu-autostart" }
+remu-win32 = { path = "crates/remu-win32" }
+remu-clipboard = { path = "crates/remu-clipboard" }
+remu-audio = { path = "crates/remu-audio" }
+remu-notify = { path = "crates/remu-notify" }
+remu-update = { path = "crates/remu-update" }
 
 # --- serialization / errors ---
 serde = { version = "1", features = ["derive"] }
@@ -40,6 +46,9 @@ sha2 = "0.10"
 hmac = "0.12"
 subtle = "2"
 rand = "0.8"
+# 2.x, not 3: 3.0 sits on the digest 0.11 line, see above. Pure Rust.
+ed25519-dalek = "2.2"
+zeroize = "1"
 
 # --- media ---
 scap = "0.0.8"
@@ -60,9 +69,15 @@ eframe = { version = "0.35", default-features = false, features = [
     "x11",
 ] }
 egui = "0.35"
+# Icons, as two embedded TTFs. 0.13 is the last line for egui 0.35; bump them
+# together.
+egui-phosphor = { version = "0.13", features = ["fill"] }
 egui_extras = { version = "0.35", features = ["image"] }
 
 # --- utility ---
+# The local clock, which std does not have: reads the system's time zone in
+# safe Rust on every platform, with no C library behind it.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bytes = "1"

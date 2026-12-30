@@ -12,7 +12,24 @@ thiserror = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
+# TLS is switched on here rather than on the workspace line: the relay binary
+# never dials out and must not link a TLS stack. Remu always hands
+# tokio-tungstenite its own rustls configuration (see `tls.rs`), so which roots
+# feature is named here only decides which root crate tokio-tungstenite links;
+# `native-roots` is the one that adds no second copy of the Mozilla list.
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+# `ring` and never the default `aws-lc-rs`: aws-lc needs cmake and nasm, which
+# neither this project's machines nor CI install. `tls12` because a
+# self-hosted relay behind an older proxy may offer nothing newer.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+# Fetching the update notice and the update; see `https.rs`. hyper and the two
+# crates beside it are what axum already brings, asked for one HTTP/1 request.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 futures-util = { workspace = true }
 webrtc = { workspace = true }
 serde = { workspace = true }
@@ -41,3 +58,10 @@ tokio = { workspace = true }
 # name-collision walk and the removal of a partial download are all filesystem
 # behaviour, and mocking them would test the mock.
 tempfile = "3"
+# tests/tls_relay.rs: a real relay behind a TLS terminator, with certificates
+# from a throwaway authority. On ring, never the aws-lc default.
+remu-relay = { path = "../remu-relay" }
+# tests/sound.rs: the codec and the pretend sound cards a session carries a
+# tone between.
+remu-audio = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

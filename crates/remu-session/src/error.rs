@@ -57,6 +57,16 @@ pub enum SessionError {
     #[error("the video track has no negotiated codec yet; write after the answer is applied")]
     VideoNotNegotiated,
 
+    /// [`crate::PeerSession::write_sound`] was called on a controller, which
+    /// only ever listens.
+    #[error("only the host sends sound; this session's role is controller")]
+    NotSendingSound,
+
+    /// The two desks agreed on no track for sound: the offer had no place for
+    /// it, because the controller is older, or no answer has been made yet.
+    #[error("this session has no sound track")]
+    SoundNotNegotiated,
+
     /// Reading a file to send, or writing a received one, failed.
     #[error("file {path}: {source}")]
     Io {
@@ -120,6 +130,17 @@ pub enum SessionError {
     TransferCancelled {
         /// The transfer that was abandoned.
         transfer_id: Uuid,
+    },
+
+    /// A control message that would not fit the channel once serialized.
+    /// Refused before sending, because the transport's own failure for it
+    /// names neither the message nor the limit.
+    #[error("control message is {len} bytes serialized, over the {max}-byte limit")]
+    ControlMessageTooLarge {
+        /// Serialized length of the refused message.
+        len: usize,
+        /// [`remu_proto::MAX_CONTROL_MESSAGE_BYTES`].
+        max: usize,
     },
 
     /// No free filename could be found in the download directory.

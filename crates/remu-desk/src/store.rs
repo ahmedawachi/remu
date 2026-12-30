@@ -16,11 +16,14 @@
 //! target, so a crash or a full disk mid-write leaves the previous settings
 //! intact instead of a truncated file that fails to parse.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use remu_proto::{ConnectionRecord, PeerId, Settings};
+use remu_proto::{ConnectionRecord, Migration, PeerId, Settings};
+
+use crate::vault::DeskIdentity;
 
 /// Most contacts kept. The predecessor's cap, retained: it is generous for a
 /// human address book and bounds the file.
@@ -31,8 +34,8 @@ const HISTORY_FILE: &str = "history.json";
 const FALLBACK_SECRETS_FILE: &str = "secrets.json";
 
 const KEYCHAIN_SERVICE: &str = "dev.remu.desk";
-const KEY_UNATTENDED: &str = "unattended-password";
-const KEY_RELAY_TOKEN: &str = "relay-token";
+pub(crate) const KEY_UNATTENDED: &str = "unattended-password";
+pub(crate) const KEY_RELAY_TOKEN: &str = "relay-token";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -46,10 +49,13 @@ pub enum StoreError {
     Encode(#[from] serde_json::Error),
     #[error("could not store the secret in the OS keychain: {0}")]
     Keychain(String),
+    #[error("could not read {path}, so it was not changed: {detail}")]
+    SecretsUnreadable { path: PathBuf, detail: String },
 }
 
 /// Where secrets are kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SecretBackend {
     /// macOS Keychain, Windows Credential Manager, or Linux Secret Service.
     Keychain,
@@ -94,6 +100,14 @@ pub struct Store {
     settings: Settings,
     history: Vec<ConnectionRecord>,
     secrets: SecretBackend,
+    /// What loading changed in an older settings file, to tell the user once.
+    migrations: Vec<Migration>,
+    /// Secrets that exist or may exist and could not be read. Blank here does
+    /// not mean blank there, so a save leaves these alone until the user types
+    /// a new value.
+    unread: Vec<&'static str>,
+    /// Set when this copy runs with a config directory of its own.
+    own_dir: Option<PathBuf>,
 }
 
 impl Store {
@@ -105,7 +119,9 @@ impl Store {
     pub fn load() -> Self {
         let dir = config_dir();
         let secrets = SecretBackend::detect();
-        Self::load_from(&dir, secrets)
+        let mut store = Self::load_from(&dir, secrets);
+        store.own_dir = std::env::var_os("REMU_CONFIG_DIR").map(PathBuf::from);
+        store
     }
 
     pub fn load_from(dir: &Path, secrets: SecretBackend) -> Self {
@@ -117,20 +133,64 @@ impl Store {
         let history: Vec<ConnectionRecord> = read_json(&dir.join(HISTORY_FILE)).unwrap_or_default();
 
         // Secrets are blank on disk by construction; fill them from the vault.
-        settings.unattended_password =
-            read_secret(dir, secrets, KEY_UNATTENDED).unwrap_or_default();
-        settings.relay_token = read_secret(dir, secrets, KEY_RELAY_TOKEN).unwrap_or_default();
+        let unattended = read_secret(dir, secrets, KEY_UNATTENDED);
+        let relay_token = read_secret(dir, secrets, KEY_RELAY_TOKEN);
+        let unread: Vec<&'static str> = [
+            (KEY_UNATTENDED, unattended.is_err()),
+            (KEY_RELAY_TOKEN, relay_token.is_err()),
+        ]
+        .into_iter()
+        .filter_map(|(key, failed)| failed.then_some(key))
+        .collect();
+        settings.unattended_password = secret_or_blank(unattended, KEY_UNATTENDED);
+        settings.relay_token = secret_or_blank(relay_token, KEY_RELAY_TOKEN);
 
-        Self {
+        // After the secrets, because a migration step depends on whether a
+        // relay token is set. A secret that failed to read is not known to be
+        // absent, so nothing is migrated until the vault answers; the schema
+        // stays old and the next launch tries again.
+        let migrations = if !unread.is_empty() {
+            Vec::new()
+        } else {
+            let has_relay_token = !settings.relay_token.is_empty();
+            remu_proto::migrate(&mut settings, has_relay_token)
+        };
+
+        let store = Self {
             dir: dir.to_path_buf(),
             settings,
             history,
             secrets,
+            migrations,
+            unread,
+            own_dir: None,
+        };
+        // Saved at once rather than at the next edit, so the notice that goes
+        // with a migration is shown on one launch, not on every launch until
+        // the user happens to press Save. Only the file: no migration touches
+        // a secret, and writing the vault back here would turn any secret that
+        // read as blank into a deletion nobody asked for.
+        if !store.migrations.is_empty() {
+            if let Err(err) = store.save_settings_file() {
+                tracing::warn!(%err, "could not save the migrated settings");
+            }
         }
+        store
+    }
+
+    /// What loading changed in an older settings file.
+    pub fn migrations(&self) -> &[Migration] {
+        &self.migrations
     }
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// This desk's key, made on the first call ever. Apart from loading so
+    /// that a process which only reads settings never makes one.
+    pub fn identity(&self) -> DeskIdentity {
+        crate::vault::load(&self.dir, self.secrets, self.own_dir.as_deref())
     }
 
     pub fn secret_backend(&self) -> SecretBackend {
@@ -150,20 +210,55 @@ impl Store {
         self.save_settings()
     }
 
-    fn save_settings(&self) -> Result<(), StoreError> {
-        write_secret(
-            &self.dir,
-            self.secrets,
-            KEY_UNATTENDED,
-            &self.settings.unattended_password,
-        )?;
-        write_secret(
-            &self.dir,
-            self.secrets,
-            KEY_RELAY_TOKEN,
-            &self.settings.relay_token,
-        )?;
+    /// Changes settings that are no secret in the middle of a session. Only the
+    /// file, so that the keychain is not touched and the OS has no reason to
+    /// ask for a password over whatever the user is doing.
+    pub fn update_plain_settings(
+        &mut self,
+        edit: impl FnOnce(&mut Settings),
+    ) -> Result<(), StoreError> {
+        edit(&mut self.settings);
+        self.save_settings_file()
+    }
 
+    /// Remembers which ID a relay gave this desk, to ask for it again.
+    ///
+    /// Only the file: this happens on connecting, which must not touch the
+    /// keychain and make the OS ask for a password.
+    pub fn remember_desk_id(&mut self, relay: &str, id: PeerId) -> Result<(), StoreError> {
+        if self.settings.desk_ids.get(relay) == Some(&id) {
+            return Ok(());
+        }
+        self.settings.desk_ids.insert(relay.to_owned(), id);
+        self.save_settings_file()
+    }
+
+    /// Remembers which desks have signed in with the unattended password. Only
+    /// the file, for the same reason.
+    pub fn remember_password_desks(&mut self, desks: Vec<PeerId>) -> Result<(), StoreError> {
+        if self.settings.password_desks == desks {
+            return Ok(());
+        }
+        self.settings.password_desks = desks;
+        self.save_settings_file()
+    }
+
+    fn save_settings(&mut self) -> Result<(), StoreError> {
+        for (key, value) in [
+            (KEY_UNATTENDED, &self.settings.unattended_password),
+            (KEY_RELAY_TOKEN, &self.settings.relay_token),
+        ] {
+            if value.is_empty() && self.unread.contains(&key) {
+                continue;
+            }
+            write_secret(&self.dir, self.secrets, key, value)?;
+            self.unread.retain(|unread| *unread != key);
+        }
+        self.save_settings_file()
+    }
+
+    /// Writes the config file alone, leaving the vault as it is.
+    fn save_settings_file(&self) -> Result<(), StoreError> {
         // The on-disk copy never carries the secrets.
         let mut redacted = self.settings.clone();
         redacted.unattended_password = String::new();
@@ -202,7 +297,24 @@ impl Store {
             alias: existing.as_ref().and_then(|r| r.alias.clone()),
             favorite: existing.as_ref().is_some_and(|r| r.favorite),
             last_connected_at: now_ms,
+            announced_name: existing.and_then(|r| r.announced_name),
         })
+    }
+
+    /// Keeps what a known desk calls itself, for the lists that have no better
+    /// name for it.
+    pub fn remember_announced_name(
+        &mut self,
+        peer_id: PeerId,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        match self.history.iter_mut().find(|r| r.peer_id == peer_id) {
+            Some(rec) if rec.announced_name.as_deref() != Some(name) => {
+                rec.announced_name = Some(name.to_owned());
+                self.save_history()
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn remove_contact(&mut self, peer_id: PeerId) -> Result<(), StoreError> {
@@ -229,7 +341,7 @@ impl Store {
     }
 }
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     // An explicit override exists so two instances can run side by side on one
     // machine, which is the only practical way to try a session without a
     // second computer.
@@ -265,19 +377,36 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 ///
 /// `rename` within a directory is atomic on every platform we target, so a
 /// reader either sees the old file or the new one, never a half-written one.
-fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
+pub(crate) fn write_json_atomic<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), StoreError> {
     let body = serde_json::to_vec_pretty(value)?;
     let tmp = path.with_extension("tmp");
 
-    fs::write(&tmp, &body).map_err(|source| StoreError::Write {
+    write_private(&tmp, &body).map_err(|source| StoreError::Write {
         path: tmp.clone(),
         source,
     })?;
-    restrict_permissions(&tmp);
     fs::rename(&tmp, path).map_err(|source| StoreError::Write {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Writes a file that is owner-only from its first byte: it may hold the key
+/// this desk's ID belongs to.
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    // The mode above only applies to a file that did not exist yet.
+    restrict_permissions(path);
+    file.write_all(body)?;
+    // Before the rename: a crash must not leave the new name on an empty file.
+    file.sync_all()
 }
 
 /// Narrows a file to owner-only. A no-op on platforms without Unix modes,
@@ -294,22 +423,62 @@ fn restrict_permissions(path: &Path) {
     let _ = path;
 }
 
-fn read_secret(dir: &Path, backend: SecretBackend, key: &str) -> Option<String> {
-    match backend {
-        SecretBackend::Keychain => keyring::Entry::new(KEYCHAIN_SERVICE, key)
-            .ok()?
-            .get_password()
-            .ok(),
-        SecretBackend::File => {
-            let all: std::collections::BTreeMap<String, String> =
-                read_json(&dir.join(FALLBACK_SECRETS_FILE))?;
-            all.get(key).cloned()
-        }
+/// Reads a file that must not be mistaken for missing: `Ok(None)` only when
+/// there is none.
+pub(crate) fn read_json_strict<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<T>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|err| err.to_string()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.to_string()),
     }
-    .filter(|s| !s.is_empty())
 }
 
-fn write_secret(
+/// Reads one secret: `Ok(None)` when there is none, `Err` when the vault could
+/// not say.
+///
+/// The two are kept apart because they call for opposite actions. A missing
+/// secret may be written fresh; one that failed to read (a refused keychain
+/// prompt, Secret Service down, an unreadable file) still exists, and treating
+/// it as blank would let the next write delete it.
+pub(crate) fn read_secret(
+    dir: &Path,
+    backend: SecretBackend,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let value = match backend {
+        SecretBackend::Keychain => {
+            let entry =
+                keyring::Entry::new(KEYCHAIN_SERVICE, key).map_err(|err| err.to_string())?;
+            match entry.get_password() {
+                Ok(value) => Some(value),
+                Err(keyring::Error::NoEntry) => None,
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        SecretBackend::File => {
+            let all: Option<BTreeMap<String, String>> =
+                read_json_strict(&dir.join(FALLBACK_SECRETS_FILE))?;
+            all.and_then(|mut all| all.remove(key))
+        }
+    };
+    Ok(value.filter(|s| !s.is_empty()))
+}
+
+fn secret_or_blank(read: Result<Option<String>, String>, key: &str) -> String {
+    match read {
+        Ok(value) => value.unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!(key, %err, "could not read a stored secret; it is left in place");
+            String::new()
+        }
+    }
+}
+
+pub(crate) fn write_secret(
     dir: &Path,
     backend: SecretBackend,
     key: &str,
@@ -335,8 +504,14 @@ fn write_secret(
         }
         SecretBackend::File => {
             let path = dir.join(FALLBACK_SECRETS_FILE);
-            let mut all: std::collections::BTreeMap<String, String> =
-                read_json(&path).unwrap_or_default();
+            // Strict: starting afresh over a file that would not read would
+            // throw away every other secret in it, this desk's key included.
+            let mut all: BTreeMap<String, String> = read_json_strict(&path)
+                .map_err(|detail| StoreError::SecretsUnreadable {
+                    path: path.clone(),
+                    detail,
+                })?
+                .unwrap_or_default();
             if value.is_empty() {
                 all.remove(key);
             } else {
@@ -388,6 +563,120 @@ mod tests {
         let store = Store::load_from(&dir, SecretBackend::File);
         assert_eq!(store.settings(), &Settings::default());
         assert!(store.history().is_empty());
+    }
+
+    #[test]
+    fn a_fresh_install_reports_no_migration_and_writes_nothing() {
+        let dir = temp_dir("fresh-migrations");
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert!(store.migrations().is_empty());
+        assert!(!dir.join(SETTINGS_FILE).exists());
+    }
+
+    #[test]
+    fn an_old_file_with_the_old_default_relay_is_moved_and_saved_once() {
+        let dir = temp_dir("legacy-relay");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"relayUrl":"ws://localhost:8765","alias":"Reception"}"#,
+        )
+        .unwrap();
+
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert_eq!(store.migrations(), &[Migration::RelayDefaultMovedToPublic]);
+        assert_eq!(
+            store.settings().relay_url,
+            remu_proto::settings::DEFAULT_RELAY_URL
+        );
+        assert_eq!(store.settings().alias, "Reception");
+
+        // Written straight away, so the next launch neither migrates again nor
+        // repeats the notice.
+        let again = Store::load_from(&dir, SecretBackend::File);
+        assert!(again.migrations().is_empty());
+        assert_eq!(again.settings(), store.settings());
+    }
+
+    #[test]
+    fn the_old_default_relay_with_a_token_in_the_vault_is_kept() {
+        let dir = temp_dir("legacy-relay-token");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"relayUrl":"ws://localhost:8765"}"#,
+        )
+        .unwrap();
+        write_secret(&dir, SecretBackend::File, KEY_RELAY_TOKEN, "s3cret").unwrap();
+
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert!(store.migrations().is_empty());
+        assert_eq!(store.settings().relay_url, "ws://localhost:8765");
+        assert_eq!(store.settings().relay_token, "s3cret");
+    }
+
+    #[test]
+    fn the_migration_save_leaves_the_vault_untouched() {
+        let dir = temp_dir("legacy-relay-vault");
+        fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"relayUrl":"ws://localhost:8765"}"#,
+        )
+        .unwrap();
+        // Compact on purpose: any rewrite through the store pretty-prints it,
+        // so unchanged bytes prove the file was not written at all.
+        let vault = r#"{"unattended-password":"hunter2"}"#;
+        fs::write(dir.join(FALLBACK_SECRETS_FILE), vault).unwrap();
+
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert_eq!(store.migrations(), &[Migration::RelayDefaultMovedToPublic]);
+        assert_eq!(store.settings().unattended_password, "hunter2");
+        assert_eq!(
+            fs::read_to_string(dir.join(FALLBACK_SECRETS_FILE)).unwrap(),
+            vault
+        );
+    }
+
+    #[test]
+    fn an_unreadable_vault_holds_back_the_migration_and_loses_nothing() {
+        let dir = temp_dir("legacy-relay-unreadable");
+        let settings = r#"{"relayUrl":"ws://localhost:8765"}"#;
+        fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        // A token may be in there; the store cannot tell, so it must neither
+        // move the relay nor rewrite anything.
+        let vault = r#"{"relay-token":"s3cret","#;
+        fs::write(dir.join(FALLBACK_SECRETS_FILE), vault).unwrap();
+
+        let store = Store::load_from(&dir, SecretBackend::File);
+        assert!(store.migrations().is_empty());
+        assert_eq!(store.settings().relay_url, "ws://localhost:8765");
+        assert_eq!(
+            fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap(),
+            settings
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(FALLBACK_SECRETS_FILE)).unwrap(),
+            vault
+        );
+    }
+
+    #[test]
+    fn a_vault_that_cannot_be_opened_is_an_error_not_an_empty_secret() {
+        let dir = temp_dir("vault-is-a-directory");
+        fs::create_dir(dir.join(FALLBACK_SECRETS_FILE)).unwrap();
+        assert!(read_secret(&dir, SecretBackend::File, KEY_RELAY_TOKEN).is_err());
+    }
+
+    #[test]
+    fn a_missing_vault_or_key_reads_as_no_secret() {
+        let dir = temp_dir("vault-missing");
+        assert_eq!(
+            read_secret(&dir, SecretBackend::File, KEY_RELAY_TOKEN),
+            Ok(None)
+        );
+        write_secret(&dir, SecretBackend::File, KEY_UNATTENDED, "hunter2").unwrap();
+        assert_eq!(
+            read_secret(&dir, SecretBackend::File, KEY_RELAY_TOKEN),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -492,6 +781,7 @@ mod tests {
                 alias: Some("Reception".into()),
                 favorite: true,
                 last_connected_at: 0,
+                announced_name: Some("RECEPTION-7".into()),
             })
             .unwrap();
 
@@ -501,6 +791,7 @@ mod tests {
 
         let rec = store.contact(peer(123_456_789)).unwrap();
         assert_eq!(rec.alias.as_deref(), Some("Reception"));
+        assert_eq!(rec.announced_name.as_deref(), Some("RECEPTION-7"));
         assert!(rec.favorite);
         assert_eq!(rec.last_connected_at, 1_700_000_000_000);
         assert_eq!(
@@ -592,5 +883,66 @@ mod tests {
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn saving_with_an_unreadable_vault_keeps_the_vault_and_still_saves_the_settings() {
+        let dir = temp_dir("unread-save");
+        let vault = r#"{"unattended-password":"hunter2","#;
+        fs::write(dir.join(FALLBACK_SECRETS_FILE), vault).unwrap();
+        let mut store = Store::load_from(&dir, SecretBackend::File);
+        store.update_settings(|s| s.alias = "x".into()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(FALLBACK_SECRETS_FILE)).unwrap(),
+            vault
+        );
+        assert_eq!(
+            Store::load_from(&dir, SecretBackend::File).settings().alias,
+            "x"
+        );
+
+        // A new value cannot be put in without losing the rest, so it is
+        // refused in words rather than written over them.
+        let err = store
+            .update_settings(|s| s.unattended_password = "new".into())
+            .unwrap_err();
+        assert!(matches!(err, StoreError::SecretsUnreadable { .. }), "{err}");
+        assert_eq!(
+            fs::read_to_string(dir.join(FALLBACK_SECRETS_FILE)).unwrap(),
+            vault
+        );
+    }
+
+    #[test]
+    fn saving_settings_leaves_the_desk_key_alone() {
+        let dir = temp_dir("identity-save");
+        let mut store = Store::load_from(&dir, SecretBackend::File);
+        let key = store.identity().public();
+        store
+            .update_settings(|s| s.unattended_password = "hunter2".into())
+            .unwrap();
+        store
+            .update_settings(|s| s.unattended_password.clear())
+            .unwrap();
+        let again = Store::load_from(&dir, SecretBackend::File).identity();
+        assert_eq!(again.public(), key);
+    }
+
+    #[test]
+    fn each_relays_id_is_remembered_across_a_reload() {
+        let dir = temp_dir("desk-ids");
+        let mut store = Store::load_from(&dir, SecretBackend::File);
+        store
+            .remember_desk_id("remu.guardyn.dev", peer(123_456_789))
+            .unwrap();
+        store
+            .remember_desk_id("relay.lan:8765", peer(222_222_222))
+            .unwrap();
+        let ids = Store::load_from(&dir, SecretBackend::File)
+            .settings()
+            .desk_ids
+            .clone();
+        assert_eq!(ids["remu.guardyn.dev"], peer(123_456_789));
+        assert_eq!(ids["relay.lan:8765"], peer(222_222_222));
     }
 }

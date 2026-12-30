@@ -12,7 +12,8 @@
 //!
 //! The controller is always the offerer: it creates both data channels and a
 //! receive-only video transceiver. The host answers, receives the channels
-//! through `on_data_channel`, and owns the single H.264 track. Mirrors the
+//! through `on_data_channel`, and owns the H.264 track and, for a controller
+//! that offers a place for it, the sound track (see [`crate::sound`]). Mirrors the
 //! predecessor's `startAsController` / `acceptAsHost` split, which the relay
 //! handshake in `remu_proto::signaling` already assumes.
 //!
@@ -34,7 +35,7 @@ use uuid::Uuid;
 
 use remu_proto::{
     bulk, ControlMessage, IceCandidate, PeerId, SessionDescription, SessionId, SessionStats,
-    TurnConfig, BULK_CHANNEL, BULK_CHUNK_BYTES, CONTROL_CHANNEL,
+    BULK_CHANNEL, BULK_CHUNK_BYTES, CONTROL_CHANNEL, MAX_CONTROL_MESSAGE_BYTES,
 };
 
 use rtc::data_channel::{RTCDataChannelInit, RTCDataChannelMessage, RTCDataChannelState};
@@ -55,17 +56,19 @@ use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, Registry,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState, Registry,
 };
 use webrtc::rtp_transceiver::RtpSender;
 
 use crate::error::SessionError;
 use crate::sdp::{from_webrtc_ice, from_webrtc_sdp, to_webrtc_ice, to_webrtc_sdp};
+use crate::sound::{has_sound, opus_codec, SoundTrack, MAX_SOUND_PACKET};
+use crate::tap::{MediaTap, TapEvent};
 use crate::video::H264Assembler;
 
 /// Payload type offered for H.264.
 ///
-/// Only one codec is registered, so negotiation cannot pick anything else and
+/// Only one video codec is registered, so negotiation cannot pick anything else and
 /// the controller's depacketizer never has to ask what it is looking at. The
 /// number is still read back from the answer before sending
 /// (see [`PeerSession::write_video`]) rather than assumed.
@@ -130,56 +133,7 @@ pub enum Role {
     Host,
 }
 
-/// ICE servers to gather candidates from.
-#[derive(Debug, Clone)]
-pub struct IceConfig {
-    /// STUN URLs, tried in order.
-    pub stun: Vec<String>,
-    /// A relay of last resort, for peers behind symmetric NAT.
-    pub turn: Option<TurnConfig>,
-}
-
-impl Default for IceConfig {
-    /// Google's public STUN servers and no TURN.
-    ///
-    /// Two of them, not one: a single unreachable STUN server means no
-    /// server-reflexive candidate at all, and the predecessor shipped the same
-    /// pair for exactly that reason.
-    fn default() -> Self {
-        Self {
-            stun: vec![
-                "stun:stun.l.google.com:19302".to_string(),
-                "stun:stun1.l.google.com:19302".to_string(),
-            ],
-            turn: None,
-        }
-    }
-}
-
-impl IceConfig {
-    /// ICE servers in the form webrtc-rs configures.
-    ///
-    /// A TURN entry whose URL is blank is dropped rather than passed on: an
-    /// empty URL fails configuration validation and would take the working STUN
-    /// servers down with it.
-    fn to_servers(&self) -> Vec<RTCIceServer> {
-        let mut servers = Vec::with_capacity(self.stun.len() + 1);
-        if !self.stun.is_empty() {
-            servers.push(RTCIceServer {
-                urls: self.stun.clone(),
-                ..Default::default()
-            });
-        }
-        if let Some(turn) = self.turn.as_ref().filter(|t| t.is_configured()) {
-            servers.push(RTCIceServer {
-                urls: vec![turn.url.clone()],
-                username: turn.username.clone(),
-                credential: turn.credential.clone(),
-            });
-        }
-        servers
-    }
-}
+pub use crate::ice::IceConfig;
 
 /// Where the connection is, in Remu's own terms.
 ///
@@ -251,6 +205,13 @@ pub enum SessionEvent {
         data: Bytes,
         timestamp_us: u64,
     },
+    /// Video arrived with packets missing, so what the controller shows is
+    /// damaged until the next keyframe. Controller side only, raised beside
+    /// the RTCP picture-loss report and as often: webrtc-rs never hands that
+    /// report to the application on the host, so the controller asks again on
+    /// the control channel. Dropped when the queue is full; the next loss
+    /// raises it again.
+    KeyframeWanted,
     /// Terminal. Emitted exactly once.
     Closed {
         reason: String,
@@ -266,6 +227,10 @@ pub struct PeerSession {
     shared: Arc<Shared>,
     /// `Some` on the host only.
     video: Option<VideoTrack>,
+    /// `Some` on a host whose controller offered a place for sound.
+    sound: Mutex<Option<Arc<SoundTrack>>>,
+    /// Whether the answer has the host sending sound.
+    sound_negotiated: AtomicBool,
     /// Last stats sample, for turning a byte counter into a rate.
     last_sample: Mutex<Option<(Instant, u64)>>,
     /// Guards the teardown in [`PeerSession::close`], separately from
@@ -283,6 +248,7 @@ impl std::fmt::Debug for PeerSession {
             .field("role", &self.role)
             .field("remote", &self.remote)
             .field("video", &self.video)
+            .field("sound", &self.sound.lock())
             .field("closed", &self.shared.closed.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -311,7 +277,12 @@ impl std::fmt::Debug for VideoTrack {
 /// Separate from [`PeerSession`] because webrtc-rs wants the handler at build
 /// time, before the connection — and therefore the session — exists.
 struct Shared {
+    role: Role,
     events: Sender<SessionEvent>,
+    tap: Mutex<Option<MediaTap>>,
+    /// The host's sound track is being read. There is only ever one, so a
+    /// second is a host up to something.
+    hearing: AtomicBool,
     control: Mutex<Option<Arc<dyn DataChannel>>>,
     bulk: Mutex<Option<Arc<dyn DataChannel>>>,
     channels_open: AtomicU8,
@@ -329,9 +300,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(events: Sender<SessionEvent>) -> Self {
+    fn new(role: Role, events: Sender<SessionEvent>) -> Self {
         Self {
+            role,
             events,
+            tap: Mutex::new(None),
+            hearing: AtomicBool::new(false),
             control: Mutex::new(None),
             bulk: Mutex::new(None),
             channels_open: AtomicU8::new(0),
@@ -351,9 +325,14 @@ impl Shared {
     /// a frame that does not fit is dropped and counted into
     /// [`SessionStats::dropped_frames`], because a decoder recovers from a
     /// missing frame and the alternative is unbounded memory. Everything else —
-    /// control messages, bulk chunks, ICE, state changes — is carried: this
-    /// awaits room, which back-pressures the one pump task that produced the
-    /// event rather than the transport as a whole, and never the video path.
+    /// control messages, bulk chunks, ICE, state changes — is carried.
+    ///
+    /// How it is carried depends on where the event comes from. Control
+    /// messages and bulk chunks are raised by a data channel's own pump task,
+    /// so they await room: that holds up only the one channel that produced
+    /// them, and keeps them in order. Events raised in a callback webrtc awaits
+    /// inline — ICE candidates, connection states — and the channels-open
+    /// notice must never wait, and take the overflow path below instead.
     ///
     /// [`SessionEvent::Closed`] is the exception to the exception: it is
     /// terminal and must arrive, but [`PeerSession::close`] may be called from
@@ -373,6 +352,22 @@ impl Shared {
                     tracing::debug!("session event receiver is gone; dropping event");
                 }
             },
+            SessionEvent::KeyframeWanted => {
+                if self.events.try_send(event).is_err() {
+                    tracing::debug!("event queue full or gone; dropping a keyframe request");
+                }
+            }
+            // Raised only from a data channel's pump task, never from a webrtc
+            // callback, so awaiting room back-pressures that one channel and
+            // nothing else. And they must not take the overflow path below:
+            // an event handed to a task of its own can overtake the one before
+            // it, which turns a file's chunks into one the receiver rightly
+            // refuses, or a key release into one that lands before its press.
+            SessionEvent::BulkChunk { .. } | SessionEvent::Control(_) => {
+                if self.events.send(event).await.is_err() {
+                    tracing::debug!("session event receiver is gone; dropping an event");
+                }
+            }
             SessionEvent::Closed { .. } => match self.events.try_send(event) {
                 Ok(()) | Err(TrySendError::Closed(_)) => {}
                 Err(TrySendError::Full(event)) => {
@@ -479,17 +474,53 @@ impl Shared {
         }
     }
 
+    fn tap(&self, event: TapEvent) {
+        // Cloned out: whoever is called must not hold up a tap being changed.
+        let tap = self.tap.lock().clone();
+        if let Some(tap) = tap {
+            tap(event);
+        }
+    }
+
+    /// Hands the host's sound to the tap, packet by packet.
+    async fn pump_sound(self: Arc<Self>, track: Arc<dyn TrackRemote>) {
+        while let Some(event) = track.poll().await {
+            let TrackRemoteEvent::OnRtpPacket(packet) = event else {
+                continue;
+            };
+            if packet.payload.is_empty() || packet.payload.len() > MAX_SOUND_PACKET {
+                tracing::trace!(len = packet.payload.len(), "dropping a sound packet");
+                continue;
+            }
+            self.tap(TapEvent::Sound {
+                sequence: packet.header.sequence_number,
+                timestamp: packet.header.timestamp,
+                payload: packet.payload,
+                arrived: Instant::now(),
+            });
+        }
+        self.hearing.store(false, Ordering::Release);
+    }
+
     /// Reassembles the host's screen and asks for a keyframe after loss.
     async fn pump_video(self: Arc<Self>, track: Arc<dyn TrackRemote>) {
         let mut assembler = H264Assembler::default();
         let mut last_pli: Option<Instant> = None;
+        let mut after_loss = false;
 
         while let Some(event) = track.poll().await {
             let TrackRemoteEvent::OnRtpPacket(packet) = event else {
                 continue;
             };
 
-            if let Some(frame) = assembler.push(&packet) {
+            let frame = assembler.push(&packet);
+            after_loss |= assembler.lost_data();
+            if let Some(frame) = frame {
+                self.tap(TapEvent::Video {
+                    data: frame.data.clone(),
+                    arrived: Instant::now(),
+                    after_loss: std::mem::take(&mut after_loss),
+                });
                 self.emit(SessionEvent::VideoFrame {
                     data: frame.data,
                     timestamp_us: frame.timestamp_us,
@@ -506,6 +537,7 @@ impl Shared {
             }
             last_pli = Some(now);
             assembler.clear_loss();
+            self.emit(SessionEvent::KeyframeWanted).await;
             // The packet's own SSRC, not the track's: it is the stream that
             // actually lost data, and it is correct even mid-SSRC-change.
             let pli = PictureLossIndication {
@@ -538,6 +570,9 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         match event.candidate.to_json() {
             Ok(init) => {
+                // "typ host", "srflx" or "relay": the one line that says whether
+                // STUN and TURN answered when a connection will not come up.
+                tracing::debug!(candidate = %init.candidate, "gathered a local ICE candidate");
                 self.shared
                     .emit(SessionEvent::LocalIce(from_webrtc_ice(&init)))
                     .await
@@ -570,19 +605,30 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        if track.kind().await != RtpCodecKind::Video {
-            tracing::warn!("ignoring a non-video remote track");
+        // A host only ever sends. Its controller has nothing to show it.
+        if self.shared.role == Role::Host {
+            tracing::warn!("ignoring a track from the controller");
             return;
         }
         let shared = Arc::clone(&self.shared);
-        self.shared.spawn(tokio::spawn(async move {
-            shared.pump_video(track).await;
-        }));
+        let pump = match track.kind().await {
+            RtpCodecKind::Video => tokio::spawn(shared.pump_video(track)),
+            RtpCodecKind::Audio if !shared.hearing.swap(true, Ordering::AcqRel) => {
+                tokio::spawn(shared.pump_sound(track))
+            }
+            kind => {
+                tracing::warn!(%kind, "ignoring an unexpected remote track");
+                return;
+            }
+        };
+        self.shared.spawn(pump);
     }
 }
 
 impl PeerSession {
     /// Builds the connection, its channels and — on the host — its video track.
+    /// The host's sound track waits for the offer, in
+    /// [`accept_offer`](Self::accept_offer).
     ///
     /// Returns as soon as the local sockets are bound; nothing has been
     /// negotiated yet. Drive the handshake with
@@ -595,10 +641,26 @@ impl PeerSession {
         ice: IceConfig,
         events: Sender<SessionEvent>,
     ) -> Result<Self, SessionError> {
-        let shared = Arc::new(Shared::new(events));
+        Self::build(session_id, role, remote, ice, events, true).await
+    }
+
+    /// `knows_sound` is false in tests only, for a desk as 0.3 and before
+    /// built one: no codec for sound and no place offered for it.
+    async fn build(
+        session_id: SessionId,
+        role: Role,
+        remote: PeerId,
+        ice: IceConfig,
+        events: Sender<SessionEvent>,
+        knows_sound: bool,
+    ) -> Result<Self, SessionError> {
+        let shared = Arc::new(Shared::new(role, events));
 
         let mut media_engine = MediaEngine::default();
         media_engine.register_codec(h264_codec(), RtpCodecKind::Video)?;
+        if knows_sound {
+            media_engine.register_codec(opus_codec(), RtpCodecKind::Audio)?;
+        }
         // Brings in the NACK responder, the receiver/sender reports the stats
         // report is built from, and TWCC. Without it `stats()` has nothing to
         // read and lost packets are never retransmitted.
@@ -634,14 +696,19 @@ impl PeerSession {
                     .await?;
                 shared.attach_channel(BULK_CHANNEL, bulk);
 
-                pc.add_transceiver_from_kind(
-                    RtpCodecKind::Video,
-                    Some(RTCRtpTransceiverInit {
-                        direction: RTCRtpTransceiverDirection::Recvonly,
-                        ..Default::default()
-                    }),
-                )
-                .await?;
+                // The picture first: a desk older than sound reads the
+                // section it knows where it has always been.
+                let sound = knows_sound.then_some(RtpCodecKind::Audio);
+                for kind in std::iter::once(RtpCodecKind::Video).chain(sound) {
+                    pc.add_transceiver_from_kind(
+                        kind,
+                        Some(RTCRtpTransceiverInit {
+                            direction: RTCRtpTransceiverDirection::Recvonly,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+                }
                 None
             }
             Role::Host => {
@@ -674,6 +741,8 @@ impl PeerSession {
             pc,
             shared,
             video,
+            sound: Mutex::new(None),
+            sound_negotiated: AtomicBool::new(false),
             last_sample: Mutex::new(None),
             torn_down: AtomicBool::new(false),
         })
@@ -691,18 +760,32 @@ impl PeerSession {
         &self,
         sdp: SessionDescription,
     ) -> Result<SessionDescription, SessionError> {
+        // Only for a controller that offers a place for it: with one that does
+        // not, the connection is exactly what it was before there was sound.
+        if has_sound(&sdp.sdp, false) && self.sound.lock().is_none() {
+            match SoundTrack::add(&self.pc).await {
+                Ok(track) => *self.sound.lock() = Some(Arc::new(track)),
+                // The picture does not depend on it.
+                Err(err) => tracing::warn!(%err, "this session will have no sound"),
+            }
+        }
         self.pc.set_remote_description(to_webrtc_sdp(&sdp)?).await?;
         self.forget_negotiated_payload_type();
         self.drain_pending_ice().await;
 
         let answer = self.pc.create_answer(None).await?;
         self.pc.set_local_description(answer.clone()).await?;
-        from_webrtc_sdp(&answer)
+        let answer = from_webrtc_sdp(&answer)?;
+        let sound = self.sound.lock().is_some() && has_sound(&answer.sdp, true);
+        self.sound_negotiated.store(sound, Ordering::Release);
+        Ok(answer)
     }
 
     /// Applies the host's answer. Controller side.
     pub async fn accept_answer(&self, sdp: SessionDescription) -> Result<(), SessionError> {
         self.pc.set_remote_description(to_webrtc_sdp(&sdp)?).await?;
+        self.sound_negotiated
+            .store(has_sound(&sdp.sdp, true), Ordering::Release);
         self.forget_negotiated_payload_type();
         self.drain_pending_ice().await;
         Ok(())
@@ -741,6 +824,9 @@ impl PeerSession {
         if let Some(video) = self.video.as_ref() {
             *video.payload_type.lock() = None;
         }
+        if let Some(sound) = self.sound.lock().as_ref() {
+            sound.forget_payload_type();
+        }
     }
 
     async fn drain_pending_ice(&self) {
@@ -756,8 +842,11 @@ impl PeerSession {
     }
 
     /// Sends one control message as JSON text.
+    ///
+    /// Refuses a message over [`MAX_CONTROL_MESSAGE_BYTES`] serialized with
+    /// [`SessionError::ControlMessageTooLarge`] before touching the channel.
     pub async fn send_control(&self, msg: &ControlMessage) -> Result<(), SessionError> {
-        let json = serde_json::to_string(msg)?;
+        let json = encode_control(msg)?;
         let channel = self.open_channel(CONTROL_CHANNEL).await?;
         channel
             .send_text(&json)
@@ -849,6 +938,42 @@ impl PeerSession {
         Ok(())
     }
 
+    /// Whether the host can send sound in this session: whether both desks are
+    /// new enough to have agreed on a track for it. Not whether it does, which
+    /// is the host's to say. False until the answer is in.
+    pub fn sound_negotiated(&self) -> bool {
+        self.sound_negotiated.load(Ordering::Acquire)
+    }
+
+    /// Sends one Opus packet on the sound track. Host side.
+    ///
+    /// `timestamp` counts frames at 48 kHz and moves on through pauses in which
+    /// nothing is sent; `marker` is set on the first packet after one.
+    pub async fn write_sound(
+        &self,
+        payload: Bytes,
+        timestamp: u32,
+        marker: bool,
+    ) -> Result<(), SessionError> {
+        if self.role != Role::Host {
+            return Err(SessionError::NotSendingSound);
+        }
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(SessionError::Closed);
+        }
+        let track = self.sound.lock().clone();
+        match track.filter(|_| self.sound_negotiated()) {
+            Some(track) => track.write(payload, timestamp, marker).await,
+            None => Err(SessionError::SoundNotNegotiated),
+        }
+    }
+
+    /// Has everything the host sends from here on handed to `tap` as well, or
+    /// to nobody. Controller side. See [`crate::tap`].
+    pub fn set_media_tap(&self, tap: Option<MediaTap>) {
+        *self.shared.tap.lock() = tap;
+    }
+
     /// Bytes handed to the bulk channel that SCTP has not released yet.
     ///
     /// Sampled every [`BUFFER_SAMPLE_INTERVAL`], so it lags reality slightly —
@@ -878,7 +1003,12 @@ impl PeerSession {
             .unwrap_or(0);
 
         let (fps, bytes, dropped_frames) = match self.role {
-            Role::Host => match report.outbound_rtp_streams().next() {
+            // The picture's, among them: sound has a stream of its own, with
+            // no frames in it.
+            Role::Host => match report
+                .outbound_rtp_streams()
+                .find(|out| out.sent_rtp_stream_stats.rtp_stream_stats.kind == RtpCodecKind::Video)
+            {
                 Some(out) => (
                     out.frames_per_second as f32,
                     out.sent_rtp_stream_stats.bytes_sent,
@@ -887,7 +1017,9 @@ impl PeerSession {
                 ),
                 None => (0.0, 0, 0),
             },
-            Role::Controller => match report.inbound_rtp_streams().next() {
+            Role::Controller => match report.inbound_rtp_streams().find(|inbound| {
+                inbound.received_rtp_stream_stats.rtp_stream_stats.kind == RtpCodecKind::Video
+            }) {
                 Some(inbound) => (
                     inbound.frames_per_second as f32,
                     inbound.bytes_received,
@@ -1014,6 +1146,18 @@ impl Drop for PeerSession {
 
 /// Maps a send failure onto the typed "channel is not usable" error, so a
 /// caller racing a close gets the same error it would get by checking first.
+/// Serializes a control message, refusing one the channel could not carry.
+fn encode_control(msg: &ControlMessage) -> Result<String, SessionError> {
+    let json = serde_json::to_string(msg)?;
+    if json.len() > MAX_CONTROL_MESSAGE_BYTES {
+        return Err(SessionError::ControlMessageTooLarge {
+            len: json.len(),
+            max: MAX_CONTROL_MESSAGE_BYTES,
+        });
+    }
+    Ok(json)
+}
+
 fn channel_error(label: &'static str, err: webrtc::error::Error) -> SessionError {
     match err {
         webrtc::error::Error::ErrDataChannelClosed => SessionError::ChannelNotOpen {
@@ -1036,7 +1180,7 @@ fn reliable_channel() -> RTCDataChannelInit {
     }
 }
 
-/// The single codec this build offers.
+/// The single video codec this build offers.
 fn h264_codec() -> RTCRtpCodecParameters {
     RTCRtpCodecParameters {
         rtp_codec: h264_rtp_codec(),
@@ -1114,12 +1258,9 @@ mod tests {
     }
 
     /// No STUN: every test here is either offline or on loopback, and reaching
-    /// out to Google would make them slow and network-dependent.
+    /// out to a public server would make them slow and network-dependent.
     fn local_ice() -> IceConfig {
-        IceConfig {
-            stun: vec![],
-            turn: None,
-        }
+        IceConfig::default()
     }
 
     async fn session(role: Role) -> (PeerSession, Receiver<SessionEvent>) {
@@ -1137,40 +1278,34 @@ mod tests {
     }
 
     #[test]
-    fn the_default_ice_config_offers_two_public_stun_servers() {
-        let servers = IceConfig::default().to_servers();
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].urls.len(), 2);
-        assert!(servers[0].urls.iter().all(|url| url.starts_with("stun:")));
-        assert!(servers[0].username.is_empty());
+    fn a_control_message_under_the_limit_encodes_and_one_over_it_is_refused() {
+        let small = ControlMessage::Clipboard {
+            text: "hello".into(),
+        };
+        assert!(encode_control(&small).is_ok());
+
+        let big = ControlMessage::Clipboard {
+            text: "a".repeat(MAX_CONTROL_MESSAGE_BYTES),
+        };
+        match encode_control(&big) {
+            Err(SessionError::ControlMessageTooLarge { len, max }) => {
+                assert!(len > max);
+                assert_eq!(max, MAX_CONTROL_MESSAGE_BYTES);
+            }
+            other => panic!("expected ControlMessageTooLarge, got {other:?}"),
+        }
     }
 
     #[test]
-    fn a_configured_turn_server_carries_its_credentials() {
-        let config = IceConfig {
-            stun: vec!["stun:example.test:3478".into()],
-            turn: Some(TurnConfig {
-                url: "turn:relay.example.test:3478".into(),
-                username: "desk".into(),
-                credential: "secret".into(),
-            }),
-        };
-        let servers = config.to_servers();
-        assert_eq!(servers.len(), 2);
-        assert_eq!(servers[1].urls, vec!["turn:relay.example.test:3478"]);
-        assert_eq!(servers[1].username, "desk");
-        assert_eq!(servers[1].credential, "secret");
-    }
-
-    /// An unset TURN entry is all-empty, and an empty URL fails webrtc-rs's
-    /// configuration validation — it must not reach the builder.
-    #[test]
-    fn an_unconfigured_turn_server_is_left_out_entirely() {
-        let config = IceConfig {
-            stun: vec!["stun:example.test:3478".into()],
-            turn: Some(TurnConfig::default()),
-        };
-        assert_eq!(config.to_servers().len(), 1);
+    fn the_limit_is_measured_after_json_escaping_not_on_the_raw_text() {
+        // A tenth of the limit in raw bytes, but every control character
+        // escapes to six (\u0001), so the serialized message is well over it.
+        let text = "\u{1}".repeat(MAX_CONTROL_MESSAGE_BYTES / 5);
+        assert!(text.len() < MAX_CONTROL_MESSAGE_BYTES);
+        assert!(matches!(
+            encode_control(&ControlMessage::Clipboard { text }),
+            Err(SessionError::ControlMessageTooLarge { .. })
+        ));
     }
 
     #[test]
@@ -1218,6 +1353,114 @@ mod tests {
 
         controller.close().await;
         host.close().await;
+    }
+
+    /// A desk as it was before there was sound.
+    async fn older(role: Role) -> (PeerSession, Receiver<SessionEvent>) {
+        let (tx, rx) = event_channel();
+        let id = SessionId::random();
+        let session = PeerSession::build(id, role, peer(123_456_789), local_ice(), tx, false)
+            .await
+            .expect("a peer connection binds on an ephemeral local port");
+        (session, rx)
+    }
+
+    /// Both descriptions, once both sides have taken them.
+    async fn negotiated(controller: &PeerSession, host: &PeerSession) -> (String, String) {
+        let offer = controller.create_offer().await.expect("offer");
+        let answer = host.accept_offer(offer.clone()).await.expect("answer");
+        controller
+            .accept_answer(answer.clone())
+            .await
+            .expect("answer applied");
+        (offer.sdp, answer.sdp)
+    }
+
+    fn sections(sdp: &str) -> Vec<&str> {
+        sdp.lines()
+            .filter_map(|line| line.strip_prefix("m="))
+            .map(|line| line.rsplit_once(' ').map_or(line, |(section, _)| section))
+            .collect()
+    }
+
+    const SOUND: &str = "audio 9 UDP/TLS/RTP/SAVPF";
+
+    #[tokio::test]
+    async fn two_desks_agree_on_a_track_for_sound_beside_the_picture() {
+        let (controller, _c) = session(Role::Controller).await;
+        let (host, _h) = session(Role::Host).await;
+        assert!(!host.sound_negotiated() && !controller.sound_negotiated());
+
+        let (offer, answer) = negotiated(&controller, &host).await;
+        assert!(sections(&offer).contains(&SOUND), "{offer}");
+        assert!(answer.contains("a=rtpmap:111 opus/48000/2"), "{answer}");
+        assert_eq!(answer.matches("a=sendonly").count(), 2, "{answer}");
+        assert!(host.sound_negotiated() && controller.sound_negotiated());
+
+        host.write_sound(Bytes::from_static(&[0xFC]), 960, true)
+            .await
+            .expect("a negotiated track takes a packet");
+        controller.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_controller_older_than_sound_gets_the_answer_it_always_got() {
+        let (controller, _c) = older(Role::Controller).await;
+        let (host, _h) = session(Role::Host).await;
+        let (offer, answer) = negotiated(&controller, &host).await;
+
+        assert_eq!(sections(&offer).len(), 2, "{offer}");
+        assert_eq!(sections(&answer), sections(&offer), "{answer}");
+        assert!(!answer.contains("m=audio"), "{answer}");
+        assert!(answer.contains("a=group:BUNDLE 0 1"), "{answer}");
+        assert!(!host.sound_negotiated());
+        let refused = host
+            .write_sound(Bytes::from_static(&[0xFC]), 960, false)
+            .await;
+        assert!(
+            matches!(refused, Err(SessionError::SoundNotNegotiated)),
+            "{refused:?}"
+        );
+        controller.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_host_older_than_sound_refuses_the_place_offered_and_nothing_else() {
+        let (controller, _c) = session(Role::Controller).await;
+        let (host, _h) = older(Role::Host).await;
+        let (offer, answer) = negotiated(&controller, &host).await;
+
+        assert_eq!(sections(&offer).len(), 3, "{offer}");
+        assert!(answer.contains("m=audio 0 "), "{answer}");
+        assert!(answer.contains("a=group:BUNDLE 0 2"), "{answer}");
+        assert!(answer.contains("a=sendonly"), "the picture: {answer}");
+        assert!(!controller.sound_negotiated());
+        controller.close().await;
+        host.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_host_can_write_sound_and_only_once_it_is_agreed() {
+        let packet = Bytes::from_static(&[0xFC, 0xFF, 0xFE]);
+        let (controller, _c) = session(Role::Controller).await;
+        let (host, _h) = session(Role::Host).await;
+        assert!(matches!(
+            controller.write_sound(packet.clone(), 0, false).await,
+            Err(SessionError::NotSendingSound)
+        ));
+        assert!(matches!(
+            host.write_sound(packet.clone(), 0, false).await,
+            Err(SessionError::SoundNotNegotiated)
+        ));
+        negotiated(&controller, &host).await;
+        host.close().await;
+        assert!(matches!(
+            host.write_sound(packet, 0, false).await,
+            Err(SessionError::Closed)
+        ));
+        controller.close().await;
     }
 
     /// The bug the predecessor had to fix: candidates outrun the SDP, and
@@ -1354,7 +1597,7 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_application_sheds_video_frames_instead_of_queueing_them() {
         let (tx, rx) = mpsc::channel(2);
-        let shared = Arc::new(Shared::new(tx));
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
 
         let frame = |n: u64| SessionEvent::VideoFrame {
             data: Bytes::from_static(&[0, 0, 0, 1, 0x41, 0xAA, 0x00]),
@@ -1386,12 +1629,108 @@ mod tests {
         assert_eq!(stats.dropped_frames.saturating_add(shed), 9);
     }
 
+    // Multi-threaded, as the app's engine is: on one thread spawned tasks
+    // happen to run in the order they were spawned, which hid the bug.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bulk_chunks_arrive_in_order_even_when_the_queue_is_full() {
+        // A full queue used to hand each overflowing chunk to a task of its
+        // own, and tasks on different workers do not run in the order they
+        // were spawned: the file arrived out of sequence and the receiver
+        // refused it.
+        const CHUNKS: u64 = 2_000;
+        let (tx, mut rx) = mpsc::channel(1);
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
+        let id = Uuid::new_v4();
+
+        let pump = Arc::clone(&shared);
+        let producer = tokio::spawn(async move {
+            for seq in 0..CHUNKS {
+                pump.emit(SessionEvent::BulkChunk {
+                    transfer_id: id,
+                    seq,
+                    payload: Bytes::from(vec![seq as u8; 8]),
+                })
+                .await;
+            }
+        });
+
+        for want in 0..CHUNKS {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a chunk arrives")
+                .expect("the channel is open");
+            match event {
+                SessionEvent::BulkChunk { seq, .. } => assert_eq!(seq, want, "out of order"),
+                other => panic!("unexpected event {other:?}"),
+            }
+            // A slow consumer, so the producer keeps finding the queue full.
+            tokio::task::yield_now().await;
+        }
+        producer.await.expect("the pump finished");
+    }
+
+    /// Control messages and file chunks share one queue and are produced by
+    /// two pumps; each stream has to stay in its own order however full the
+    /// queue gets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn control_messages_keep_their_order_when_the_queue_is_full() {
+        const MESSAGES: u64 = 1_000;
+        let (tx, mut rx) = mpsc::channel(1);
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
+        let id = Uuid::new_v4();
+
+        let control = Arc::clone(&shared);
+        let controls = tokio::spawn(async move {
+            for n in 0..MESSAGES {
+                control
+                    .emit(SessionEvent::Control(ControlMessage::Chat {
+                        text: n.to_string(),
+                        at: n,
+                    }))
+                    .await;
+            }
+        });
+        let bulk = Arc::clone(&shared);
+        let chunks = tokio::spawn(async move {
+            for seq in 0..MESSAGES {
+                bulk.emit(SessionEvent::BulkChunk {
+                    transfer_id: id,
+                    seq,
+                    payload: Bytes::from_static(&[0]),
+                })
+                .await;
+            }
+        });
+
+        let (mut next_chat, mut next_chunk) = (0, 0);
+        while next_chat < MESSAGES || next_chunk < MESSAGES {
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("an event arrives")
+                .expect("the channel is open");
+            match event {
+                SessionEvent::Control(ControlMessage::Chat { at, .. }) => {
+                    assert_eq!(at, next_chat, "control messages out of order");
+                    next_chat += 1;
+                }
+                SessionEvent::BulkChunk { seq, .. } => {
+                    assert_eq!(seq, next_chunk, "chunks out of order");
+                    next_chunk += 1;
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+            tokio::task::yield_now().await;
+        }
+        controls.await.expect("the control pump finished");
+        chunks.await.expect("the bulk pump finished");
+    }
+
     /// Video is the only class allowed to vanish. A control message waits for
     /// room instead: losing one silently desynchronizes the two ends.
     #[tokio::test]
     async fn a_control_message_waits_for_room_rather_than_being_dropped() {
         let (tx, mut rx) = mpsc::channel(1);
-        let shared = Arc::new(Shared::new(tx));
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
         shared
             .emit(SessionEvent::VideoFrame {
                 data: Bytes::from_static(&[0]),
@@ -1436,7 +1775,7 @@ mod tests {
     #[tokio::test]
     async fn no_event_follows_the_terminal_closed_event() {
         let (tx, mut rx) = event_channel();
-        let shared = Arc::new(Shared::new(tx));
+        let shared = Arc::new(Shared::new(Role::Controller, tx));
         let handler = Handler {
             shared: Arc::clone(&shared),
         };

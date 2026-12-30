@@ -1,105 +1,136 @@
 //! The Remu visual language, as egui styling.
 //!
-//! These tokens are a direct port of the Svelte predecessor's `app.css`, kept
-//! deliberately faithful so the two products look like the same product. The
-//! palette is defined once here and referenced by name everywhere else: a view
-//! that hardcodes a `Color32` is a bug, because it will not follow the theme.
-//!
-//! egui is an immediate-mode toolkit, which by default looks like a debug
-//! panel. Most of what follows is the deliberate work of making it not: tighter
-//! rounding, a real spacing scale, flatter widget fills, and no visible frame
-//! on anything that is not actually interactive.
+//! The palette is defined once here and referenced by name everywhere else: a
+//! view that hardcodes a `Color32` is a bug, because it will not follow the
+//! theme. Type goes through [`Face`] for the same reason: a size, a weight and
+//! a line height belong together, and picking them one by one in a view is how
+//! two screens stop looking like one app.
 
-use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::{
+    Align, Color32, Context, CornerRadius, FontId, Galley, RichText, Shadow, Stroke, TextStyle,
+    Visuals,
+};
+use remu_proto::PeerId;
+use std::sync::Arc;
+
+use crate::fonts::{self, Family};
 
 /// One palette, resolved for the active theme.
 ///
 /// Both themes define every token, so a view never needs to branch on which is
-/// active — it asks the palette for `surface` and gets the right surface.
+/// active: it asks the palette for `surface` and gets the right surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
-    /// Window background, behind everything.
-    pub bg_base: Color32,
-    /// Cards, panels, the sidebar.
-    pub bg_surface: Color32,
-    /// Inputs and inactive widget fills.
-    pub bg_raised: Color32,
-    /// Pressed and selected fills.
-    pub bg_sunken: Color32,
-    pub bg_hover: Color32,
+    /// Window content.
+    pub bg: Color32,
+    /// The navigation rail.
+    pub rail: Color32,
+    /// Cards, groups, dialogs, the connect pane.
+    pub surface: Color32,
+    /// Secondary buttons, menus, toasts.
+    pub raised: Color32,
+    /// A hovered secondary button. Never put [`Palette::text_3`] on it.
+    pub hover: Color32,
+    /// Text inputs.
+    pub field: Color32,
+    /// Dividers, and a pressed secondary button.
+    pub line: Color32,
+    /// The outline of a control: inputs, radios, a switch that is off.
+    pub edge: Color32,
 
-    pub border: Color32,
-    pub border_strong: Color32,
+    pub text: Color32,
+    pub text_2: Color32,
+    /// Hints, placeholders and disabled labels.
+    pub text_3: Color32,
 
-    /// Primary text.
-    pub fg_primary: Color32,
-    /// Secondary text: labels, descriptions.
-    pub fg_secondary: Color32,
-    /// Tertiary text: hints, timestamps, disabled.
-    pub fg_muted: Color32,
+    /// Behind white text: the primary button, a switch that is on, progress.
+    pub blue: Color32,
+    pub blue_hover: Color32,
+    pub blue_pressed: Color32,
+    /// Blue as ink: links, the selected icon, the focus ring.
+    pub link: Color32,
+    /// Behind the selected row or the tool in use.
+    pub soft: Color32,
 
-    pub accent: Color32,
-    pub accent_hover: Color32,
-    /// Accent at low opacity, for selected-row and badge backgrounds.
-    pub accent_soft: Color32,
-    /// Text drawn on top of `accent`.
-    pub on_accent: Color32,
+    /// The blue field on Home, and what sits on it.
+    pub hero: Color32,
+    pub hero_text_2: Color32,
+    /// The outlined screen on `hero`. A graphic, never text.
+    pub hero_line: Color32,
 
-    pub success: Color32,
-    pub warning: Color32,
-    pub danger: Color32,
+    pub ok: Color32,
+    pub warn: Color32,
+    pub warn_bg: Color32,
+    pub bad: Color32,
+    /// Behind white text on the button that ends a session.
+    pub red: Color32,
+    pub red_hover: Color32,
 
-    /// The video stage behind a remote frame — near-black so letterboxing
-    /// reads as absence of picture rather than as a grey panel.
+    /// Over everything behind a dialog.
+    pub scrim: Color32,
+    /// Behind the remote picture, near black in both themes so the bars read
+    /// as absence of picture rather than as a grey panel.
     pub stage: Color32,
+}
+
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
 impl Palette {
     pub const DARK: Self = Self {
-        bg_base: Color32::from_rgb(0x0c, 0x0e, 0x12),
-        bg_surface: Color32::from_rgb(0x11, 0x14, 0x1a),
-        bg_raised: Color32::from_rgb(0x16, 0x1a, 0x22),
-        bg_sunken: Color32::from_rgb(0x1d, 0x22, 0x2c),
-        bg_hover: Color32::from_rgb(0x23, 0x2a, 0x36),
-        border: Color32::from_rgb(0x23, 0x29, 0x36),
-        border_strong: Color32::from_rgb(0x2e, 0x36, 0x45),
-        fg_primary: Color32::from_rgb(0xe7, 0xec, 0xf3),
-        fg_secondary: Color32::from_rgb(0xaa, 0xb2, 0xc1),
-        fg_muted: Color32::from_rgb(0x6e, 0x77, 0x87),
-        accent: Color32::from_rgb(0x2f, 0x7b, 0xff),
-        accent_hover: Color32::from_rgb(0x3f, 0x88, 0xff),
-        accent_soft: Color32::from_rgba_premultiplied(0x0a, 0x1c, 0x3a, 0xff),
-        on_accent: Color32::WHITE,
-        success: Color32::from_rgb(0x34, 0xc8, 0x78),
-        warning: Color32::from_rgb(0xf4, 0xb7, 0x40),
-        danger: Color32::from_rgb(0xef, 0x4f, 0x4f),
-        stage: Color32::from_rgb(0x04, 0x07, 0x0b),
+        bg: rgb(0x14161b),
+        rail: rgb(0x0e1014),
+        surface: rgb(0x1b1e25),
+        raised: rgb(0x252932),
+        hover: rgb(0x2e333e),
+        field: rgb(0x101217),
+        line: rgb(0x2d323d),
+        edge: rgb(0x6c7587),
+        text: rgb(0xf2f4f8),
+        text_2: rgb(0xb6bdca),
+        text_3: rgb(0x8f98a8),
+        blue: rgb(0x1f66e5),
+        blue_hover: rgb(0x2a70ee),
+        blue_pressed: rgb(0x1857c9),
+        link: rgb(0x7aabff),
+        soft: rgb(0x1a2b4d),
+        hero: rgb(0x1a58cb),
+        hero_text_2: rgb(0xdce8ff),
+        hero_line: rgb(0xa9c7ff),
+        ok: rgb(0x4cc98a),
+        warn: rgb(0xf0b84a),
+        warn_bg: rgb(0x33291a),
+        bad: rgb(0xff7b76),
+        red: rgb(0xc93434),
+        red_hover: rgb(0xd23b3b),
+        // rgba(6, 9, 16, .62), premultiplied.
+        scrim: Color32::from_rgba_premultiplied(4, 6, 10, 158),
+        stage: rgb(0x07090d),
     };
 
-    /// The light theme is not in the predecessor, which was dark-only. It is
-    /// derived from the same hues so the two read as one family rather than as
-    /// an inverted copy.
     pub const LIGHT: Self = Self {
-        bg_base: Color32::from_rgb(0xf6, 0xf7, 0xf9),
-        bg_surface: Color32::from_rgb(0xff, 0xff, 0xff),
-        bg_raised: Color32::from_rgb(0xf0, 0xf2, 0xf5),
-        bg_sunken: Color32::from_rgb(0xe4, 0xe8, 0xee),
-        bg_hover: Color32::from_rgb(0xe9, 0xed, 0xf3),
-        border: Color32::from_rgb(0xdd, 0xe2, 0xea),
-        border_strong: Color32::from_rgb(0xc4, 0xcc, 0xd8),
-        fg_primary: Color32::from_rgb(0x11, 0x17, 0x20),
-        fg_secondary: Color32::from_rgb(0x48, 0x52, 0x63),
-        fg_muted: Color32::from_rgb(0x7b, 0x85, 0x96),
-        accent: Color32::from_rgb(0x1a, 0x64, 0xe6),
-        accent_hover: Color32::from_rgb(0x15, 0x57, 0xcc),
-        accent_soft: Color32::from_rgb(0xe4, 0xed, 0xfd),
-        on_accent: Color32::WHITE,
-        success: Color32::from_rgb(0x15, 0x9b, 0x55),
-        warning: Color32::from_rgb(0xb5, 0x7d, 0x0b),
-        danger: Color32::from_rgb(0xd0, 0x30, 0x30),
-        // Still near-black: a remote screen is being letterboxed here whatever
-        // the surrounding UI is doing.
-        stage: Color32::from_rgb(0x0b, 0x0e, 0x13),
+        bg: rgb(0xf4f6fa),
+        rail: rgb(0xe6ebf4),
+        surface: rgb(0xffffff),
+        raised: rgb(0xedf1f7),
+        hover: rgb(0xe2e8f2),
+        field: rgb(0xffffff),
+        line: rgb(0xd5dce8),
+        edge: rgb(0x78839a),
+        text: rgb(0x121722),
+        text_2: rgb(0x434d5f),
+        text_3: rgb(0x586275),
+        link: rgb(0x1a57cc),
+        soft: rgb(0xdfe9fd),
+        hero: rgb(0x1f66e5),
+        hero_text_2: rgb(0xeef4ff),
+        ok: rgb(0x0f7a45),
+        warn: rgb(0x8a5700),
+        warn_bg: rgb(0xfdf1d8),
+        bad: rgb(0xb92626),
+        ..Self::DARK
     };
 
     pub fn for_theme(theme: remu_proto::Theme, system_is_dark: bool) -> Self {
@@ -119,35 +150,198 @@ impl Palette {
     pub fn is_dark(&self) -> bool {
         // Comparing against the known dark base is exact and cheap; there are
         // only ever two palettes.
-        self.bg_base == Self::DARK.bg_base
+        self.bg == Self::DARK.bg
+    }
+
+    /// Under something that floats: a dialog, a toast, a menu, the toolbar.
+    pub fn float(&self) -> Shadow {
+        Shadow {
+            offset: [0, 14],
+            blur: 36,
+            spread: 0,
+            color: if self.is_dark() {
+                Color32::from_black_alpha(128)
+            } else {
+                Color32::from_rgba_unmultiplied(0x18, 0x26, 0x46, 51)
+            },
+        }
+    }
+
+    /// Under a card the pointer has picked up.
+    pub fn lift(&self) -> Shadow {
+        Shadow {
+            offset: [0, 6],
+            blur: 16,
+            spread: 0,
+            color: if self.is_dark() {
+                Color32::from_black_alpha(90)
+            } else {
+                Color32::from_rgba_unmultiplied(0x18, 0x26, 0x46, 33)
+            },
+        }
     }
 }
 
-/// Spacing scale, in points. Layout code uses these rather than literals so
-/// density can be retuned in one place.
+/// The colours a desk's small screen can have. All carry white initials, in
+/// both themes.
+pub const TINTS: [Color32; 6] = [
+    rgb(0x1f66e5),
+    rgb(0x0f766e),
+    rgb(0x6d4bd1),
+    rgb(0xb0307e),
+    rgb(0x9a5b06),
+    rgb(0x4b5a70),
+];
+
+/// The colour a desk always has, so it is recognised before its name is read.
+pub fn tint(id: PeerId) -> Color32 {
+    TINTS[id.get() as usize % TINTS.len()]
+}
+
+/// Spacing scale, in points.
 pub mod space {
     pub const XS: f32 = 4.0;
     pub const SM: f32 = 8.0;
     pub const MD: f32 = 12.0;
-    pub const LG: f32 = 18.0;
-    pub const XL: f32 = 26.0;
+    pub const LG: f32 = 20.0;
+    pub const XL: f32 = 28.0;
+    /// Around a page, and what a narrow window has room for.
+    pub const PAGE: f32 = 36.0;
+    pub const PAGE_NARROW: f32 = 24.0;
 }
 
-/// Corner radii, matching the predecessor's `--radius-*` tokens.
 pub mod radius {
-    pub const SM: u8 = 4;
-    pub const MD: u8 = 8;
-    pub const LG: u8 = 14;
-    pub const PILL: u8 = 255;
+    pub const CONTROL: u8 = 8;
+    pub const LARGE: u8 = 10;
+    pub const CARD: u8 = 12;
+    pub const TOOLBAR: u8 = 16;
+    pub const DIALOG: u8 = 18;
 }
 
-/// Named text styles beyond egui's defaults.
-pub mod text {
-    /// Desk IDs and anything the user reads digit by digit.
-    pub const MONO_LARGE: f32 = 34.0;
-    pub const MONO_BODY: f32 = 13.0;
-    /// Small uppercase section headings.
-    pub const SECTION: f32 = 11.0;
+/// Seconds. Nothing here loops; the one thing that does is the calling
+/// indicator.
+pub mod motion {
+    pub const HOVER: f32 = 0.12;
+    pub const SWITCH: f32 = 0.14;
+    pub const LIFT: f32 = 0.16;
+    pub const DIALOG: f32 = 0.16;
+    pub const TOOLBAR: f32 = 0.20;
+    /// The solid screen moving over the outlined one.
+    pub const SCREEN: f32 = 0.26;
+}
+
+/// How far along something that is on or off has moved, eased for movement.
+pub fn ease(ctx: &Context, id: egui::Id, on: bool, seconds: f32) -> f32 {
+    ctx.animate_bool_with_time_and_easing(id, on, seconds, egui::emath::easing::exponential_out)
+}
+
+/// One row of the type table: a family, a size, a line height and a spacing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Face {
+    /// This desk's own ID, read out over the phone.
+    Id,
+    /// The same where the window is too narrow for it.
+    IdNarrow,
+    Title,
+    /// An ID as a title, in the incoming prompt.
+    TitleMono,
+    /// The connect field.
+    IdEntry,
+    Heading,
+    Body,
+    /// Buttons and names.
+    Strong,
+    /// A button that is the point of its screen.
+    StrongLarge,
+    Mono,
+    Small,
+    SmallStrong,
+    /// IDs on cards.
+    SmallMono,
+    /// Under an icon, in the rail and the toolbar.
+    Label,
+}
+
+impl Face {
+    fn spec(self) -> (Family, f32, f32, f32) {
+        match self {
+            Face::Id => (Family::MonoMedium, 52.0, 60.0, -1.0),
+            Face::IdNarrow => (Family::MonoMedium, 42.0, 50.0, -1.0),
+            Face::Title => (Family::Display, 22.0, 28.0, -0.2),
+            Face::TitleMono => (Family::MonoMedium, 22.0, 28.0, -0.4),
+            Face::IdEntry => (Family::Mono, 24.0, 32.0, 0.5),
+            Face::Heading => (Family::Semibold, 16.0, 22.0, 0.0),
+            Face::Body => (Family::Text, 14.0, 20.0, 0.0),
+            Face::Strong => (Family::Semibold, 14.0, 20.0, 0.0),
+            Face::StrongLarge => (Family::Semibold, 15.0, 20.0, 0.0),
+            Face::Mono => (Family::Mono, 14.0, 20.0, 0.0),
+            Face::Small => (Family::Text, 12.5, 18.0, 0.0),
+            Face::SmallStrong => (Family::Semibold, 12.5, 18.0, 0.0),
+            Face::SmallMono => (Family::Mono, 12.5, 18.0, 0.0),
+            Face::Label => (Family::Text, 11.5, 14.0, 0.0),
+        }
+    }
+
+    pub fn font(self, ctx: &Context) -> FontId {
+        let (family, size, ..) = self.spec();
+        FontId::new(size, fonts::family(ctx, family))
+    }
+
+    pub fn line(self) -> f32 {
+        self.spec().2
+    }
+
+    pub fn format(self, ctx: &Context, color: Color32) -> TextFormat {
+        let (_, _, line, spacing) = self.spec();
+        TextFormat {
+            font_id: self.font(ctx),
+            extra_letter_spacing: spacing,
+            line_height: Some(line),
+            color,
+            valign: Align::Center,
+            ..TextFormat::default()
+        }
+    }
+
+    pub fn rich(self, ctx: &Context, text: impl Into<String>, color: Color32) -> RichText {
+        let (_, _, line, spacing) = self.spec();
+        RichText::new(text)
+            .font(self.font(ctx))
+            .line_height(Some(line))
+            .extra_letter_spacing(spacing)
+            .color(color)
+    }
+
+    /// One line, cut with an ellipsis where `max_width` ends.
+    pub fn line_galley(
+        self,
+        ctx: &Context,
+        text: &str,
+        color: Color32,
+        max_width: f32,
+    ) -> Arc<Galley> {
+        let mut job = LayoutJob::single_section(text.to_owned(), self.format(ctx, color));
+        job.wrap = TextWrapping {
+            max_width: max_width.max(0.0),
+            max_rows: 1,
+            break_anywhere: true,
+            ..TextWrapping::default()
+        };
+        ctx.fonts_mut(|f| f.layout_job(job))
+    }
+
+    /// As many lines as `max_width` makes of it.
+    pub fn wrapped_galley(
+        self,
+        ctx: &Context,
+        text: &str,
+        color: Color32,
+        max_width: f32,
+    ) -> Arc<Galley> {
+        let mut job = LayoutJob::single_section(text.to_owned(), self.format(ctx, color));
+        job.wrap.max_width = max_width.max(0.0);
+        ctx.fonts_mut(|f| f.layout_job(job))
+    }
 }
 
 /// Applies the palette to an egui context.
@@ -156,8 +350,8 @@ pub mod text {
 /// style is registered against the matching theme *and* the preference is
 /// pinned. We resolve "system" ourselves in [`Palette::for_theme`] rather than
 /// letting egui do it, so that one concrete palette drives both egui and our
-/// own custom-painted widgets — otherwise the two can disagree mid-frame.
-pub fn apply(ctx: &egui::Context, palette: Palette) {
+/// own custom-painted widgets; otherwise the two can disagree mid-frame.
+pub fn apply(ctx: &Context, palette: Palette) {
     let egui_theme = if palette.is_dark() {
         egui::Theme::Dark
     } else {
@@ -166,25 +360,20 @@ pub fn apply(ctx: &egui::Context, palette: Palette) {
     ctx.set_theme(egui_theme);
 
     let mut style = (*ctx.style_of(egui_theme)).clone();
+    restyle(&mut style, &palette);
+    ctx.set_style_of(egui_theme, style);
+}
 
+/// The style for a part of the window that keeps a palette of its own: the
+/// session, which is dark whatever the theme.
+pub fn restyle(style: &mut egui::Style, palette: &Palette) {
+    use egui::FontFamily::{Monospace, Proportional};
     style.text_styles = [
-        (
-            TextStyle::Heading,
-            FontId::new(19.0, FontFamily::Proportional),
-        ),
-        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
-        (
-            TextStyle::Button,
-            FontId::new(14.0, FontFamily::Proportional),
-        ),
-        (
-            TextStyle::Small,
-            FontId::new(11.5, FontFamily::Proportional),
-        ),
-        (
-            TextStyle::Monospace,
-            FontId::new(13.0, FontFamily::Monospace),
-        ),
+        (TextStyle::Heading, FontId::new(16.0, Proportional)),
+        (TextStyle::Body, FontId::new(14.0, Proportional)),
+        (TextStyle::Button, FontId::new(14.0, Proportional)),
+        (TextStyle::Small, FontId::new(12.5, Proportional)),
+        (TextStyle::Monospace, FontId::new(14.0, Monospace)),
     ]
     .into();
 
@@ -194,92 +383,58 @@ pub fn apply(ctx: &egui::Context, palette: Palette) {
         Visuals::light()
     };
 
-    visuals.override_text_color = Some(palette.fg_primary);
-    visuals.panel_fill = palette.bg_base;
-    visuals.window_fill = palette.bg_surface;
-    visuals.extreme_bg_color = palette.bg_raised;
-    visuals.faint_bg_color = palette.bg_raised;
-    visuals.hyperlink_color = palette.accent;
-    visuals.warn_fg_color = palette.warning;
-    visuals.error_fg_color = palette.danger;
-    visuals.selection.bg_fill = palette.accent_soft;
-    visuals.selection.stroke = Stroke::new(1.0, palette.accent);
+    visuals.override_text_color = Some(palette.text);
+    visuals.weak_text_color = Some(palette.text_3);
+    visuals.panel_fill = palette.bg;
+    // Menus and tooltips; the dialogs bring their own frame.
+    visuals.window_fill = palette.raised;
+    visuals.extreme_bg_color = palette.field;
+    visuals.faint_bg_color = palette.raised;
+    visuals.hyperlink_color = palette.link;
+    visuals.warn_fg_color = palette.warn;
+    visuals.error_fg_color = palette.bad;
+    visuals.selection.bg_fill = palette.blue;
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.text_cursor.stroke = Stroke::new(2.0, palette.link);
 
-    let r = CornerRadius::same(radius::SM);
+    let r = CornerRadius::same(radius::CONTROL);
+    let paint = |w: &mut egui::style::WidgetVisuals, fill, ink| {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = Stroke::NONE;
+        w.fg_stroke = Stroke::new(1.0, ink);
+        w.corner_radius = r;
+        w.expansion = 0.0;
+    };
+    paint(
+        &mut visuals.widgets.noninteractive,
+        palette.surface,
+        palette.text_2,
+    );
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.line);
+    paint(&mut visuals.widgets.inactive, palette.raised, palette.text);
+    paint(&mut visuals.widgets.hovered, palette.hover, palette.text);
+    paint(&mut visuals.widgets.active, palette.line, palette.text);
+    paint(&mut visuals.widgets.open, palette.hover, palette.text);
 
-    // Non-interactive: labels and panel bodies. No visible frame at all —
-    // egui's default outlines every widget, which is what makes an unstyled
-    // egui app read as a debug tool.
-    visuals.widgets.noninteractive.bg_fill = palette.bg_surface;
-    visuals.widgets.noninteractive.weak_bg_fill = palette.bg_surface;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.fg_secondary);
-    visuals.widgets.noninteractive.corner_radius = r;
-
-    visuals.widgets.inactive.bg_fill = palette.bg_sunken;
-    visuals.widgets.inactive.weak_bg_fill = palette.bg_sunken;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.fg_primary);
-    visuals.widgets.inactive.corner_radius = r;
-
-    visuals.widgets.hovered.bg_fill = palette.bg_hover;
-    visuals.widgets.hovered.weak_bg_fill = palette.bg_hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.border_strong);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.fg_primary);
-    visuals.widgets.hovered.corner_radius = r;
-
-    visuals.widgets.active.bg_fill = palette.accent;
-    visuals.widgets.active.weak_bg_fill = palette.accent;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.on_accent);
-    visuals.widgets.active.corner_radius = r;
-
-    visuals.widgets.open.bg_fill = palette.bg_raised;
-    visuals.widgets.open.weak_bg_fill = palette.bg_raised;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, palette.border_strong);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, palette.fg_primary);
-    visuals.widgets.open.corner_radius = r;
-
-    visuals.window_corner_radius = CornerRadius::same(radius::MD);
-    visuals.menu_corner_radius = CornerRadius::same(radius::MD);
-    visuals.window_stroke = Stroke::new(1.0, palette.border);
-    visuals.popup_shadow.color = Color32::from_black_alpha(140);
-    visuals.window_shadow.color = Color32::from_black_alpha(140);
+    visuals.window_corner_radius = CornerRadius::same(radius::CARD);
+    visuals.menu_corner_radius = CornerRadius::same(radius::CARD);
+    visuals.window_stroke = Stroke::NONE;
+    visuals.popup_shadow = palette.float();
+    visuals.window_shadow = palette.float();
 
     style.visuals = visuals;
     // Wrap by default. egui's default is to let a long label grow its parent,
-    // which in a two-column settings page pushed the right-hand card straight
-    // off the edge of the window and clipped every hint in it.
+    // which pushes whatever is beside it off the edge of the window.
     style.wrap_mode = Some(egui::TextWrapMode::Wrap);
     style.spacing.item_spacing = egui::vec2(space::SM, space::SM);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    style.spacing.window_margin = egui::Margin::same(space::LG as i8);
-    style.spacing.menu_margin = egui::Margin::same(space::SM as i8);
-    style.spacing.indent = space::LG;
-    style.spacing.scroll.bar_width = 9.0;
-    style.spacing.interact_size.y = 28.0;
-
-    ctx.set_style_of(egui_theme, style);
-}
-
-/// A dot whose colour encodes connection health, as used in status pills.
-pub fn status_color(palette: &Palette, status: StatusTone) -> Color32 {
-    match status {
-        StatusTone::Good => palette.success,
-        StatusTone::Working => palette.accent,
-        StatusTone::Warn => palette.warning,
-        StatusTone::Bad => palette.danger,
-        StatusTone::Idle => palette.fg_muted,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusTone {
-    Good,
-    Working,
-    Warn,
-    Bad,
-    Idle,
+    style.spacing.button_padding = egui::vec2(14.0, 8.0);
+    style.spacing.menu_margin = egui::Margin::same(6);
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 9.0,
+        ..egui::style::ScrollStyle::floating()
+    };
+    style.interaction.tooltip_delay = 0.4;
 }
 
 #[cfg(test)]
@@ -317,33 +472,64 @@ mod tests {
     }
 
     #[test]
-    fn dark_palette_matches_the_predecessor_css_tokens() {
-        // These exact values come from the Svelte app's app.css. Drifting from
-        // them silently is how two products stop looking like one product.
-        assert_eq!(Palette::DARK.bg_base, Color32::from_rgb(0x0c, 0x0e, 0x12));
-        assert_eq!(Palette::DARK.accent, Color32::from_rgb(0x2f, 0x7b, 0xff));
-        assert_eq!(Palette::DARK.danger, Color32::from_rgb(0xef, 0x4f, 0x4f));
-        assert_eq!(Palette::DARK.success, Color32::from_rgb(0x34, 0xc8, 0x78));
+    fn text_is_legible_wherever_it_is_put_in_both_themes() {
+        for (theme, p) in [("dark", Palette::DARK), ("light", Palette::LIGHT)] {
+            let grounds = [
+                ("bg", p.bg),
+                ("surface", p.surface),
+                ("raised", p.raised),
+                ("field", p.field),
+                ("rail", p.rail),
+            ];
+            for (ink, color) in [
+                ("text", p.text),
+                ("text_2", p.text_2),
+                ("text_3", p.text_3),
+                ("link", p.link),
+                ("ok", p.ok),
+                ("warn", p.warn),
+                ("bad", p.bad),
+            ] {
+                for (ground, fill) in grounds {
+                    let c = contrast(color, fill);
+                    assert!(c >= 4.5, "{theme}: {ink} on {ground} is {c:.2}");
+                }
+            }
+            for (ground, fill) in grounds.into_iter().take(4) {
+                let c = contrast(p.edge, fill);
+                assert!(c >= 3.0, "{theme}: edge on {ground} is {c:.2}");
+            }
+            assert!(
+                contrast(p.text_2, p.hover) >= 4.5,
+                "{theme}: text_2 on hover"
+            );
+            assert!(
+                contrast(p.text, p.warn_bg) >= 4.5,
+                "{theme}: the warning note"
+            );
+            assert!(contrast(p.hero_text_2, p.hero) >= 4.5, "{theme}: hero text");
+            assert!(
+                contrast(p.hero_line, p.hero) >= 3.0,
+                "{theme}: hero outline"
+            );
+        }
     }
 
     #[test]
-    fn text_is_legible_against_its_background_in_both_themes() {
-        // Guards against a future palette edit that quietly makes secondary
-        // text unreadable. Uses WCAG relative luminance contrast.
-        for (name, p) in [("dark", Palette::DARK), ("light", Palette::LIGHT)] {
-            assert!(
-                contrast(p.fg_primary, p.bg_base) >= 7.0,
-                "{name}: primary text contrast too low"
-            );
-            assert!(
-                contrast(p.fg_secondary, p.bg_surface) >= 4.5,
-                "{name}: secondary text contrast too low"
-            );
-            assert!(
-                contrast(p.on_accent, p.accent) >= 3.0,
-                "{name}: text on accent is unreadable"
-            );
+    fn white_is_legible_on_every_fill_that_carries_it() {
+        let p = Palette::DARK;
+        let fills = [p.blue, p.blue_hover, p.blue_pressed, p.red, p.red_hover];
+        for fill in fills.into_iter().chain(TINTS) {
+            let c = contrast(Color32::WHITE, fill);
+            assert!(c >= 4.5, "white on {fill:?} is {c:.2}");
         }
+    }
+
+    #[test]
+    fn a_desk_keeps_its_colour() {
+        let id = PeerId::new(987_654_321).unwrap();
+        assert_eq!(tint(id), tint(id));
+        assert!(TINTS.contains(&tint(id)));
     }
 
     fn contrast(a: Color32, b: Color32) -> f32 {

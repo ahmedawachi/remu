@@ -1,0 +1,63 @@
+[package]
+name = "remu-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "What a computer plays, captured, carried as Opus and played on another."
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+# libopus 1.3.1 itself, translated to Rust. The bindings to the C library all
+# need cmake or a prebuilt binary, and neither is on every machine that builds
+# this.
+unsafe-libopus = "0.2"
+
+# Capture is ScreenCaptureKit, which needs only the permission sharing the
+# screen already has. Playing is the system's default-output audio unit. Not
+# cpal on this system: it names CoreAudio functions that came with macOS 14.2,
+# and an app that names them does not start on the 13.1 Remu supports.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_toolbox"] }
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGWindow"] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+    "std",
+    "CMBlockBuffer",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+    "objc2",
+    "objc2-core-audio-types",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSObject", "NSString"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "dispatch2",
+    "objc2-core-media",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = "0.18.2"
+
+# The PulseAudio protocol spoken directly, which PipeWire answers too. No
+# library to install: cpal on Linux would need ALSA's.
+[target.'cfg(target_os = "linux")'.dependencies]
+pulseaudio = "0.3.2"
+futures-executor = "0.3"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The Linux side of this is tried against a socket here too.
+pulseaudio = "0.3.2"
+futures-executor = "0.3"
+# Buffers like ScreenCaptureKit's are made in the tests through this.
+objc2-core-media = { version = "0.3", default-features = false, features = ["CMBase"] }

@@ -17,20 +17,32 @@ use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Stroke, Stro
 use egui_kittest::Harness;
 use remu_desk::theme::Palette;
 
-fn media_dir() -> PathBuf {
-    // CARGO_MANIFEST_DIR is <repo>/crates/remu-desk.
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/media")
-        .canonicalize()
-        .unwrap_or_else(|_| {
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/media");
-            std::fs::create_dir_all(&dir).expect("create docs/media");
-            dir
-        })
+/// A directory in the repository, created if a checkout has not got it yet.
+///
+/// `CARGO_MANIFEST_DIR` is `<repo>/crates/remu-desk`, so every caller passes a
+/// path relative to that.
+fn repo_dir(relative: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("create {relative}: {err}"));
+    dir.canonicalize().unwrap_or(dir)
 }
 
-/// Renders `draw` at `size` and writes it as a PNG.
+fn media_dir() -> PathBuf {
+    repo_dir("../../docs/media")
+}
+
+/// Renders `draw` at `size` and writes it as a PNG under `docs/media`.
 fn render(name: &str, size: egui::Vec2, draw: impl Fn(&egui::Painter, Rect) + Send + 'static) {
+    render_into(media_dir(), name, size, draw);
+}
+
+/// Renders `draw` at `size` and writes it as a PNG into `dir`.
+fn render_into(
+    dir: PathBuf,
+    name: &str,
+    size: egui::Vec2,
+    draw: impl Fn(&egui::Painter, Rect) + Send + 'static,
+) {
     let mut harness = Harness::builder().with_size(size).build_ui(move |ui| {
         remu_desk::fonts::install(ui.ctx());
         let rect = ui.max_rect();
@@ -40,8 +52,6 @@ fn render(name: &str, size: egui::Vec2, draw: impl Fn(&egui::Painter, Rect) + Se
     harness.run();
 
     let image = harness.render().expect("render the frame");
-    let dir = media_dir();
-    std::fs::create_dir_all(&dir).expect("create docs/media");
     let path = dir.join(format!("{name}.png"));
     image.save(&path).expect("write png");
     println!("wrote {}", path.display());
@@ -50,7 +60,7 @@ fn render(name: &str, size: egui::Vec2, draw: impl Fn(&egui::Painter, Rect) + Se
 /// The rounded-square mark: a desk seen from another desk.
 fn draw_mark(painter: &egui::Painter, rect: Rect, corner: u8) {
     let p = Palette::DARK;
-    painter.rect_filled(rect, CornerRadius::same(corner), p.accent);
+    painter.rect_filled(rect, CornerRadius::same(corner), p.blue);
 
     // Two overlapping screens: the near one solid, the far one outlined, which
     // is the whole idea of the product in one glyph.
@@ -63,13 +73,17 @@ fn draw_mark(painter: &egui::Painter, rect: Rect, corner: u8) {
         rect.min + vec2(unit * 3.6, unit * 4.0),
         vec2(unit * 4.4, unit * 3.2),
     );
+    // The screens' own corners scale with the mark like everything else in it:
+    // 2 px at the README's 224 px, so the icon master is the same drawing
+    // rather than the same shape with sharper corners.
+    let screen_corner = CornerRadius::same((rect.width() / 112.0).round() as u8);
     painter.rect_stroke(
         far,
-        CornerRadius::same(2),
+        screen_corner,
         Stroke::new(unit * 0.42, Color32::from_white_alpha(150)),
         StrokeKind::Inside,
     );
-    painter.rect_filled(near, CornerRadius::same(2), Color32::WHITE);
+    painter.rect_filled(near, screen_corner, Color32::WHITE);
 }
 
 #[test]
@@ -80,12 +94,34 @@ fn mark() {
     });
 }
 
+/// The master the platform icons are cut from.
+///
+/// 1024 is the largest slot macOS asks for and no `.icns` or `.ico` size is
+/// bigger, so the packaging scripts only ever scale it down. Rendering it
+/// rather than upscaling `mark.png` is the point: the mark is drawn, not a
+/// raster, so there is no reason for an app icon to be soft.
+#[test]
+#[ignore = "writes packaging/icons; run with --ignored to regenerate"]
+fn app_icon() {
+    render_into(
+        repo_dir("../../packaging/icons"),
+        "icon-1024",
+        vec2(1024.0, 1024.0),
+        |painter, rect| {
+            // Proportional to `mark` at four times the scale. The harness wraps
+            // every render in a fixed 8 px margin that does not scale, so the
+            // mark's 16 px inset (8 + 8) becomes 8 + 56 here, not 8 + 32.
+            draw_mark(painter, rect.shrink(56.0), 224);
+        },
+    );
+}
+
 #[test]
 #[ignore = "writes docs/media; run with --ignored to regenerate"]
 fn banner() {
     render("banner", vec2(1200.0, 340.0), |painter, rect| {
         let p = Palette::DARK;
-        painter.rect_filled(rect, CornerRadius::ZERO, p.bg_base);
+        painter.rect_filled(rect, CornerRadius::ZERO, p.bg);
 
         // A wide, very low-alpha accent wash behind the wordmark keeps the
         // banner from reading as a flat black bar.
@@ -99,7 +135,7 @@ fn banner() {
             painter.rect_filled(
                 band,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha),
+                Color32::from_rgba_unmultiplied(p.blue.r(), p.blue.g(), p.blue.b(), alpha),
             );
         }
 
@@ -109,7 +145,7 @@ fn banner() {
             .layout_no_wrap(
                 "Remote desktop that owns its own pixels".to_owned(),
                 FontId::proportional(25.0),
-                p.fg_secondary,
+                p.text_2,
             )
             .rect
             .width()
@@ -119,7 +155,7 @@ fn banner() {
                         "Rust  ·  WebRTC  ·  self-hosted relay  ·  macOS · Windows · Linux"
                             .to_owned(),
                         FontId::proportional(16.0),
-                        p.fg_muted,
+                        p.text_3,
                     )
                     .rect
                     .width(),
@@ -135,32 +171,32 @@ fn banner() {
             Align2::LEFT_CENTER,
             "Remu",
             FontId::proportional(78.0),
-            p.fg_primary,
+            p.text,
         );
         painter.text(
             pos2(text_x + 4.0, rect.center().y + 26.0),
             Align2::LEFT_CENTER,
             "Remote desktop that owns its own pixels",
             FontId::proportional(25.0),
-            p.fg_secondary,
+            p.text_2,
         );
         painter.text(
             pos2(text_x + 4.0, rect.center().y + 66.0),
             Align2::LEFT_CENTER,
             "Rust  ·  WebRTC  ·  self-hosted relay  ·  macOS · Windows · Linux",
             FontId::proportional(16.0),
-            p.fg_muted,
+            p.text_3,
         );
 
-        // A hairline of accent along the bottom edge, the same device the
-        // sidebar uses to mark the active row.
+        // A hairline of accent along the bottom edge, to
+        // close the banner off from the page.
         painter.rect_filled(
             Rect::from_min_size(
                 pos2(rect.left(), rect.bottom() - 4.0),
                 vec2(rect.width(), 4.0),
             ),
             CornerRadius::ZERO,
-            p.accent,
+            p.blue,
         );
     });
 }
@@ -174,12 +210,13 @@ fn screenshots() {
     let dir = media_dir();
     std::fs::create_dir_all(&dir).expect("create docs/media");
     for name in [
-        "new_connection",
-        "new_connection_light",
-        "settings",
-        "recent",
-        "address_book",
-        "incoming_request",
+        "home",
+        "home_light",
+        "session",
+        "session_files",
+        "settings_access",
+        "desks",
+        "incoming",
     ] {
         let from = snapshots.join(format!("{name}.png"));
         let to = dir.join(format!("screenshot-{name}.png"));

@@ -20,8 +20,14 @@ crossbeam-channel = { workspace = true }
 bytes = { workspace = true }
 rfd = { workspace = true }
 remu-input = { workspace = true }
+remu-clipboard = { workspace = true }
+remu-autostart = { workspace = true }
+remu-audio = { workspace = true }
+remu-notify = { workspace = true }
+remu-update = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
+egui-phosphor = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
@@ -29,10 +35,37 @@ directories = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
+# For the trait the clipboard's side of a session talks to the connection
+# through, so that it can be tried without one.
+async-trait = "0.1"
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+chrono = { workspace = true }
 keyring = { version = "4.2.0", features = ["apple-native-keyring-store", "windows-native-keyring-store"] }
 
+[build-dependencies]
+# Not target-gated: a `[target.'cfg(...)'.build-dependencies]` entry is resolved
+# against the HOST, so gating it there would drop the crate exactly when
+# cross-compiling to Windows. build.rs checks the real target instead.
+# `toml` is the only default feature and would pull a parser in to read
+# metadata this build script sets explicitly.
+winresource = { version = "0.1", default-features = false }
+
 [dev-dependencies]
+remu-clipboard = { workspace = true, features = ["fake"] }
 remu-relay = { path = "../remu-relay" }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
+# The transfer tasks are tested against a real directory and a fake bulk
+# channel, which implements remu-session's trait the way it is declared.
+tempfile = "3"
+parking_lot = { workspace = true }
+# A website to update from, with a certificate from a throwaway authority and a
+# notice signed with a throwaway key. On ring, never the aws-lc default.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
 egui_kittest = { version = "0.35.0", features = ["snapshot", "wgpu"] }

@@ -92,8 +92,10 @@ pub trait VideoEncoder: Send {
     ///
     /// `stride` is the byte distance between row starts and may exceed
     /// `width * 4`. Dimensions that differ from the current [`config`] cause
-    /// the encoder to reconfigure itself and emit a keyframe, so a mid-session
-    /// monitor switch needs no special handling from the caller.
+    /// the encoder to reconfigure itself and emit a keyframe. A switch between
+    /// two displays of the same size changes nothing this method can see, so
+    /// a caller changing sources has to ask for the keyframe itself, or start
+    /// a fresh encoder.
     ///
     /// `Ok(None)` means the encoder produced no packet for this frame, which is
     /// normal and means the viewer should keep showing the previous picture.
@@ -122,6 +124,18 @@ pub trait VideoDecoder: Send {
     /// `Ok(None)` means "need more data" — the usual answer while parameter
     /// sets have arrived but the first keyframe has not.
     fn decode(&mut self, annexb: &[u8]) -> Result<Option<DecodedFrame>, CodecError>;
+}
+
+/// The longest edge a frame may have, landscape or portrait.
+pub const MAX_LONG_EDGE: u32 = h264::MAX_LONG_EDGE;
+/// The shortest edge's limit: 3840x2160 fits, 3456x2234 does not.
+pub const MAX_SHORT_EDGE: u32 = h264::MAX_SHORT_EDGE;
+
+/// Whether frames of this size can be encoded, by the same rule [`encoder`]
+/// and [`VideoEncoder::encode`] apply, so a caller can refuse a source
+/// before building anything for it.
+pub fn check_encodable(width: u32, height: u32) -> Result<(), CodecError> {
+    h264::check_dimensions(width, height)
 }
 
 /// Creates the host-side encoder.
@@ -360,6 +374,24 @@ mod tests {
             4_000,
             "config must not be clobbered"
         );
+    }
+
+    #[test]
+    fn check_encodable_refuses_exactly_what_the_encoder_would_refuse() {
+        for (w, h) in [(3840, 2160), (2160, 3840), (1920, 1080), (2, 2)] {
+            assert_eq!(check_encodable(w, h), Ok(()), "{w}x{h}");
+            assert!(encoder(config(w, h)).is_ok(), "{w}x{h}");
+        }
+        for (w, h) in [
+            (3456, 2234),
+            (5120, 2880),
+            (3840, 2400),
+            (0, 0),
+            (1921, 1080),
+        ] {
+            let refused = check_encodable(w, h).expect_err("refused");
+            assert_eq!(encoder(config(w, h)).err(), Some(refused), "{w}x{h}");
+        }
     }
 
     #[test]

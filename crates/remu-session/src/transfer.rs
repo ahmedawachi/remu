@@ -50,7 +50,7 @@ pub const BULK_HIGH_WATER_BYTES: usize = 64 * BULK_CHUNK_BYTES;
 const DRAIN_POLL: Duration = Duration::from_millis(10);
 
 /// Suffix attempts before giving up on finding an unused filename.
-const MAX_NAME_ATTEMPTS: u32 = 1_000;
+pub(crate) const MAX_NAME_ATTEMPTS: u32 = 1_000;
 
 /// The MIME type announced for outgoing files.
 ///
@@ -91,6 +91,24 @@ impl BulkSink for crate::PeerSession {
 
     fn buffered_bulk_bytes(&self) -> usize {
         crate::PeerSession::buffered_bulk_bytes(self)
+    }
+}
+
+/// Waits until the channel has room for another chunk, or the transfer is
+/// cancelled.
+pub(crate) async fn wait_for_room<S: BulkSink + ?Sized>(
+    sink: &S,
+    cancel: &CancelToken,
+    transfer_id: Uuid,
+) -> Result<(), SessionError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SessionError::TransferCancelled { transfer_id });
+        }
+        if sink.buffered_bulk_bytes() <= BULK_HIGH_WATER_BYTES {
+            return Ok(());
+        }
+        tokio::time::sleep(DRAIN_POLL).await;
     }
 }
 
@@ -149,18 +167,26 @@ pub struct FileSender {
 impl FileSender {
     /// Opens `path` to read its size and name. The contents are not read until
     /// [`stream`](Self::stream).
+    ///
+    /// Only regular files are sent. The metadata follows symlinks, so a link
+    /// to a file still sends; a directory, FIFO, socket or device is refused
+    /// here, with a reason, rather than later: opening a FIFO blocks until
+    /// something writes to it, which would hang the send forever, and a
+    /// device such as `/dev/zero` reports a length of zero.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path = path.as_ref().to_path_buf();
         let metadata = tokio::fs::metadata(&path)
             .await
             .map_err(|source| io_error(&path, source))?;
-        if metadata.is_dir() {
+        if !metadata.is_file() {
+            let why = if metadata.is_dir() {
+                "a folder cannot be sent this way; copy it and paste it on the other desk"
+            } else {
+                "only regular files can be sent"
+            };
             return Err(io_error(
                 &path,
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "directories cannot be sent",
-                ),
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, why),
             ));
         }
         // The local filename is sanitized too: it is about to become a
@@ -230,10 +256,19 @@ impl FileSender {
     /// The digest is computed from the bytes as they stream, so it describes
     /// what was actually sent rather than a second read of a file that may have
     /// changed underneath us.
+    ///
+    /// Sends exactly the size [`file_meta`](Self::file_meta) announced. A file
+    /// that grows while it is being sent — a log being written — stops at the
+    /// announced size rather than overrunning it, which the receiver would
+    /// refuse; one that shrinks fails with an I/O error naming the file, since
+    /// the receiver could only ever report it as truncated.
+    ///
+    /// `progress` is `Send` so the whole future is, and can be spawned onto a
+    /// multi-threaded runtime rather than holding up whatever awaits it.
     pub async fn stream<S: BulkSink + ?Sized>(
         &self,
         sink: &S,
-        progress: &mut dyn FnMut(TransferProgress),
+        progress: &mut (dyn FnMut(TransferProgress) + Send),
     ) -> Result<String, SessionError> {
         let mut file = File::open(&self.path)
             .await
@@ -253,11 +288,28 @@ impl FileSender {
                 tokio::time::sleep(DRAIN_POLL).await;
             }
 
-            let read = read_chunk(&mut file, &mut buffer)
+            let remaining = self.size - transferred;
+            if remaining == 0 {
+                break;
+            }
+            let want = buffer
+                .len()
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            let read = read_chunk(&mut file, &mut buffer[..want])
                 .await
                 .map_err(|source| io_error(&self.path, source))?;
             if read == 0 {
-                break;
+                let source = std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "the file got shorter while it was being sent ({transferred} of {} bytes)",
+                        self.size
+                    ),
+                );
+                progress(
+                    self.progress(transferred, TransferState::Failed(TransferError::Cancelled)),
+                );
+                return Err(io_error(&self.path, source));
             }
 
             hasher.update(&buffer[..read]);
@@ -283,7 +335,7 @@ impl FileSender {
     fn check_cancelled(
         &self,
         transferred: u64,
-        progress: &mut dyn FnMut(TransferProgress),
+        progress: &mut (dyn FnMut(TransferProgress) + Send),
     ) -> Result<(), SessionError> {
         if !self.cancel.is_cancelled() {
             return Ok(());
@@ -559,7 +611,7 @@ impl Drop for FileReceiver {
 /// point; taking that as end-of-file would cut the file short, and taking it as
 /// a chunk boundary would send far more, far smaller chunks than the framing is
 /// sized for.
-async fn read_chunk(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) async fn read_chunk(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buffer.len() {
         let read = file.read(&mut buffer[filled..]).await?;
@@ -605,14 +657,14 @@ async fn reserve_name(dir: &Path, name: &str) -> Result<PathBuf, SessionError> {
 /// `report.pdf` + 2 -> `report (2).pdf`; a name with no extension just gets the
 /// suffix. The split is on the last dot, matching what a file manager shows as
 /// the extension.
-fn disambiguate(name: &str, attempt: u32) -> String {
+pub(crate) fn disambiguate(name: &str, attempt: u32) -> String {
     match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() => format!("{stem} ({attempt}).{extension}"),
         _ => format!("{name} ({attempt})"),
     }
 }
 
-fn io_error(path: &Path, source: std::io::Error) -> SessionError {
+pub(crate) fn io_error(path: &Path, source: std::io::Error) -> SessionError {
     SessionError::Io {
         path: path.display().to_string(),
         source,
@@ -675,6 +727,79 @@ mod tests {
         let path = dir.join(name);
         tokio::fs::write(&path, bytes).await.expect("write fixture");
         path
+    }
+
+    #[tokio::test]
+    async fn a_file_that_grows_while_it_is_sent_stops_at_the_announced_size() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let announced = body(2 * BULK_CHUNK_BYTES + 5);
+        let path = write_temp_file(dir.path(), "app.log", &announced).await;
+        let sender = FileSender::open(&path).await.expect("open");
+
+        // A log keeps being written after the transfer was announced.
+        let mut grown = announced.clone();
+        grown.extend(body(3 * BULK_CHUNK_BYTES));
+        tokio::fs::write(&path, &grown)
+            .await
+            .expect("grow the file");
+
+        let sink = RecordingSink::default();
+        let sent_digest = sender.stream(&sink, &mut |_| {}).await.expect("streamed");
+
+        let sent: Vec<u8> = sink
+            .chunks
+            .lock()
+            .iter()
+            .flat_map(|(_, c)| c.clone())
+            .collect();
+        assert_eq!(
+            sent.len() as u64,
+            sender.size(),
+            "exactly what was announced"
+        );
+        assert_eq!(sent, announced);
+        assert_eq!(sent_digest, digest(&announced));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_shrinks_while_it_is_sent_fails_and_names_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_temp_file(dir.path(), "draft.txt", &body(3 * BULK_CHUNK_BYTES)).await;
+        let sender = FileSender::open(&path).await.expect("open");
+        tokio::fs::write(&path, body(BULK_CHUNK_BYTES))
+            .await
+            .expect("shrink the file");
+
+        let sink = RecordingSink::default();
+        let mut states = Vec::new();
+        let result = sender.stream(&sink, &mut |p| states.push(p.state)).await;
+        match result {
+            Err(SessionError::Io { path: reported, .. }) => {
+                assert!(reported.ends_with("draft.txt"), "{reported}")
+            }
+            other => panic!("expected an I/O error for the shrunk file, got {other:?}"),
+        }
+        assert!(matches!(states.last(), Some(TransferState::Failed(_))));
+    }
+
+    #[test]
+    fn a_stream_can_be_spawned_onto_a_multi_threaded_runtime() {
+        // Compiles only if the future is Send, which tokio::spawn requires and
+        // which a non-Send progress callback used to rule out.
+        fn assert_send<T: Send>(_: &T) {}
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = write_temp_file(dir.path(), "a.bin", b"abc").await;
+            let sender = FileSender::open(&path).await.expect("open");
+            let sink = std::sync::Arc::new(RecordingSink::default());
+            let mut progress = |_: TransferProgress| {};
+            let future = sender.stream(&*sink, &mut progress);
+            assert_send(&future);
+            future.await.expect("streamed");
+        });
     }
 
     #[tokio::test]
@@ -1158,7 +1283,54 @@ mod tests {
     async fn a_directory_cannot_be_sent_as_a_file() {
         let dir = tempfile::tempdir().expect("temp dir");
         let err = FileSender::open(dir.path()).await.expect_err("not a file");
-        assert!(matches!(err, SessionError::Io { .. }), "unexpected: {err}");
+        match err {
+            SessionError::Io { source, .. } => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(source.to_string().contains("a folder"), "{source}");
+            }
+            other => panic!("unexpected: {other}"),
+        }
+    }
+
+    /// A socket, like a FIFO, would block the reader or report no length;
+    /// either way it is refused up front rather than hanging the send.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_cannot_be_sent_as_a_file() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("remu.sock");
+        let _listener = UnixListener::bind(&path).expect("bind a socket");
+        let opened = tokio::time::timeout(Duration::from_secs(5), FileSender::open(&path))
+            .await
+            .expect("opening a socket must not block");
+        match opened {
+            Err(SessionError::Io { source, .. }) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            other => panic!("a socket was accepted as a file: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_regular_file_still_sends() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("real.txt");
+        std::fs::write(&target, b"linked").expect("write the target");
+        let link = dir.path().join("link.txt");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).expect("make a symlink");
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            // Creating symlinks needs developer mode or elevation on Windows.
+            return;
+        }
+        let sender = FileSender::open(&link)
+            .await
+            .expect("a link to a file sends");
+        assert_eq!(sender.size(), 6);
+        assert_eq!(sender.name(), "link.txt");
     }
 
     #[test]

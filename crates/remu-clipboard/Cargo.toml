@@ -1,0 +1,32 @@
+[package]
+name = "remu-clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "This computer's clipboard: text, pictures and files, and when it changed."
+
+[features]
+# A clipboard in memory, for the tests of what uses one.
+fake = []
+
+[dependencies]
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+image = { workspace = true }
+arboard = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# What arboard does not offer: whether the clipboard changed, and whether macOS
+# would ask the user about reading it. The same versions arboard uses.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+clipboard-win = "5.4"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# Pure Rust, and already here through arboard. XFixes is the extension that
+# says when the clipboard gets a new owner.
+x11rb = { version = "0.13", features = ["xfixes"] }
