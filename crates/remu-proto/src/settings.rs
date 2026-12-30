@@ -164,6 +164,8 @@ pub struct Settings {
     /// Whether pushing the pointer against the edge of the remote screen
     /// moves to the display that stands there.
     pub follow_displays: bool,
+    /// Whether Remu asks its website once a day if there is a newer version.
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -197,6 +199,7 @@ impl Default for Settings {
             notify_sound: true,
             notifications_asked: false,
             follow_displays: false,
+            check_for_updates: true,
         }
     }
 }
@@ -342,6 +345,7 @@ mod tests {
             s.mac_setup_auto_open,
             "a file from before the field still opens System Settings by itself"
         );
+        assert!(s.check_for_updates);
     }
 
     #[test]

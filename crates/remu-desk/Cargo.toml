@@ -24,6 +24,7 @@ remu-clipboard = { workspace = true }
 remu-autostart = { workspace = true }
 remu-audio = { workspace = true }
 remu-notify = { workspace = true }
+remu-update = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui-phosphor = { workspace = true }
@@ -59,4 +60,12 @@ tracing-subscriber = { workspace = true }
 # channel, which implements remu-session's trait the way it is declared.
 tempfile = "3"
 parking_lot = { workspace = true }
+# A website to update from, with a certificate from a throwaway authority and a
+# notice signed with a throwaway key. On ring, never the aws-lc default.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
 egui_kittest = { version = "0.35.0", features = ["snapshot", "wgpu"] }

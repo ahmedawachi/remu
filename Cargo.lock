@@ -2494,6 +2494,7 @@ dependencies = [
  "pin-project-lite",
  "smallvec",
  "tokio",
+ "want",
 ]
 
 [[package]]
@@ -4516,7 +4517,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remu-audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "block2 0.6.2",
  "bytes",
@@ -4539,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "remu-autostart"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "directories",
  "tempfile",
@@ -4549,7 +4550,7 @@ dependencies = [
 
 [[package]]
 name = "remu-capture"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "core-graphics 0.25.0",
  "remu-proto",
@@ -4564,7 +4565,7 @@ dependencies = [
 
 [[package]]
 name = "remu-clipboard"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "arboard",
  "clipboard-win",
@@ -4579,7 +4580,7 @@ dependencies = [
 
 [[package]]
 name = "remu-codec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "openh264",
  "thiserror 2.0.20",
@@ -4588,19 +4589,23 @@ dependencies = [
 
 [[package]]
 name = "remu-desk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bytes",
  "chrono",
  "crossbeam-channel",
  "directories",
+ "ed25519-dalek",
  "eframe",
  "egui",
  "egui-phosphor",
  "egui_kittest",
+ "hex",
  "keyring",
  "parking_lot",
+ "rand 0.8.8",
+ "rcgen",
  "remu-audio",
  "remu-autostart",
  "remu-capture",
@@ -4611,13 +4616,16 @@ dependencies = [
  "remu-proto",
  "remu-relay",
  "remu-session",
+ "remu-update",
  "rfd",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -4627,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "remu-input"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",
@@ -4643,7 +4651,7 @@ dependencies = [
 
 [[package]]
 name = "remu-notify"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.4",
@@ -4658,7 +4666,7 @@ dependencies = [
 
 [[package]]
 name = "remu-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -4674,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "remu-relay"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4701,13 +4709,16 @@ dependencies = [
 
 [[package]]
 name = "remu-session"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
  "futures-util",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "parking_lot",
  "rand 0.8.8",
  "rcgen",
@@ -4732,8 +4743,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "remu-update"
+version = "0.4.0"
+dependencies = [
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.8.8",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
 name = "remu-win32"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows 0.61.3",
 ]
@@ -6164,6 +6192,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "try-lock"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
 name = "tungstenite"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6366,6 +6400,15 @@ checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "want"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
+dependencies = [
+ "try-lock",
 ]
 
 [[package]]

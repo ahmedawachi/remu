@@ -54,10 +54,22 @@ Remu may paste from another app: allow it, or it will not reach the other side.
 To stop it asking, allow Remu for good in System Settings, Privacy & Security,
 Paste from Other Apps.
 
-Both permissions, and the Open Anyway decision, belong to this exact build.
-After installing a newer version, macOS may still show Remu switched on in
-both lists while no longer honouring it. Select Remu in each list, remove it
-with the minus button, then request both again from Remu's Settings.
+Whether they last depends on how this copy was signed. Signed with a
+certificate, they stay through every update. Signed without one, as the copies
+built on GitHub are, both permissions and the Open Anyway decision belong to
+that exact build: after an update macOS may still show Remu switched on in both
+lists while no longer honouring it. Select Remu in each list, remove it with
+the minus button, then request both again from Remu's Settings. Remu says
+before an update if this is going to happen.
+
+Updating
+--------
+Remu looks for a newer version once a day (Settings > General > Updates turns
+that off) and shows it on its home screen. "Update now" downloads it, checks
+its signature, puts it in the place of this one and opens it again. That needs
+Remu to be in Applications, and an account that may change that folder. Or do
+it by hand: quit Remu, open the new disk image and drag Remu over the old one.
+Your desk ID, saved desks and settings are kept either way.
 
 Connecting
 ----------

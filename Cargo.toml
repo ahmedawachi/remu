@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -21,6 +21,7 @@ remu-win32 = { path = "crates/remu-win32" }
 remu-clipboard = { path = "crates/remu-clipboard" }
 remu-audio = { path = "crates/remu-audio" }
 remu-notify = { path = "crates/remu-notify" }
+remu-update = { path = "crates/remu-update" }
 
 # --- serialization / errors ---
 serde = { version = "1", features = ["derive"] }

@@ -252,23 +252,28 @@ fi
 
 codesign --verify --strict --verbose=2 "$APP"
 codesign --verify --strict "$RELAY/remu-relay"
-# The relay is the one binary that runs without a display, so it is what
-# proves each slice of a universal build loads and that the signature it just
-# got is accepted. Both slices, named explicitly: a plain run exercises only
-# the machine's own architecture, and on Apple silicon the Intel slice needs
-# Rosetta to run at all.
+# The relay runs without a display and the app can say its version without
+# one, so they prove that each slice of a universal build loads and that the
+# signature it just got is accepted. Both slices, named explicitly: a plain run
+# exercises only the machine's own architecture, and on Apple silicon the Intel
+# slice needs Rosetta to run at all.
 ran=
 for slice in arm64 x86_64; do
   if arch -"$slice" /usr/bin/true 2>/dev/null; then
     arch -"$slice" "$RELAY/remu-relay" --help >/dev/null ||
       die "the $slice slice of the signed relay will not run"
+    # The one thing the app does without a window, and what an update asks a
+    # new copy before it lets it take the old one's place.
+    said=$(arch -"$slice" "$APP/Contents/MacOS/remu" --version) || true
+    [ "$said" = "Remu $PLIST_VERSION" ] ||
+      die "the $slice slice of the signed app says '$said', not 'Remu $PLIST_VERSION'"
     ran="$ran $slice"
   else
     note "this machine cannot run $slice code: that slice was built and signed but not run"
   fi
 done
-[ -n "$ran" ] || die "neither slice of the signed relay could be run here"
-note "signed relay runs on:$ran"
+[ -n "$ran" ] || die "neither slice of the signed binaries could be run here"
+note "signed app and relay run on:$ran"
 
 # --- notarisation ------------------------------------------------------------
 

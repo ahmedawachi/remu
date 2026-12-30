@@ -6,6 +6,7 @@ pub mod backoff;
 pub mod bundle;
 pub mod dial;
 pub mod error;
+pub mod https;
 pub mod ice;
 pub mod peer;
 pub mod relay;

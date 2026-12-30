@@ -391,7 +391,9 @@ mod tests {
         #[test]
         #[ignore = "overwrites the system clipboard; run with --ignored --test-threads=1"]
         fn files_go_on_the_system_clipboard_and_come_back() {
-            let file = std::env::current_exe().unwrap().canonicalize().unwrap();
+            // Not made canonical: on Windows that adds a \\?\ the clipboard
+            // gives back without.
+            let file = std::env::current_exe().unwrap();
             round_trip(Content::Files(vec![file]));
         }
     }

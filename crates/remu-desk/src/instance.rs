@@ -9,6 +9,9 @@
 //! ends, however that happens, so a crash never keeps Remu from starting. The
 //! first copy then listens on a loopback port, written beside the lock with a
 //! token that only this user can read.
+//!
+//! The same way in lets Remu's installer ask a running copy to quit, so that it
+//! ends its session and saves what it has to instead of being killed.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
@@ -33,6 +36,18 @@ const BETWEEN_TRIES: Duration = Duration::from_millis(200);
 
 const SHOWN: u8 = b'k';
 
+/// Said before the token to ask for something else than the window. A token is
+/// hex and never starts with it, so a copy from before this existed takes the
+/// caller for a stranger and does nothing.
+const QUIT: u8 = b'Q';
+const QUITTING: u8 = b'q';
+
+/// How long a copy that said yes, or that was sent away by its window, gets to
+/// end its session and go.
+const QUIT_WAIT: Duration = Duration::from_secs(20);
+
+type Callback = Box<dyn Fn() + Send>;
+
 /// What a start of Remu found.
 #[derive(Debug)]
 pub enum Start {
@@ -46,12 +61,20 @@ pub enum Start {
 }
 
 /// The right to be the one running copy, until dropped.
-#[derive(Debug)]
 pub struct Instance {
     _lock: File,
     /// Missing if the loopback port could not be had. A second start is then
     /// still refused, only it cannot bring this window forward.
     door: Option<Door>,
+    quit: Option<Callback>,
+}
+
+impl std::fmt::Debug for Instance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Instance")
+            .field("door", &self.door)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -75,7 +98,11 @@ fn start_in(dir: &Path) -> Start {
                 let door = open_door(&dir.join(ADDRESS_FILE))
                     .inspect_err(|err| tracing::warn!(%err, "a second start cannot find this one"))
                     .ok();
-                return Start::First(Some(Instance { _lock: lock, door }));
+                return Start::First(Some(Instance {
+                    _lock: lock,
+                    door,
+                    quit: None,
+                }));
             }
             Ok(None) => {}
             Err(err) => {
@@ -115,6 +142,16 @@ fn open_door(address: &Path) -> io::Result<Door> {
 }
 
 fn knock(address: &Path) -> io::Result<()> {
+    say(address, |token| token.as_bytes().to_vec(), SHOWN)
+}
+
+fn ask_to_quit(address: &Path) -> io::Result<()> {
+    let words = |token: &str| [&[QUIT], token.as_bytes()].concat();
+    say(address, words, QUITTING)
+}
+
+/// Says `words` of the token to the running copy and waits for `expected`.
+fn say(address: &Path, words: impl Fn(&str) -> Vec<u8>, expected: u8) -> io::Result<()> {
     let text = fs::read_to_string(address)?;
     let (port, token) = text
         .split_once(' ')
@@ -124,29 +161,87 @@ fn knock(address: &Path) -> io::Result<()> {
     let mut stream = TcpStream::connect_timeout(&to, PATIENCE)?;
     stream.set_read_timeout(Some(PATIENCE))?;
     stream.set_write_timeout(Some(PATIENCE))?;
-    stream.write_all(token.as_bytes())?;
+    stream.write_all(&words(token))?;
     let mut answer = [0];
     stream.read_exact(&mut answer)?;
     // Anything else on that port is not Remu: the address is from an old run.
-    if answer[0] == SHOWN {
+    if answer[0] == expected {
         Ok(())
     } else {
         Err(io::ErrorKind::InvalidData.into())
     }
 }
 
+/// What came of asking the running copy to quit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quit {
+    NotRunning,
+    /// It was running and has ended.
+    Done,
+    /// It is still running.
+    Refused,
+}
+
+/// Asks this user's running Remu to quit, and waits for it.
+pub fn quit() -> Quit {
+    quit_in(&store::config_dir(), close_windows, QUIT_WAIT)
+}
+
+/// `close` is for a copy that does not know the question.
+fn quit_in(dir: &Path, close: impl Fn(), patience: Duration) -> Quit {
+    // Taking the lock is what tells, and it is let go of again at once. A lock
+    // that cannot be tried is a folder nobody is using.
+    let ended = || !matches!(lock(dir), Ok(None));
+    if !dir.is_dir() || ended() {
+        return Quit::NotRunning;
+    }
+    if let Err(err) = ask_to_quit(&dir.join(ADDRESS_FILE)) {
+        tracing::info!(%err, "the running copy cannot be asked; closing its window");
+        close();
+    }
+    let since = std::time::Instant::now();
+    while since.elapsed() < patience {
+        std::thread::sleep(BETWEEN_TRIES);
+        if ended() {
+            return Quit::Done;
+        }
+    }
+    Quit::Refused
+}
+
+/// Closes the running copy's window. Only on Windows, where the installer may
+/// come upon a copy from before the question existed.
+fn close_windows() {
+    if !cfg!(target_os = "windows") {
+        return;
+    }
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let closed = remu_update::windows::close_command(Path::new(&root), std::process::id()).status();
+    if let Err(err) = closed {
+        tracing::warn!(%err, "could not close the running copy's window");
+    }
+}
+
 impl Instance {
+    /// Calls `quit` when Remu is asked to quit from outside. To be said before
+    /// [`Instance::on_second_start`], which starts listening.
+    pub fn on_quit(&mut self, quit: impl Fn() + Send + 'static) {
+        self.quit = Some(Box::new(quit));
+    }
+
     /// Calls `show` whenever Remu is started again, for as long as the process
     /// lives.
     pub fn on_second_start(&mut self, show: impl Fn() + Send + 'static) {
         let Some(Door { listener, token }) = self.door.take() else {
             return;
         };
+        let quit = self.quit.take();
         let spawned = std::thread::Builder::new()
             .name("remu-second-start".into())
             .spawn(move || {
                 for stream in listener.incoming() {
-                    let answered = stream.and_then(|stream| answer(stream, &token, &show));
+                    let answered =
+                        stream.and_then(|stream| answer(stream, &token, &show, quit.as_deref()));
                     if let Err(err) = answered {
                         tracing::debug!(%err, "ignoring a caller on the second-start port");
                         // An accept that keeps failing must not spin.
@@ -160,16 +255,36 @@ impl Instance {
     }
 }
 
-fn answer(mut stream: TcpStream, token: &str, show: &impl Fn()) -> io::Result<()> {
+fn answer(
+    mut stream: TcpStream,
+    token: &str,
+    show: &impl Fn(),
+    quit: Option<&(dyn Fn() + Send)>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(PATIENCE))?;
     stream.set_write_timeout(Some(PATIENCE))?;
     let mut said = vec![0; token.len()];
     stream.read_exact(&mut said)?;
+    let to_quit = said.first() == Some(&QUIT);
+    if to_quit {
+        // The question took the place of one byte of the token.
+        let mut last = [0];
+        stream.read_exact(&mut last)?;
+        said.remove(0);
+        said.push(last[0]);
+    }
     if said != token.as_bytes() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    show();
-    stream.write_all(&[SHOWN])
+    if !to_quit {
+        show();
+        return stream.write_all(&[SHOWN]);
+    }
+    let quit = quit.ok_or(io::ErrorKind::Unsupported)?;
+    // The answer first: there may be nobody left to give it afterwards.
+    let answered = stream.write_all(&[QUITTING]);
+    quit();
+    answered
 }
 
 #[cfg(test)]
@@ -222,6 +337,72 @@ mod tests {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let _a = first(a.path());
         let _b = first(b.path());
+    }
+
+    /// A copy that quits when it is asked to, as the app does, a moment later.
+    fn running(dir: &Path) -> std::thread::JoinHandle<()> {
+        let mut instance = first(dir);
+        let (tx, asked) = mpsc::channel();
+        instance.on_quit(move || tx.send(()).unwrap());
+        instance.on_second_start(|| panic!("nobody asked for the window"));
+        std::thread::spawn(move || {
+            asked.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(instance);
+        })
+    }
+
+    fn untouched() {
+        panic!("a copy that can be asked is not closed by its window");
+    }
+
+    #[test]
+    fn a_running_copy_is_asked_to_quit_and_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = running(dir.path());
+        assert_eq!(quit_in(dir.path(), untouched, QUIT_WAIT), Quit::Done);
+        app.join().unwrap();
+        assert_eq!(quit_in(dir.path(), untouched, QUIT_WAIT), Quit::NotRunning);
+    }
+
+    #[test]
+    fn asking_where_remu_never_ran_leaves_no_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = dir.path().join("never");
+        assert_eq!(quit_in(&never, untouched, QUIT_WAIT), Quit::NotRunning);
+        assert!(!never.exists());
+    }
+
+    #[test]
+    fn a_copy_that_does_not_know_the_question_is_closed_by_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        // As a version before this one: it listens, and only ever shows itself.
+        let mut old = first(dir.path());
+        old.on_second_start(|| {});
+        let old = std::sync::Mutex::new(Some(old));
+        let close = || drop(old.lock().unwrap().take());
+        assert_eq!(quit_in(dir.path(), close, QUIT_WAIT), Quit::Done);
+    }
+
+    #[test]
+    fn a_copy_that_stays_is_reported_as_still_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let _stuck = first(dir.path());
+        let patience = Duration::from_millis(500);
+        assert_eq!(quit_in(dir.path(), || {}, patience), Quit::Refused);
+    }
+
+    #[test]
+    fn a_stranger_cannot_make_it_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut running = first(dir.path());
+        running.on_quit(|| panic!("a stranger was obeyed"));
+        running.on_second_start(|| {});
+        let address = dir.path().join(ADDRESS_FILE);
+        let text = fs::read_to_string(&address).unwrap();
+        let (port, token) = text.split_once(' ').unwrap();
+        fs::write(&address, format!("{port} {}", "0".repeat(token.len()))).unwrap();
+        assert!(ask_to_quit(&address).is_err());
     }
 
     #[test]

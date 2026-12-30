@@ -19,6 +19,10 @@ on:
       - "packaging/**"
       - ".github/workflows/release.yml"
       - "crates/remu-desk/build.rs"
+      # What the installer and an update ask of the program itself.
+      - "crates/remu-desk/src/cli.rs"
+      - "crates/remu-desk/src/instance.rs"
+      - "crates/remu-update/**"
       - "crates/*/Cargo.toml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -159,6 +163,13 @@ jobs:
           # present. libxkbcommon-x11 is the half of xkbcommon winit dlopens:
           # the script bundles it beside libxkbcommon and refuses to ship one
           # without the other, because the two must come from the same build.
+
+      # Before the long build and not after it: a slip in the installer's script
+      # is the one thing here that no compiler on anybody's Mac can find.
+      - name: Check the installer script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/installer.ps1 -CheckOnly
 
       # Only the two shipping binaries, not --workspace: nothing downstream
       # wants the test-only crates' dependency tree compiled under fat LTO.
@@ -338,6 +349,7 @@ jobs:
           # from a company's own certificate authority. A publicly trusted one
           # issued since June 2023 lives on a hardware module and cannot be,
           # and needs a cloud signing service wired in here instead.
+          $sign = $null
           if ($env:WINDOWS_CERTIFICATE) {
             $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
             [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
@@ -346,21 +358,47 @@ jobs:
             if (-not $signtool) { throw 'signtool.exe not found on this runner' }
             # A timestamp is what keeps the signature valid after the
             # certificate itself expires.
-            & $signtool.FullName sign /fd SHA256 /td SHA256 `
-              /tr http://timestamp.digicert.com `
-              /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD `
-              "$stage/$desk/remu.exe" "$stage/$relay/remu-relay.exe"
+            $how = @('sign', '/fd', 'SHA256', '/td', 'SHA256',
+              '/tr', 'http://timestamp.digicert.com', '/f', $pfx, '/p', $env:WINDOWS_CERTIFICATE_PASSWORD)
+            & $signtool.FullName @how "$stage/$desk/remu.exe" "$stage/$relay/remu-relay.exe"
             if ($LASTEXITCODE -ne 0) { throw 'signtool failed' }
-            Remove-Item $pfx -Force
+            # For Inno Setup, which signs the uninstaller it makes and then
+            # itself. $q is its way of writing a quote, $f the file.
+            $sign = "`$q$($signtool.FullName)`$q " + (($how | ForEach-Object { "`$q$_`$q" }) -join ' ') + ' $f'
           } else {
             Write-Host 'No certificate configured: shipping unsigned binaries.'
           }
+
+          # The same remu.exe as in the zip, signature included.
+          ./packaging/windows/installer.ps1 -Label $env:VERSION -Exe "$stage/$desk/remu.exe" `
+            -Out dist -SignCommand $sign
+          if ($env:WINDOWS_CERTIFICATE) { Remove-Item $pfx -Force }
 
           # No trailing wildcard, deliberately: that puts the named folder at
           # the root of the zip, so extracting leaves one directory instead of
           # scattering an exe and two licences into Downloads.
           Compress-Archive -Path "$stage/$desk"  -DestinationPath "dist/$desk.zip"
           Compress-Archive -Path "$stage/$relay" -DestinationPath "dist/$relay.zip"
+
+      # The installer is run, not only built: installed for everyone and for one
+      # user, over a running copy, over a newer one, and taken off again, with a
+      # look at the files, shortcuts, firewall, registry and settings after each
+      # step. The newer version is the same program in an installer that says
+      # 99.0.0; it stays on this runner.
+      - name: Install, upgrade and uninstall it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "$env:RUNNER_TEMP/stage/remu-$env:VERSION-windows-x86_64/remu.exe"
+          $newer = Join-Path $env:RUNNER_TEMP 'newer'
+          ./packaging/windows/installer.ps1 -Label 99.0.0 -Version 99.0.0 -Exe $exe -Out $newer
+          ./packaging/windows/test-installer.ps1 `
+            -Setup "dist/Remu-Setup-$env:VERSION.exe" -Version $env:VERSION.Split('-')[0] `
+            -Newer "$newer/Remu-Setup-99.0.0.exe" -NewerVersion 99.0.0 -Exe $exe
 
       - uses: actions/upload-artifact@v4
         with:
@@ -462,12 +500,13 @@ jobs:
           | Machine | File |
           |---|---|
           | macOS 13.1 or later, Apple silicon or Intel | `Remu-@VERSION@-macos-universal.dmg` |
-          | Windows 10 version 2004 or later, or Windows 11, 64-bit | `remu-@VERSION@-windows-x86_64.zip` |
+          | Windows 10 version 2004 or later, or Windows 11, 64-bit | `Remu-Setup-@VERSION@.exe` |
+          | The same, without installing anything | `remu-@VERSION@-windows-x86_64.zip` |
           | Linux x86_64: Ubuntu 24.04, Debian 13, Fedora 40 or newer, or current Arch | `Remu-@VERSION@-x86_64.AppImage` |
 
-          There is no installer and nothing to install first. A few first-run steps on
-          macOS and Windows ask for an administrator's password; the Read Me inside each
-          download says which, and what to do on an account without one.
+          To update, install the new version over the old one: this desk keeps its ID, saved
+          desks and settings. Remu says when there is a new version. Installed on Windows, or
+          in Applications on a Mac, it also puts it in place when you click **Update now**.
 
           **macOS** — open the disk image, drag `Remu.app` into Applications and open it
           from there. If macOS refuses the first launch, open **System Settings →
@@ -484,13 +523,20 @@ jobs:
           xattr -cr /Applications/Remu.app
           ```
 
-          **Windows** — unzip it somewhere permanent, not Downloads, and run `remu.exe`.
-          If SmartScreen says "Windows protected your PC", click **More info → Run
-          anyway**. When your first session starts, Windows asks whether Remu may use
-          the network: allow it on the network type you are on and approve the
-          administrator prompt. Do not click Cancel, which blocks it silently for good.
-          On a standard account an administrator has to allow it once; the `Read Me.txt`
-          in the zip gives the command, and how to undo a Cancel.
+          **Windows** — run `Remu-Setup-@VERSION@.exe`. If SmartScreen says "Windows
+          protected your PC", click **More info → Run anyway**. Installing for everyone asks
+          for an administrator and lets Remu through the firewall; **only for me** needs
+          neither, and then Windows asks about the network when the first session starts:
+          allow it there, because Cancel blocks Remu without asking again. Remu that ran out
+          of the zip before keeps its ID, desks and settings. For many computers at once:
+
+          ```
+          Remu-Setup-@VERSION@.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS
+          ```
+
+          The zip holds the same `remu.exe` for a computer nothing may be installed on. It
+          does not update itself; its `Read Me.txt` has the firewall command for an
+          administrator.
 
           **Linux** — make it executable and run it:
 

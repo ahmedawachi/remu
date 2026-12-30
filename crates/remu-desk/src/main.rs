@@ -8,6 +8,10 @@ use remu_desk::app::DeskApp;
 use remu_desk::instance::{self, Start};
 
 fn main() -> eframe::Result<()> {
+    // Before the log, which goes where the answer is expected.
+    if let Some(code) = remu_desk::cli::run(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("REMU_LOG")
@@ -31,6 +35,7 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
+    remu_desk::updates::starting();
     // Before anything can open a TLS connection; see the function's docs.
     remu_session::tls::install_process_provider();
 

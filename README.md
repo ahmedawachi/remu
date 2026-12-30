@@ -51,6 +51,7 @@ instead of to a browser engine.
 - [Why](#why)
 - [Requirements](#requirements)
 - [Install](#install)
+- [Updating](#updating)
 - [The app](#the-app)
 - [The relay](#the-relay)
 - [Security model](#security-model)
@@ -96,6 +97,7 @@ test two_engines_complete_a_session_and_a_frame_arrives ... ok
 | ✅ | **Names** | A desk goes by the computer's name or one its user picks, on both screens. A name saved for a desk wins, and the ID stands beside a name wherever somebody decides who gets in. |
 | ✅ | **Reconnecting** | A lost session says why and offers a way back; an unattended desk is called again by itself for a few minutes. A session someone ended is left alone. |
 | ✅ | **Starting with the computer** | A per-user setting: LaunchAgent, `Run` key or XDG autostart. |
+| ✅ | **Installing and updating** | A Windows installer that upgrades in place and runs silently for administrators. On Windows and macOS Remu fetches, checks and installs a new version on one click; every release notice is signed. |
 | 🚧 | **Session recording** | Protocol support exists; the UI does not drive it yet. |
 
 What this alpha label means in practice: the happy path works and is tested, but it has been run on
@@ -134,8 +136,56 @@ sudo apt install pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-de
 
 ## Install
 
-Each tagged version publishes ready-to-run downloads for macOS, Windows and Linux on the GitHub
-Releases page, with first-run notes for each platform. To build from source instead:
+Ready-to-run downloads are at **[remu.guardyn.dev](https://remu.guardyn.dev)**, and each tagged
+version publishes them on the GitHub Releases page too, with first-run notes for each platform.
+
+| | Download | |
+|---|---|---|
+| **macOS** | `Remu-<version>-macos-universal.dmg` | Drag Remu into Applications |
+| **Windows** | `Remu-Setup-<version>.exe` | For everyone on the computer, or only for you without an administrator |
+| **Windows, nothing installed** | `remu-<version>-windows-x86_64.zip` | The same program in a folder you keep. Tells you about new versions, does not install them |
+| **Linux** | `Remu-<version>-x86_64.AppImage` | Make it executable and run it |
+
+<details>
+<summary><strong>Windows installer: what it does, and installing on many computers</strong></summary>
+
+It puts Remu in the Start menu, allows it through the Windows Firewall (UDP to `remu.exe`, only when
+installing for everyone), and offers to start it when you sign in, which is the same switch as in
+Remu's settings. A newer installer run over an older version asks the running Remu to quit, replaces
+it and opens it again. Your desk ID, saved desks and settings are not in the program's folder: they
+stay through upgrades, and someone moving from the zip to the installer keeps theirs. Uninstalling
+asks before it removes them.
+
+For administrators, everything runs without a question:
+
+```powershell
+Remu-Setup-0.4.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS
+```
+
+| Flag | |
+|---|---|
+| `/VERYSILENT`, `/SILENT` | Without a window, or with only a progress bar |
+| `/SUPPRESSMSGBOXES` | No error windows either; read the exit code |
+| `/ALLUSERS`, `/CURRENTUSER` | Into Program Files, or into this user's own folder without an administrator. An upgrade stays where it was |
+| `/MERGETASKS="desktopicon,!startup"` | A desktop shortcut, and no starting at sign-in. Only read on the first install: later both are the user's choice |
+| `/DIR="D:\Remu"` | Somewhere else |
+| `/LOG="C:\remu.log"` | What it did, step by step |
+| `/FORCEDOWNGRADE` | Put an older version over a newer one, which is refused otherwise |
+
+Exit code 0 is success, 1 means a newer version is already there or it could not start, 2 and 5
+cancelled, 7 that it could not go on. To remove Remu, run `unins000.exe /VERYSILENT` in its folder;
+`/REMOVESETTINGS` takes this user's settings, saved desks and ID as well.
+
+Starting at sign-in is kept per user, so it is set for the account that runs the installer. Run as
+SYSTEM, by a deployment tool, the installer closes a running Remu to upgrade it but cannot open it
+again on somebody else's screen: it is back at the next sign-in, or when they open it.
+
+`remu.exe` itself takes `--version`, `--quit`, `--start-at-sign-in on` or `off`, and
+`--remove-settings`, which is what the installer uses.
+
+</details>
+
+To build from source instead:
 
 ```bash
 git clone https://github.com/ahmedawachi/remu
@@ -149,6 +199,34 @@ Two binaries land in `target/release`:
 |---|---|
 | `remu` | The desk app you run on both machines |
 | `remu-relay` | The server that introduces them |
+
+## Updating
+
+Remu asks `remu.guardyn.dev` once a day whether there is a newer version, and shows it on Home with
+what is new. The request is a plain download of one small file, the same for everyone: no version, no
+ID, nothing about the computer. **Settings → General → Updates** turns it off.
+
+**Update now** downloads the new version, checks it, puts it in the place of the old one and opens
+it again. It never does so by itself, and never while somebody is connected.
+
+- **On Windows** it runs the installer over the installed copy. Installed for everyone, Windows asks
+  for an administrator each time.
+- **On a Mac** it replaces `Remu.app` in one step, keeps the old one until the new one is running,
+  and puts it back if the new one does not start. It needs Remu in Applications and an account that may
+  change that folder.
+- **The zip, the AppImage and a build of your own** only say that there is a new version.
+
+What may be installed is decided by a signature: the notice is signed with a key that is on no server,
+and names the size and SHA-256 of each file. A notice older than one already seen is refused, and so
+is a version older than the one running. [docs/UPDATES.md](docs/UPDATES.md) has the format, how a
+release is signed, and how a fork uses its own key or none.
+
+> **macOS and permissions.** macOS remembers Screen Recording and Accessibility together with a
+> program's signature. A build signed **ad hoc**, which is what GitHub's builds and your own are, is
+> a new program to macOS after **every** update: both permissions are lost, macOS asks for the keychain
+> password again, and nobody can see or control that Mac until someone sitting at it has allowed them
+> once more. Only a build signed with the same certificate every time keeps them, and a self-signed one is
+> enough. Remu says which kind it is before you update.
 
 ## The app
 
@@ -297,9 +375,9 @@ Found something? [SECURITY.md](SECURITY.md).
 
 ## How it's built
 
-A Cargo workspace of twelve crates. The split is not cosmetic: `remu-proto` depends on nothing so
-that one definition of the wire format serves every client, and `remu-session` knows nothing about
-codecs so that transport and media can be reasoned about separately.
+A Cargo workspace whose split is not cosmetic: `remu-proto` depends on nothing so that one definition
+of the wire format serves every client, and `remu-session` knows nothing about codecs so that
+transport and media can be reasoned about separately.
 
 | Crate | What it does |
 |---|---|
@@ -313,6 +391,7 @@ codecs so that transport and media can be reasoned about separately.
 | `remu-autostart` | The per-user entry that starts Remu at sign-in, on each system. |
 | `remu-clipboard` | This computer's clipboard: text, pictures and files, whether it changed, and whether looking would make macOS ask. |
 | `remu-notify` | System notifications on macOS, Windows and Linux, and whether there are any. |
+| `remu-update` | Which newer version there is, whether it is genuine, and putting it in place. No network, no screen. |
 | `remu-session` | Relay client, WebRTC peer, file transfer. Transport only. |
 | `remu-desk` | The app. egui on wgpu. |
 
@@ -389,6 +468,10 @@ Linux — so the app looks native and no proprietary font ships in the binary.
   privileged service. The Keys menu offers Task Manager (Ctrl+Shift+Esc) and says why.
 - **Starting with the computer means at sign-in.** A computer that has restarted cannot be reached
   until someone signs in to it.
+- **An update of a copy installed for everyone** needs an administrator at the computer each time:
+  there is no service that could do it for them.
+- **Downloads are not signed by a publisher Windows or Apple knows**, so SmartScreen and Gatekeeper
+  ask once before the first launch.
 - **Reconnecting** keeps the password in memory for up to ten minutes after a session is lost, and
   overwrites it as soon as the session is ended, closed or given up. It is never written down for this.
 - **Session recording** has protocol support but is not driven by the UI yet.
@@ -424,9 +507,10 @@ Linux — so the app looks native and no proprietary font ships in the binary.
 <details>
 <summary><strong>macOS: the remote screen is black</strong></summary>
 
-macOS records a Screen Recording grant against the app's code signature, and a build without a
-Developer ID signature is a new app to it every time — so an update or a rebuild silently loses the
-grant while System Settings still shows it switched on. In System Settings → Privacy & Security →
+macOS records a Screen Recording grant against the app's code signature, and a build signed ad hoc
+is a new app to it every time — so an update or a rebuild silently loses the grant while System
+Settings still shows it switched on. A build signed with the same certificate as the one before
+keeps it. In System Settings → Privacy & Security →
 Screen Recording, remove Remu with the minus button, then click **Allow screen recording** in
 Remu's Settings and quit and reopen Remu.
 </details>

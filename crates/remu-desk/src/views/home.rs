@@ -68,6 +68,7 @@ pub fn show(ui: &mut egui::Ui, state: &AppState, out: &mut Vec<Action>) {
             body.spacing_mut().item_spacing = egui::Vec2::ZERO;
             body.add_space(shape.hang + 32.0);
             crate::views::mac_setup::card(&mut body, state, out);
+            crate::views::update::card(&mut body, state, out);
             desks(&mut body, state, out);
             body.add_space(4.0);
             let used = body.min_rect().height();

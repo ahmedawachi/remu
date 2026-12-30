@@ -32,6 +32,7 @@ use remu_desk::state::{
     Toast, ToastKind, TransferFailure, TransferPhase, TransferRow,
 };
 use remu_desk::theme::Palette;
+use remu_desk::updates::{Checking, How, Offer, Step};
 use remu_desk::{theme, views};
 use remu_input::permissions::PermissionState;
 use remu_notify::Access;
@@ -348,6 +349,58 @@ fn mac_setup_from_the_disk_image() {
     shoot("mac_setup_disk_image", state);
 }
 
+// --- a newer version -----------------------------------------------------------
+
+fn offered(how: How, step: Step) -> AppState {
+    let mut state = lived_in(Route::Home);
+    state.update.offer = Some(Offer {
+        version: remu_update::Version::new(0, 4, 0),
+        notes: vec![
+            "Hear the other desk's sound".into(),
+            "Copy pictures and files between the two, not only text".into(),
+            "An installer for Windows, and updates like this one".into(),
+        ],
+        how,
+    });
+    state.update.step = step;
+    state
+}
+
+#[test]
+fn home_with_a_newer_version() {
+    shoot_all("home_update", || {
+        offered(How::Remu { forgets: true }, Step::Offered)
+    });
+}
+
+/// The other things that card can say.
+#[test]
+fn home_while_an_update_is_under_way() {
+    let by_remu = || How::Remu { forgets: false };
+    let zip = "This copy came out of the zip and does not replace itself. The installer keeps \
+               your ID, saved desks and settings, and updates by itself from then on.";
+    let downloading = Step::Downloading {
+        got: 8_600_000,
+        size: 21_700_000,
+    };
+    let failed = "The connection to remu.guardyn.dev broke off: connection reset by peer.";
+    shots([
+        shoot("home_update_downloading", offered(by_remu(), downloading)),
+        shoot(
+            "home_update_installing",
+            offered(by_remu(), Step::Installing),
+        ),
+        shoot(
+            "home_update_failed",
+            offered(by_remu(), Step::Failed(failed.into())),
+        ),
+        shoot(
+            "home_update_by_hand",
+            offered(How::ByHand(Some(zip)), Step::Offered),
+        ),
+    ]);
+}
+
 // --- desks and about -----------------------------------------------------------
 
 #[test]
@@ -426,6 +479,16 @@ fn settings_general() {
         state.settings.alias = "Front office".into();
         state
     });
+}
+
+/// The part of General that is below the fold in an ordinary window.
+#[test]
+fn settings_updates() {
+    let mut state = settings_section(Section::General);
+    state.saved = state.settings.clone();
+    state.update.checking = Checking::Done(now_ms() - 5 * HOUR / 2);
+    let mut harness = window(egui::vec2(1180.0, 1320.0), state);
+    harness.snapshot("settings_updates");
 }
 
 #[test]

@@ -1,0 +1,28 @@
+[package]
+name = "remu-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Which new version of Remu there is, whether it is genuine, and putting it in place."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+ed25519-dalek = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# renameatx_np with RENAME_SWAP, behind a safe function: std has no atomic
+# exchange of two directories.
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"
+# Throwaway keys for the tests.
+rand = { workspace = true }
+# The `release-manifest` example's command line.
+clap = { workspace = true }

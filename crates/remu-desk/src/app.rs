@@ -8,6 +8,8 @@
 //! them. Actions are applied *after* drawing so a view never observes a
 //! half-applied frame.
 
+mod updating;
+
 use std::path::Path;
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
@@ -30,6 +32,7 @@ use crate::state::{
 };
 use crate::store::Store;
 use crate::theme::{self, Palette};
+use crate::updates::{Setup, Updater};
 use crate::views;
 use remu_proto::name::{one_line, MAX_NAME_CHARS};
 use remu_proto::{claimed_name, IdStatus, InputEvent, Migration, PeerId, Settings};
@@ -75,6 +78,8 @@ pub struct DeskApp {
     styled_with: Palette,
     /// Relay, WebRTC and the media loops.
     engine: Runtime,
+    /// Looks for newer versions and fetches them.
+    updater: Updater,
     /// Whether the window had focus last frame. Permissions are re-read when
     /// it comes back, because that is when someone returns from granting one
     /// in the system settings.
@@ -148,7 +153,16 @@ impl DeskApp {
         let settings = device_name::named(store.settings().clone(), state.computer_name.as_deref());
         let engine = Runtime::start(settings, identity.secret, move || ctx.request_repaint());
 
+        let ctx = cc.egui_ctx.clone();
+        let updater = Updater::start(
+            Setup::here(&state.mac_setup.location),
+            store.settings().check_for_updates,
+            move || ctx.request_repaint(),
+        );
+
         if let Some(instance) = instance.as_mut() {
+            let ctx = cc.egui_ctx.clone();
+            instance.on_quit(move || ctx.send_viewport_cmd(egui::ViewportCommand::Close));
             let ctx = cc.egui_ctx.clone();
             instance.on_second_start(move || {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -166,6 +180,7 @@ impl DeskApp {
             next_toast: 1,
             styled_with: palette,
             engine,
+            updater,
             focused: true,
             clipboard_focus: false,
             permissions_read_at: Instant::now(),
@@ -179,6 +194,7 @@ impl DeskApp {
         // setup card could not know whether to show on the first frame.
         app.refresh_permissions();
         app.refresh_autostart();
+        app.settle_update();
         for migration in app.store.migrations().to_vec() {
             match migration {
                 // Longer than an ordinary toast: it is read once, on a launch
@@ -845,6 +861,7 @@ impl DeskApp {
                     Err(why) => self.toast(ToastKind::Error, why),
                 }
             }
+            Action::Update(ask) => self.ask_update(ctx, ask),
             Action::Reconnect => self.engine.send(Command::Reconnect),
             Action::StopReconnecting => self.engine.send(Command::StopReconnecting),
             Action::Navigate(route) => {
@@ -885,6 +902,7 @@ impl DeskApp {
                     Ok(()) => self.state.saved = self.store.settings().clone(),
                     Err(err) => self.toast(ToastKind::Error, format!("Could not save: {err}")),
                 }
+                self.updater.daily(self.state.saved.check_for_updates);
                 self.sync_palette(ctx);
                 if let Some(session) = self
                     .state
@@ -1408,6 +1426,7 @@ impl eframe::App for DeskApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_engine(ctx);
         self.attend(ctx);
+        self.drain_updates(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

@@ -31,12 +31,20 @@
         <span class="dl-title">Download for Mac</span>
         <span class="dl-meta">Apple silicon and Intel · macOS 13.1 or later · @MAC_SIZE@</span>
       </a>
+<!--SETUP-->
+      <a class="dl" data-os="windows" href="/download/@VERSION@/@SETUP_FILE@" download>
+        <span class="dl-title">Download for Windows</span>
+        <span class="dl-meta">Installer · Windows 10 or 11, 64-bit · @SETUP_SIZE@</span>
+      </a>
+<!--/SETUP-->
+<!--NOSETUP-->
       <a class="dl" data-os="windows" href="/download/@VERSION@/@WIN_FILE@" download>
         <span class="dl-title">Download for Windows</span>
         <span class="dl-meta">Windows 10 or 11, 64-bit · @WIN_SIZE@</span>
       </a>
+<!--/NOSETUP-->
     </div>
-    <p class="release-line">Version @VERSION@ · @DATE@<!--LINUX--> · <a href="/download/@VERSION@/@LINUX_FILE@" download>Linux (AppImage, @LINUX_SIZE@)</a><!--/LINUX--> · <a href="#checksums">Checksums</a></p>
+    <p class="release-line">Version @VERSION@ · @DATE@<!--SETUP--> · <a href="/download/@VERSION@/@WIN_FILE@" download>Windows portable (zip, @WIN_SIZE@)</a><!--/SETUP--><!--LINUX--> · <a href="/download/@VERSION@/@LINUX_FILE@" download>Linux (AppImage, @LINUX_SIZE@)</a><!--/LINUX--> · <a href="#checksums">Checksums</a></p>
 <!--/RELEASE-->
 <!--NORELEASE-->
     <div class="pending">
@@ -51,7 +59,12 @@
       <li>
         <h3>Open it</h3>
         <p><strong>Mac:</strong> open the disk image, drag Remu into Applications and open it from there.</p>
-        <p><strong>Windows:</strong> unzip it into a folder that stays, not Downloads, and run <code>remu.exe</code>. There is no installer.</p>
+<!--SETUP-->
+        <p><strong>Windows:</strong> run the installer. Installing for everyone asks for an administrator; installing only for you does not.</p>
+<!--/SETUP-->
+<!--NOSETUP-->
+        <p><strong>Windows:</strong> unzip it into a folder that stays, not Downloads, and run <code>remu.exe</code>.</p>
+<!--/NOSETUP-->
       </li>
       <li>
         <h3>Share your ID</h3>
@@ -89,12 +102,14 @@
       <p>For screen recording, switch on Remu in the top list, <strong>Screen &amp; System Audio Recording</strong>, not System Audio Recording Only. If Remu isn't in the top list, click <strong>+</strong> under it and choose Remu in Applications. Then click <strong>Reopen Remu</strong>.</p>
       <p>For accessibility (on newer macOS the list is called <strong>Device Control and Data Access</strong>), switch on Remu in the list, or add it with <strong>+</strong>.</p>
       <p>On macOS 15 and later, click <strong>Allow</strong> if Remu asks to find devices on your local network.</p>
-      <p>After installing a newer version, remove Remu from both permission lists and grant them again: macOS ties them to one build.</p>
+      <p>To update, click <strong>Update now</strong> when Remu says there is a new version, or drag the new one over the old one. Your ID, saved desks and settings stay. If macOS stops honouring the two permissions afterwards, remove Remu from both lists and grant them again.</p>
     </details>
     <details>
       <summary>On Windows</summary>
       <p>If SmartScreen says “Windows protected your PC”, click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
-      <p>When your first session starts, Windows asks whether Remu may use the network. Allow it and approve the administrator prompt. Do not click Cancel, which blocks it without asking again.</p>
+      <p>Installed for everyone, Remu is already allowed through the firewall. Installed only for you, or run from the zip, Windows asks about the network when your first session starts. Allow it and approve the administrator prompt. Do not click Cancel, which blocks it without asking again.</p>
+      <p>To update, click <strong>Update now</strong> when Remu says there is a new version, or run the new installer. There is nothing to uninstall first: your ID, saved desks and settings stay, also if you used the zip before.</p>
+      <p>For many computers: <code>Remu-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS</code></p>
     </details>
   </section>
 
@@ -104,6 +119,9 @@
     <p>SHA-256 of each file, to check a download is the one published here.</p>
     <table>
       <tr><th scope="row">@MAC_FILE@</th><td><code>@MAC_SHA@</code></td></tr>
+<!--SETUP-->
+      <tr><th scope="row">@SETUP_FILE@</th><td><code>@SETUP_SHA@</code></td></tr>
+<!--/SETUP-->
       <tr><th scope="row">@WIN_FILE@</th><td><code>@WIN_SHA@</code></td></tr>
 <!--LINUX-->
       <tr><th scope="row">@LINUX_FILE@</th><td><code>@LINUX_SHA@</code></td></tr>

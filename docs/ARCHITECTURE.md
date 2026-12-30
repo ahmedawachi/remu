@@ -227,6 +227,15 @@ conditions do not all hold for a program downloaded as a zip:
 The small window is Remu's own: it comes up over the others and does not take the keyboard from them.
 On Wayland a program can place neither itself nor its windows on top, so there it is an ordinary one.
 
+## Replacing itself
+
+An update runs on a thread of its own (`updates.rs`), apart from the engine, and touches neither the
+session nor the relay connection. Three things are kept apart on purpose. `remu-update` decides what is
+genuine and does the replacing, with no network and no screen, so that all of it can be tested with
+throwaway keys and folders. `remu-session` fetches, because that is where TLS already is. The shell
+asks the user, and is the only one that knows whether somebody is connected: an update waits for that
+to be over. [UPDATES.md](UPDATES.md) has the rest.
+
 ## Deliberate non-goals
 
 - **AnyDesk wire compatibility.** Remu cannot talk to an AnyDesk client and never will.

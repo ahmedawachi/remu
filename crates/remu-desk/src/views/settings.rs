@@ -439,6 +439,34 @@ fn general(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Ac
             );
         });
     });
+    updates(ui, state, draft, out);
+}
+
+fn updates(ui: &mut Ui, state: &AppState, draft: &mut Settings, out: &mut Vec<Action>) {
+    let p = &state.palette;
+    group(ui, p, "Updates", |g| {
+        g.switch(
+            "Look for a new version once a day",
+            hint(
+                p,
+                "Asks remu.guardyn.dev, and says nothing about this computer.",
+            ),
+            &mut draft.check_for_updates,
+        );
+        let line = views::update::line(&state.update, views::now_ms());
+        let ink = if line.warns { p.warn } else { p.text_2 };
+        let (label, ask, why_not) = line.button;
+        let name = format!("Remu {}", state.version);
+        g.row(&name, Some((line.words, ink)), 130.0, |ui| {
+            if Button::secondary(label)
+                .enabled(why_not.is_none(), why_not.unwrap_or_default())
+                .show(ui, p)
+                .clicked()
+            {
+                out.push(Action::Update(ask));
+            }
+        });
+    });
 }
 
 /// What matching the shortcuts does from this computer.

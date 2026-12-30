@@ -34,8 +34,8 @@ const HISTORY_FILE: &str = "history.json";
 const FALLBACK_SECRETS_FILE: &str = "secrets.json";
 
 const KEYCHAIN_SERVICE: &str = "dev.remu.desk";
-const KEY_UNATTENDED: &str = "unattended-password";
-const KEY_RELAY_TOKEN: &str = "relay-token";
+pub(crate) const KEY_UNATTENDED: &str = "unattended-password";
+pub(crate) const KEY_RELAY_TOKEN: &str = "relay-token";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

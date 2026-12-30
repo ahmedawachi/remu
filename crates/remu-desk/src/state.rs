@@ -35,6 +35,7 @@ use crate::sound::SoundUi;
 use crate::special_keys;
 use crate::stage_view::ViewMode;
 use crate::theme::Palette;
+use crate::updates::{Ask, UpdateUi};
 use crate::vault::KeyStatus;
 
 /// Which screen is showing.
@@ -1078,6 +1079,8 @@ pub struct AppState {
     /// Why this computer cannot tell when its own mouse and keyboard are being
     /// used, in words, on a system that never says. `None` where it can.
     pub local_input_unseen: Option<&'static str>,
+    /// Whether there is a newer Remu, and how far it is.
+    pub update: UpdateUi,
     /// False means secrets fell back to a `0600` file, which the status bar
     /// says out loud rather than downgrading silently.
     pub secret_backend_is_keychain: bool,
@@ -1121,6 +1124,7 @@ impl Default for AppState {
             mac_setup: MacSetup::default(),
             autostart: Autostart::default(),
             local_input_unseen: None,
+            update: UpdateUi::default(),
             secret_backend_is_keychain: false,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             platform: std::env::consts::OS.to_owned(),
@@ -1281,6 +1285,15 @@ impl AppState {
                 .is_some_and(|s| s.role_is_controller && s.channels_open)
     }
 
+    /// Nobody is connected, calling, being called, or on their way back, so
+    /// Remu can close without taking anything from anybody.
+    pub fn between_sessions(&self) -> bool {
+        self.session.is_none()
+            && self.calling.is_none()
+            && self.incoming.is_none()
+            && !self.ended.as_ref().is_some_and(EndedUi::returning)
+    }
+
     /// The session gets the whole window, without the rail.
     pub fn in_session(&self) -> bool {
         self.route == Route::Session
@@ -1395,6 +1408,8 @@ pub enum Action {
     /// the system rather than in the settings.
     SetAutostart(bool),
     ReconnectRelay,
+    /// See [`crate::updates`].
+    Update(Ask),
     /// Save the desk in the form: a new one, or a new name for one.
     AddContact,
     OpenDeskForm(DeskForm),
@@ -1581,6 +1596,22 @@ mod tests {
             state.end_session(&end, Instant::now());
             assert_eq!(state.ended.unwrap().needs_password(), with_password);
         }
+    }
+
+    #[test]
+    fn remu_is_only_free_to_close_when_nobody_would_notice() {
+        assert!(AppState::default().between_sessions());
+        let mut state = up();
+        assert!(!state.between_sessions());
+        state.end_session(&lost(waiting(), "It vanished."), Instant::now());
+        assert!(!state.between_sessions(), "it is getting back into it");
+        state.end_session(&lost(None, ""), Instant::now());
+        assert!(state.between_sessions());
+        state.calling = Some(CallingUi {
+            peer: peer(DESK),
+            with_password: false,
+        });
+        assert!(!state.between_sessions());
     }
 
     #[test]

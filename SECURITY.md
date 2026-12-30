@@ -25,6 +25,10 @@ Please do not test against relays or desks you do not own.
   [docs/PROTOCOL.md](docs/PROTOCOL.md) §4 allow, or keeping a desk that has signed in with it before
   out for longer than they say.
 - Any injected input reaching a host that has "allow remote keyboard & mouse" switched off.
+- Making Remu install, or offer to install, a file that its update key did not sign, or an older version
+  than the one running. See [docs/UPDATES.md](docs/UPDATES.md).
+- Any way for another user of the computer, or for a program without an administrator's rights, to gain
+  those rights through the Windows installer or an update.
 
 ## Known limits — by design, not bugs
 
@@ -51,6 +55,10 @@ treated as vulnerabilities:
   one budget, so someone guessing continuously can delay the owner's first sign-in from a new
   computer. Computers that have signed in before are not affected, and nor is asking the person at
   the desk.
+- **Whoever controls the download site or the network can hold an update back.** They cannot forge one
+  or bring back an old one, but they can go on answering with the notice Remu has already seen.
+- **A build without an update key** learns of a newer version from the website's word alone. It shows the
+  number and opens the download page, and does nothing else with it.
 - **`AcceptPolicy::Always` disables the human check.** That is what it is for. It is off by default.
 - **A compromised host is a compromised host.** Remu does not defend a machine against software
   already running on it with the user's privileges.

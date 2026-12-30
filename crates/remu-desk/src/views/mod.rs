@@ -23,6 +23,7 @@ mod session_toolbar;
 pub mod settings;
 pub mod sharing;
 pub mod toasts;
+pub mod update;
 
 use crate::state::{Action, AppState, Route};
 

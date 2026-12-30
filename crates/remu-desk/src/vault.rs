@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::store::{read_json_strict, read_secret, write_json_atomic, write_secret, SecretBackend};
 
-const ENTRY: &str = "identity-key";
+pub(crate) const ENTRY: &str = "identity-key";
 const NOTE_FILE: &str = "identity.json";
 
 /// What became of this desk's key at start.
