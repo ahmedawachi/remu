@@ -13,7 +13,7 @@
 //! even read a second time, because the window was already given it.
 
 use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use remu_clipboard::{Clipboard, Reading, System};
 use remu_proto::{ControlMessage, InputEvent, KeyCode, MAX_CONTROL_MESSAGE_BYTES};
@@ -33,6 +33,9 @@ pub const READ_AFTER_COPY: Duration = Duration::from_millis(400);
 /// Bounded because the wait holds the engine's event loop: a clipboard owner
 /// that never answers must not freeze remote input behind it.
 pub const SET_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long the count of changes may take to include one made here.
+const COUNTED_WITHIN: Duration = Duration::from_millis(200);
 
 /// Whether `text` fits the control channel as a clipboard message.
 ///
@@ -203,10 +206,12 @@ fn serve(mut clipboard: impl Clipboard, requests: &std_mpsc::Receiver<Request>) 
                 let _ = reply.send(look(&mut clipboard, &mut known, asked, given));
             }
             Request::Put { content, done } => {
+                // Asked first also so that somebody is counting by then.
+                let before = clipboard.change();
                 let result = clipboard.write(&content).map(|()| {
                     let mark = Mark {
                         fingerprint: content.fingerprint(),
-                        change: clipboard.change(),
+                        change: change_after(&mut clipboard, before),
                     };
                     known = Some(Known {
                         change: mark.change,
@@ -217,6 +222,23 @@ fn serve(mut clipboard: impl Clipboard, requests: &std_mpsc::Receiver<Request>) 
                 let _ = done.send(result);
             }
         }
+    }
+}
+
+/// The count of changes once it includes the one just made here.
+///
+/// macOS and Windows count as they write. An X server tells whoever is
+/// counting, over another connection, a moment later. The count from before
+/// that would make this desk's own doing look like something new was copied,
+/// and it would be sent back to where it came from.
+fn change_after(clipboard: &mut impl Clipboard, before: Option<u64>) -> Option<u64> {
+    let until = Instant::now() + COUNTED_WITHIN;
+    loop {
+        let change = clipboard.change();
+        if change.is_none() || change != before || Instant::now() >= until {
+            return change;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -362,6 +384,26 @@ mod tests {
         assert_eq!(found(worker.look(false, None).await).mark, mark);
         assert_eq!(clipboard.reads(), 0);
         assert_eq!(worker.change().await, mark.change);
+    }
+
+    #[tokio::test]
+    async fn a_system_that_counts_late_does_not_make_what_was_put_there_look_new() {
+        let late = Duration::from_millis(40);
+        let clipboard = FakeClipboard::that_counts_after(late);
+        let worker = ClipboardWorker::with(clipboard.clone());
+        let mark = worker.put(text("from the other desk")).await.unwrap();
+        tokio::time::sleep(late * 3).await;
+        assert_eq!(worker.change().await, mark.change);
+        assert_eq!(found(worker.look(false, None).await).mark, mark);
+        assert_eq!(clipboard.reads(), 0);
+    }
+
+    #[tokio::test]
+    async fn one_that_counts_nothing_in_time_is_waited_for_only_so_long() {
+        let clipboard = FakeClipboard::that_counts_after(Duration::from_secs(60));
+        let worker = ClipboardWorker::with(clipboard);
+        let put = worker.put_within(text("x"), SET_TIMEOUT).await;
+        assert!(put.is_ok(), "a paste is waiting behind it: {put:?}");
     }
 
     #[tokio::test]

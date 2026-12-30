@@ -735,6 +735,40 @@ mod tests {
         assert_eq!(there.clipboard.content(), before);
     }
 
+    /// Copied on a Mac, put on a Linux desk, and the other way round. However
+    /// late that one counts its own change, the Mac's clipboard stays as it
+    /// was: what it had there may have been more than the picture.
+    #[tokio::test]
+    async fn a_picture_does_not_come_back_from_a_desk_that_counts_late() {
+        for late in [Duration::from_millis(30), Duration::from_millis(500)] {
+            let (mut here, mut there) = Desk::pair();
+            let linux = FakeClipboard::that_counts_after(late);
+            // Not the bytes Remu would pack the same picture into.
+            let copied = match picture() {
+                Content::Picture(p) => {
+                    let png = [p.png(), b"made by another program"].concat();
+                    Content::Picture(Picture::from_png(png).unwrap())
+                }
+                other => panic!("{other:?}"),
+            };
+
+            there.clipboard = linux.clone();
+            there.io.clipboard = ClipboardWorker::with(linux.clone());
+            there.watch().await;
+            settle(&mut here, &mut there).await;
+            here.clipboard.copy(copied.clone());
+            here.focus(true).await;
+            here.press(KeyCode::Menu).await;
+            settle(&mut here, &mut there).await;
+            assert_eq!(there.clipboard.content(), Some(copied.clone()));
+            tokio::time::sleep(late).await;
+            there.watch().await;
+            settle(&mut here, &mut there).await;
+            assert!(!here.said("is on your clipboard"), "late by {late:?}");
+            assert_eq!(here.clipboard.content(), Some(copied));
+        }
+    }
+
     #[tokio::test]
     async fn an_interrupt_in_a_terminal_there_does_not_send_what_was_on_its_clipboard() {
         let (mut here, mut there) = Desk::pair();
@@ -865,6 +899,17 @@ mod tests {
         std::fs::read_dir(desk.folder.path().join("shelf")).map_or(0, Iterator::count)
     }
 
+    /// Whether nothing is left there once the disk has caught up.
+    async fn clears(desk: &Desk) -> bool {
+        for _ in 0..100 {
+            if sets(desk) == 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
     #[tokio::test]
     async fn switching_files_off_there_stops_the_ones_on_their_way_in_and_keeps_none() {
         let (mut here, mut there) = Desk::pair();
@@ -878,7 +923,7 @@ mod tests {
         let todo = there.exchange.rules_changed(there.rules);
         there.run(todo).await;
         settle(&mut here, &mut there).await;
-        assert_eq!(sets(&there), 0);
+        assert!(clears(&there).await, "left on the disk");
         assert_eq!(there.clipboard.content(), None);
         assert!(there.typed.is_empty(), "it would paste something else");
         let last = here.notes().into_iter().rev().find_map(|n| match n {
@@ -920,7 +965,7 @@ mod tests {
         let todo = done.tell(&mut there.exchange, there.rules, Instant::now());
         there.run(todo).await;
         settle(&mut here, &mut there).await;
-        assert_eq!(sets(&there), 0);
+        assert!(clears(&there).await, "left on the disk");
         assert_eq!(there.clipboard.content(), None);
         assert!(there.typed.is_empty());
     }
@@ -955,7 +1000,7 @@ mod tests {
         settle(&mut here, &mut there).await;
         assert!(there.typed.is_empty());
         assert_eq!(there.clipboard.content(), None);
-        assert_eq!(sets(&there), 0);
+        assert!(clears(&there).await, "left on the disk");
         assert!(here.exchange.cancel(id).is_none());
     }
 

@@ -81,7 +81,7 @@ impl Content {
             }
             Content::Picture(picture) => {
                 hasher.update(b"picture\0");
-                hasher.update(picture.png());
+                hasher.update(picture.look());
             }
             Content::Files(paths) => {
                 hasher.update(b"files\0");
@@ -131,7 +131,7 @@ pub struct Kinds {
 /// somebody is using.
 pub trait Clipboard: Send {
     /// A number that is another one after every change, or `None` where the
-    /// system keeps none.
+    /// system keeps none. X11 may take a moment to count one.
     fn change(&mut self) -> Option<u64>;
 
     /// What is on it, or `None` where that takes reading it.

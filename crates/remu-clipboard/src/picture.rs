@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use image::codecs::png::{CompressionType, FilterType, PngDecoder, PngEncoder};
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, Limits};
+use sha2::{Digest, Sha256};
 
 use crate::ClipboardError;
 
@@ -24,6 +25,7 @@ pub struct Picture {
     png: Arc<[u8]>,
     width: u32,
     height: u32,
+    look: [u8; 32],
 }
 
 impl std::fmt::Debug for Picture {
@@ -39,6 +41,15 @@ fn fits(width: u32, height: u32) -> bool {
         && width <= MAX_SIDE
         && height <= MAX_SIDE
         && u64::from(width) * u64::from(height) <= MAX_PIXELS
+}
+
+/// What the picture looks like, whoever packed it.
+fn look_of(width: u32, height: u32, rgba: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(width.to_be_bytes());
+    hasher.update(height.to_be_bytes());
+    hasher.update(rgba);
+    hasher.finalize().into()
 }
 
 impl Picture {
@@ -65,18 +76,28 @@ impl Picture {
             png: png.into(),
             width: w,
             height: h,
+            look: look_of(w, h, rgba),
         })
     }
 
     /// Takes a PNG file from the other computer, or from another program,
     /// after unpacking it once: what is handed on is known to be a picture.
     pub fn from_png(png: Vec<u8>) -> Result<Self, ClipboardError> {
-        let decoded = decode(&png)?;
+        let decoded = decode(&png)?.into_rgba8();
+        let (width, height) = decoded.dimensions();
         Ok(Self {
-            width: decoded.width(),
-            height: decoded.height(),
+            look: look_of(width, height, decoded.as_raw()),
+            width,
+            height,
             png: png.into(),
         })
+    }
+
+    /// The same for two files of the same picture. A clipboard may hand back
+    /// other bytes than it was given: on Linux it holds pixels, packed again
+    /// by whoever put them there.
+    pub(crate) fn look(&self) -> &[u8; 32] {
+        &self.look
     }
 
     pub fn png(&self) -> &[u8] {
@@ -151,6 +172,37 @@ mod tests {
         let arrived = Picture::from_png(picture.png().to_vec()).unwrap();
         assert_eq!((arrived.width(), arrived.height()), (37, 21));
         assert_eq!(arrived.pixels().unwrap(), sent);
+    }
+
+    #[test]
+    fn a_picture_packed_by_another_program_is_still_the_same_picture() {
+        let content = |png: Vec<u8>| crate::Content::Picture(Picture::from_png(png).unwrap());
+        let sent = pixels(37, 21);
+        let ours = Picture::from_pixels(37, 21, &sent).unwrap();
+        let packed = |filter| {
+            let mut png = Vec::new();
+            PngEncoder::new_with_quality(&mut png, CompressionType::Best, filter)
+                .write_image(&sent, 37, 21, ExtendedColorType::Rgba8)
+                .unwrap();
+            png
+        };
+        let theirs = packed(FilterType::Paeth);
+        assert_ne!(theirs, ours.png(), "or this tests nothing");
+        assert_eq!(
+            content(theirs).fingerprint(),
+            content(ours.png().to_vec()).fingerprint()
+        );
+
+        // As many pixels, the same ones, in another shape; and one other pixel.
+        let mut other = sent.clone();
+        other[100] ^= 1;
+        for (width, height, rgba) in [(21, 37, &sent), (37, 21, &other)] {
+            let picture = Picture::from_pixels(width, height, rgba).unwrap();
+            assert_ne!(
+                crate::Content::Picture(picture).fingerprint(),
+                crate::Content::Picture(ours.clone()).fingerprint()
+            );
+        }
     }
 
     #[test]

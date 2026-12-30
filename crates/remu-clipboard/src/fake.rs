@@ -2,8 +2,9 @@
 //! the one in use is never theirs to touch.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use crate::{Clipboard, ClipboardError, Content, Kinds, Reading, MAX_TEXT_BYTES};
+use crate::{Clipboard, ClipboardError, Content, Kinds, Picture, Reading, MAX_TEXT_BYTES};
 
 #[derive(Debug, Default)]
 struct Inside {
@@ -12,6 +13,23 @@ struct Inside {
     counts: bool,
     asks: bool,
     reads: usize,
+    /// How long a change goes uncounted.
+    late: Duration,
+    uncounted: Vec<Instant>,
+}
+
+impl Inside {
+    fn changed(&mut self) {
+        self.uncounted.push(Instant::now() + self.late);
+    }
+
+    fn count(&mut self) -> u64 {
+        let now = Instant::now();
+        let before = self.uncounted.len();
+        self.uncounted.retain(|counted_at| *counted_at > now);
+        self.change += (before - self.uncounted.len()) as u64;
+        self.change
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +56,14 @@ impl FakeClipboard {
         clipboard
     }
 
+    /// One like X11's: a change is counted `late` after it was made, and a
+    /// picture comes back packed by somebody else.
+    pub fn that_counts_after(late: Duration) -> Self {
+        let clipboard = Self::new();
+        clipboard.inside(|i| i.late = late);
+        clipboard
+    }
+
     fn inside<T>(&self, f: impl FnOnce(&mut Inside) -> T) -> T {
         f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -51,7 +77,7 @@ impl FakeClipboard {
     pub fn copy(&self, content: Content) {
         self.inside(|i| {
             i.content = Some(content);
-            i.change += 1;
+            i.changed();
         });
     }
 
@@ -67,7 +93,7 @@ impl FakeClipboard {
 
 impl Clipboard for FakeClipboard {
     fn change(&mut self) -> Option<u64> {
-        self.inside(|i| i.counts.then_some(i.change))
+        self.inside(|i| i.counts.then(|| i.count()))
     }
 
     fn kinds(&mut self) -> Option<Kinds> {
@@ -94,6 +120,11 @@ impl Clipboard for FakeClipboard {
             match &i.content {
                 Some(Content::Text(text)) if text.len() > MAX_TEXT_BYTES => {
                     Err(ClipboardError::TextTooLarge)
+                }
+                Some(Content::Picture(picture)) if !i.late.is_zero() => {
+                    let (width, height) = (picture.width() as usize, picture.height() as usize);
+                    let packed = Picture::from_pixels(width, height, &picture.pixels()?)?;
+                    Ok(Some(Content::Picture(packed)))
                 }
                 content => Ok(content.clone()),
             }
