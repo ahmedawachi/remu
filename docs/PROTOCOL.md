@@ -105,7 +105,7 @@ controller                  relay                    host
 |---|---|
 | `register` | First message on every connection. Carries `protocol`, optional `preferredId`, `alias`, `token`, and for a desk with a key `key` and `audience`, which go together, and `yield` (default false), which leaves the ID to another copy that is online. |
 | `register-proof` | Answers `register-challenge`. Carries `signature`; see [the desk key](#the-desk-key). |
-| `lookup` | Is this desk online, and what is it called? |
+| `lookup` | Is this desk online? The relay never says what it is called: IDs can be guessed, and a name is for the two desks of a session. |
 | `connect` | Controller asks to start a session. |
 | `challenge` | Host answers with a fresh nonce. |
 | `offer` | Controller's SDP offer, plus the auth proof if the host asked for one. |

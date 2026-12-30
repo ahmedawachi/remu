@@ -910,7 +910,7 @@ async fn stats_are_not_found_for_a_request_that_came_through_the_proxy() {
 }
 
 #[tokio::test]
-async fn a_lookup_reports_an_online_peer_with_its_alias_and_an_offline_one_without() {
+async fn a_lookup_says_who_is_online_and_never_what_they_are_called() {
     let relay = TestRelay::start().await;
     let (_reception, reception_id) = relay
         .registered(Some(peer(222_222_222)), Some("  Reception PC  "))
@@ -930,11 +930,7 @@ async fn a_lookup_reports_an_online_peer_with_its_alias_and_an_offline_one_witho
         } => {
             assert_eq!(peer_id, reception_id);
             assert!(online);
-            assert_eq!(
-                alias.as_deref(),
-                Some("Reception PC"),
-                "the alias must come back trimmed"
-            );
+            assert_eq!(alias, None, "anybody can guess an ID and ask");
         }
         other => panic!("expected a lookup result, got {other:?}"),
     }
@@ -951,7 +947,7 @@ async fn a_lookup_reports_an_online_peer_with_its_alias_and_an_offline_one_witho
         } => {
             assert_eq!(peer_id, absent);
             assert!(!online);
-            assert_eq!(alias, None, "an offline peer has no alias to report");
+            assert_eq!(alias, None, "an offline peer has no name to report");
         }
         other => panic!("expected a lookup result, got {other:?}"),
     }

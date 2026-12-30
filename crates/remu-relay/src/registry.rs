@@ -72,7 +72,6 @@ pub struct InUse;
 #[derive(Debug)]
 struct PeerEntry {
     conn: ConnId,
-    alias: Option<String>,
     handle: PeerHandle,
     /// Sessions this peer is part of, as (partner, session). Used to tell the
     /// partner when this peer vanishes — the Node original never did, leaving
@@ -112,11 +111,6 @@ impl Registry {
         self.peers.lock().contains_key(&id)
     }
 
-    /// `None` when the peer is not connected, `Some(alias)` when it is.
-    pub fn lookup(&self, id: PeerId) -> Option<Option<String>> {
-        self.peers.lock().get(&id).map(|p| p.alias.clone())
-    }
-
     /// Every ID somebody is connected under.
     pub fn online(&self) -> Vec<PeerId> {
         self.peers.lock().keys().copied().collect()
@@ -129,7 +123,6 @@ impl Registry {
         &self,
         conn: ConnId,
         preferred: Option<PeerId>,
-        alias: Option<String>,
         handle: PeerHandle,
         lendable: impl Fn(PeerId, Pick) -> bool,
     ) -> Result<PeerId, IdUnavailable> {
@@ -145,7 +138,6 @@ impl Registry {
             id,
             PeerEntry {
                 conn,
-                alias,
                 handle,
                 sessions: HashSet::new(),
             },
@@ -163,7 +155,6 @@ impl Registry {
         &self,
         conn: ConnId,
         id: PeerId,
-        alias: Option<String>,
         handle: PeerHandle,
         yields: bool,
     ) -> Result<Vec<PeerId>, InUse> {
@@ -190,7 +181,6 @@ impl Registry {
             id,
             PeerEntry {
                 conn,
-                alias,
                 handle,
                 sessions: HashSet::new(),
             },
@@ -337,17 +327,13 @@ mod tests {
 
         let first = client(4);
         let got = registry
-            .register(ConnId::next(), Some(wanted), None, first.handle, |_, _| {
-                true
-            })
+            .register(ConnId::next(), Some(wanted), first.handle, |_, _| true)
             .unwrap();
         assert_eq!(got, wanted);
 
         let second = client(4);
         let other = registry
-            .register(ConnId::next(), Some(wanted), None, second.handle, |_, _| {
-                true
-            })
+            .register(ConnId::next(), Some(wanted), second.handle, |_, _| true)
             .unwrap();
         assert_ne!(other, wanted, "a taken ID must not be handed out twice");
         assert_eq!(registry.client_count(), 2);
@@ -358,7 +344,7 @@ mod tests {
         let registry = Registry::new();
         for _ in 0..50 {
             let id = registry
-                .register(ConnId::next(), None, None, client(4).handle, |_, _| true)
+                .register(ConnId::next(), None, client(4).handle, |_, _| true)
                 .unwrap();
             assert!((PEER_ID_MIN..=PEER_ID_MAX).contains(&id.get()));
         }
@@ -370,13 +356,7 @@ mod tests {
         let registry = Registry::new();
         let conn = ConnId::next();
         let id = registry
-            .register(
-                conn,
-                Some(peer(100_000_001)),
-                None,
-                client(4).handle,
-                |_, _| true,
-            )
+            .register(conn, Some(peer(100_000_001)), client(4).handle, |_, _| true)
             .unwrap();
         assert!(registry.is_online(id));
 
@@ -388,9 +368,7 @@ mod tests {
         );
 
         let again = registry
-            .register(ConnId::next(), Some(id), None, client(4).handle, |_, _| {
-                true
-            })
+            .register(ConnId::next(), Some(id), client(4).handle, |_, _| true)
             .unwrap();
         assert_eq!(again, id, "a freed ID can be claimed again");
     }
@@ -402,10 +380,10 @@ mod tests {
         let mut bob = client(4);
         let alice_conn = ConnId::next();
         let a = registry
-            .register(alice_conn, None, None, alice.handle.clone(), |_, _| true)
+            .register(alice_conn, None, alice.handle.clone(), |_, _| true)
             .unwrap();
         let b = registry
-            .register(ConnId::next(), None, None, bob.handle.clone(), |_, _| true)
+            .register(ConnId::next(), None, bob.handle.clone(), |_, _| true)
             .unwrap();
         let session = SessionId::random();
         registry.note_session(a, b, session);
@@ -422,10 +400,10 @@ mod tests {
         let mut bob = client(4);
         let alice_conn = ConnId::next();
         let a = registry
-            .register(alice_conn, None, None, client(4).handle, |_, _| true)
+            .register(alice_conn, None, client(4).handle, |_, _| true)
             .unwrap();
         let b = registry
-            .register(ConnId::next(), None, None, bob.handle.clone(), |_, _| true)
+            .register(ConnId::next(), None, bob.handle.clone(), |_, _| true)
             .unwrap();
         let session = SessionId::random();
         registry.note_session(a, b, session);
@@ -443,7 +421,6 @@ mod tests {
             .register(
                 stale_conn,
                 Some(peer(111_111_111)),
-                None,
                 client(4).handle,
                 |_, _| true,
             )
@@ -452,7 +429,7 @@ mod tests {
 
         let fresh_conn = ConnId::next();
         registry
-            .register(fresh_conn, Some(id), None, client(4).handle, |_, _| true)
+            .register(fresh_conn, Some(id), client(4).handle, |_, _| true)
             .unwrap();
 
         registry.disconnect(stale_conn, id);
@@ -467,7 +444,7 @@ mod tests {
         let registry = Registry::new();
         let slow = client(1);
         let id = registry
-            .register(ConnId::next(), None, None, slow.handle.clone(), |_, _| true)
+            .register(ConnId::next(), None, slow.handle.clone(), |_, _| true)
             .unwrap();
         let session = SessionId::random();
 
@@ -489,35 +466,13 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_returns_the_alias_of_an_online_peer_only() {
-        let registry = Registry::new();
-        let conn = ConnId::next();
-        let id = registry
-            .register(
-                conn,
-                None,
-                Some("Reception PC".into()),
-                client(4).handle,
-                |_, _| true,
-            )
-            .unwrap();
-        assert_eq!(registry.lookup(id), Some(Some("Reception PC".into())));
-        registry.disconnect(conn, id);
-        assert_eq!(registry.lookup(id), None);
-    }
-
-    #[test]
     fn never_lends_an_id_that_belongs_to_a_key_even_while_its_owner_is_away() {
         let registry = Registry::new();
         let owned = peer(123_456_789);
         let got = registry
-            .register(
-                ConnId::next(),
-                Some(owned),
-                None,
-                client(4).handle,
-                |id, _| id != owned,
-            )
+            .register(ConnId::next(), Some(owned), client(4).handle, |id, _| {
+                id != owned
+            })
             .unwrap();
         assert_ne!(got, owned);
     }
@@ -529,22 +484,16 @@ mod tests {
         let mut old = client(4);
         let old_conn = ConnId::next();
         registry
-            .take_over(old_conn, id, None, old.handle.clone(), false)
+            .take_over(old_conn, id, old.handle.clone(), false)
             .unwrap();
         let mut partner = client(4);
         let p = registry
-            .register(
-                ConnId::next(),
-                None,
-                None,
-                partner.handle.clone(),
-                |_, _| true,
-            )
+            .register(ConnId::next(), None, partner.handle.clone(), |_, _| true)
             .unwrap();
         let session = SessionId::random();
         registry.note_session(id, p, session);
 
-        let notified = registry.take_over(ConnId::next(), id, None, client(4).handle, false);
+        let notified = registry.take_over(ConnId::next(), id, client(4).handle, false);
         assert_eq!(notified, Ok(vec![p]));
         assert_eq!(received(&mut partner.inbox), Some(bye(id, session)));
         assert!(matches!(

@@ -422,13 +422,14 @@ fn handle(
             return push(ctx, ctx.state.config.ice.offer(identity.id, unix_now()))
         }
         ClientToServer::Lookup { peer_id } => {
-            let found = ctx.state.registry.lookup(*peer_id);
+            // Never a name: IDs can be guessed, and a desk goes by its
+            // computer's name unless somebody chose another.
             return push(
                 ctx,
                 ServerToClient::LookupResult {
                     peer_id: *peer_id,
-                    online: found.is_some(),
-                    alias: found.flatten(),
+                    online: ctx.state.registry.is_online(*peer_id),
+                    alias: None,
                 },
             );
         }

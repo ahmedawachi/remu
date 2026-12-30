@@ -153,9 +153,7 @@ pub(crate) async fn prove(
         }
     }
     let handle = ctx.handle.clone();
-    let online = state
-        .registry
-        .take_over(ctx.conn, claim.id, alias.clone(), handle, yields);
+    let online = state.registry.take_over(ctx.conn, claim.id, handle, yields);
     if online.is_err() {
         return refuse(
             ctx,
@@ -182,13 +180,9 @@ pub(crate) fn lend(
 ) -> ControlFlow<()> {
     let state = &ctx.state;
     let lent = state.bindings.lend(key, unix_now(), |lendable| {
-        state.registry.register(
-            ctx.conn,
-            preferred,
-            alias.clone(),
-            ctx.handle.clone(),
-            lendable,
-        )
+        state
+            .registry
+            .register(ctx.conn, preferred, ctx.handle.clone(), lendable)
     });
     match lent {
         Ok(id) => welcome(ctx, me, id, alias, key.map(|_| IdStatus::Temporary)),
