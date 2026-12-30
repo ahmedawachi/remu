@@ -25,7 +25,7 @@ use crate::views::session_toolbar::Reveal;
 use crate::views::{
     appeared, banners, centred, ended, session_displays, session_panels, session_toolbar, sharing,
 };
-use crate::widgets;
+use crate::widgets::{self, InputForwarder};
 
 pub const PANEL_WIDTH: f32 = 340.0;
 /// Below this an open panel floats over the picture instead of shrinking it
@@ -110,7 +110,7 @@ fn controlling(ui: &mut Ui, state: &AppState, session: &SessionUi, out: &mut Vec
     }
     if session_toolbar::summoned_by(&ctx, Key::F) {
         // Whatever is held was held for the shortcut, not for the other desk.
-        out.push(Action::RemoteInput(InputEvent::ReleaseAll));
+        let_go(&ctx, session, out);
         out.push(Action::ToggleFullscreen);
     }
     session_displays::on_shortcut(&ctx, session, out);
@@ -348,16 +348,8 @@ fn forward_input(
     grabbed: bool,
     out: &mut Vec<Action>,
 ) {
-    // The forwarder has to remember what it pressed on the host between frames,
-    // and the view is handed nothing mutable, so it rides in egui's per-widget
-    // memory next to the rest of this widget's state.
-    let id = response.id.with("remu-input-forwarder");
-    let mut forwarder: widgets::InputForwarder =
-        ui.ctx().data_mut(|d| d.get_temp(id).unwrap_or_default());
-
     if session.view_only {
-        let released = forwarder.suspend();
-        ui.ctx().data_mut(|d| d.insert_temp(id, forwarder));
+        let released = with_forwarder(ui.ctx(), session, InputForwarder::suspend);
         ui.memory_mut(|m| m.surrender_focus(response.id));
         send(session, released, out);
         return;
@@ -389,15 +381,45 @@ fn forward_input(
         keyboard,
         keymap: Keymap::between(here(state), session.host_os, state.saved.match_shortcuts),
     };
-    let person_there = matches!(Hold::of(session), Some(Hold::PersonThere(_)));
-    forwarder.wait_for_person(person_there);
-    let mut translated = forwarder.translate(frame, &events);
-    if let (true, true, Some(pointer)) = (panned, owns_pointer, pointer) {
-        translated.extend(forwarder.follow(picture, pointer));
-    }
-    ui.ctx().data_mut(|d| d.insert_temp(id, forwarder));
-
+    let translated = with_forwarder(ui.ctx(), session, |forwarder| {
+        let mut sent = forwarder.hold_back(Hold::of(session));
+        sent.extend(forwarder.translate(frame, &events));
+        if let (true, true, Some(pointer)) = (panned, owns_pointer, pointer) {
+            sent.extend(forwarder.follow(picture, pointer));
+        }
+        sent
+    });
     send(session, translated, out);
+}
+
+/// Does something with what this window pressed on the host and still has to
+/// lift.
+///
+/// That has to be remembered between frames, and the view is handed nothing
+/// mutable, so it rides in egui's memory. Together with the session it belongs
+/// to: whatever the last one held is not down in this one.
+fn with_forwarder<T>(
+    ctx: &egui::Context,
+    session: &SessionUi,
+    act: impl FnOnce(&mut InputForwarder) -> T,
+) -> T {
+    type Kept = (Option<std::time::Instant>, InputForwarder);
+    let id = Id::new(STAGE).with("remu-input-forwarder");
+    let kept: Option<Kept> = ctx.data(|d| d.get_temp(id));
+    let mut forwarder = kept
+        .filter(|(since, _)| *since == session.opened_at)
+        .map_or_else(InputForwarder::default, |(_, forwarder)| forwarder);
+    let done = act(&mut forwarder);
+    ctx.data_mut(|d| d.insert_temp(id, (session.opened_at, forwarder)));
+    done
+}
+
+/// Has the host let go of everything before something this window does by
+/// itself. Said through what remembers it, or a Ctrl held on through this
+/// would still count as down there.
+pub(super) fn let_go(ctx: &egui::Context, session: &SessionUi, out: &mut Vec<Action>) {
+    let released = with_forwarder(ctx, session, InputForwarder::let_go);
+    send(session, released, out);
 }
 
 /// Passes on what the host may have.
@@ -1376,6 +1398,196 @@ mod tests {
                 .any(|a| matches!(a, Action::RemoteInput(InputEvent::MouseDown { .. }))),
             "{out:?}"
         );
+    }
+
+    /// A key pressed here, with the modifiers the window reports with it.
+    fn key_with(key: egui::Key, pressed: bool, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    const CTRL: Modifiers = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
+
+    /// The keys that went down there, in order.
+    fn pressed_there(out: &[Action]) -> Vec<remu_proto::KeyCode> {
+        inputs(out)
+            .into_iter()
+            .filter_map(|event| match event {
+                InputEvent::KeyDown { code, .. } => Some(*code),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_modifier_pressed_while_nothing_gets_there_is_pressed_there_afterwards() {
+        use remu_proto::KeyCode;
+        type Change = fn(&mut SessionUi);
+        let holds: [(Change, Change); 4] = [
+            (
+                |s| {
+                    s.pending_display = Some(crate::state::PendingSwitch {
+                        display_id: "display:2".into(),
+                        since: std::time::Instant::now(),
+                    });
+                },
+                |s| s.pending_display = None,
+            ),
+            // Shown there already, and its first picture is still on its way.
+            (
+                |s| s.awaiting_picture = Some(std::time::Instant::now()),
+                SessionUi::picture_arrived,
+            ),
+            (
+                |s| s.permissions.input = false,
+                |s| s.permissions.input = true,
+            ),
+            (
+                |s| s.active_display = "display:2".into(),
+                |s| s.active_display = "display:1".into(),
+            ),
+        ];
+        for (n, (begin, end)) in holds.into_iter().enumerate() {
+            let mut state = AppState {
+                session: Some(with_displays()),
+                ..AppState::default()
+            };
+            let ctx = egui::Context::default();
+            run_frame(&ctx, &state, Vec::new());
+            run_frame(&ctx, &state, Vec::new());
+            begin(state.session.as_mut().unwrap());
+            assert!(Hold::of(state.session.as_ref().unwrap()).is_some(), "{n}");
+            let held = run_frame(&ctx, &state, vec![key_with(Key::ControlLeft, true, CTRL)]);
+            assert!(inputs(&held).is_empty(), "{n}: {held:?}");
+            run_frame(&ctx, &state, Vec::new());
+
+            end(state.session.as_mut().unwrap());
+            let copied = run_frame(&ctx, &state, vec![egui::Event::Copy]);
+            assert_eq!(
+                pressed_there(&copied),
+                [KeyCode::ControlLeft, KeyCode::C],
+                "{n}: without Ctrl it types a c over the selection"
+            );
+            let up = run_frame(
+                &ctx,
+                &state,
+                vec![key_with(Key::ControlLeft, false, Modifiers::NONE)],
+            );
+            assert!(
+                matches!(
+                    inputs(&up).as_slice(),
+                    [InputEvent::KeyUp {
+                        code: KeyCode::ControlLeft,
+                        ..
+                    }]
+                ),
+                "{n}: {up:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_modifier_held_through_this_windows_own_doing_goes_down_there_again() {
+        use remu_proto::KeyCode;
+        let shortcut = Modifiers {
+            alt: true,
+            shift: true,
+            ctrl: !cfg!(target_os = "macos"),
+            mac_cmd: cfg!(target_os = "macos"),
+            command: true,
+        };
+        for letter in [Key::N, Key::F] {
+            let mut state = AppState {
+                session: Some(with_displays()),
+                ..AppState::default()
+            };
+            let ctx = egui::Context::default();
+            run_frame(&ctx, &state, Vec::new());
+            run_frame(&ctx, &state, Vec::new());
+            let down = run_frame(
+                &ctx,
+                &state,
+                vec![key_with(Key::ShiftLeft, true, Modifiers::SHIFT)],
+            );
+            assert_eq!(pressed_there(&down), [KeyCode::ShiftLeft]);
+            let out = run_frame(&ctx, &state, vec![key_with(letter, true, shortcut)]);
+            assert_eq!(inputs(&out), [&InputEvent::ReleaseAll], "{out:?}");
+            let switches = out.iter().any(|a| matches!(a, Action::SwitchDisplay(_)));
+            assert_eq!(switches, letter == Key::N);
+
+            // The new screen came, and Shift was never let go of.
+            state.session.as_mut().unwrap().active_display = "display:3".into();
+            let at = pos2(400.0, 300.0);
+            let mut click = press(at, true);
+            if let egui::Event::PointerButton { modifiers, .. } = &mut click {
+                *modifiers = Modifiers::SHIFT;
+            }
+            let events = vec![egui::Event::PointerMoved(at), click];
+            let out = run_frame(&ctx, &state, events);
+            assert_eq!(
+                pressed_there(&out),
+                [KeyCode::ShiftLeft],
+                "{letter:?}: a plain click would choose something else: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_held_when_input_stops_getting_there_is_let_go_of_once() {
+        let mut state = AppState {
+            session: Some(with_displays()),
+            ..AppState::default()
+        };
+        let ctx = egui::Context::default();
+        let at = pos2(400.0, 300.0);
+        run_frame(&ctx, &state, Vec::new());
+        run_frame(&ctx, &state, Vec::new());
+        let down = vec![
+            key(Key::ArrowDown, true),
+            egui::Event::PointerMoved(at),
+            press(at, true),
+        ];
+        run_frame(&ctx, &state, down);
+
+        // The screen shown was unplugged, and what took its place cannot be
+        // controlled.
+        state.session.as_mut().unwrap().active_display = "display:2".into();
+        let out = run_frame(&ctx, &state, Vec::new());
+        assert_eq!(inputs(&out), [&InputEvent::ReleaseAll], "{out:?}");
+        let out = run_frame(&ctx, &state, vec![key(Key::ArrowDown, true)]);
+        assert!(inputs(&out).is_empty(), "{out:?}");
+
+        state.session.as_mut().unwrap().active_display = "display:1".into();
+        let events = vec![key(Key::ArrowDown, false), press(at, false)];
+        let out = run_frame(&ctx, &state, events);
+        assert!(inputs(&out).is_empty(), "already up there: {out:?}");
+    }
+
+    #[test]
+    fn what_was_held_as_one_session_was_lost_is_not_down_in_the_next() {
+        use remu_proto::KeyCode;
+        let mut state = controller_state();
+        let ctx = egui::Context::default();
+        run_frame(&ctx, &state, Vec::new());
+        run_frame(&ctx, &state, Vec::new());
+        let down = run_frame(&ctx, &state, vec![key_with(Key::ControlLeft, true, CTRL)]);
+        assert_eq!(pressed_there(&down), [KeyCode::ControlLeft]);
+
+        let mut next = SessionUi::new(peer(987_654_321), true);
+        next.opened_at = Some(std::time::Instant::now());
+        state.session = Some(next);
+        run_frame(&ctx, &state, Vec::new());
+        let out = run_frame(&ctx, &state, vec![key_with(Key::Tab, true, CTRL)]);
+        assert_eq!(pressed_there(&out), [KeyCode::ControlLeft, KeyCode::Tab]);
     }
 
     #[test]

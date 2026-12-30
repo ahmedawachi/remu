@@ -4,6 +4,7 @@
 use egui::{vec2, Pos2, Rect, Vec2};
 use remu_proto::{InputEvent, KeyCode, KeyModifiers, MouseButton, PeerId};
 
+use crate::hold::Hold;
 use crate::keyboard::{Keyboard, Keymap, Sent};
 
 /// A wheel event this large in one frame is a runaway trackpad, not a user.
@@ -157,6 +158,9 @@ pub struct InputForwarder {
     keys: Keyboard,
     /// Whether the previous frame was forwarding the keyboard.
     keyboard_was_live: bool,
+    /// Whether the previous frame went nowhere, for another reason than the
+    /// person at the host.
+    was_shut_out: bool,
     /// The last normalized position we sent, so a pointer that vanishes can be
     /// released where it was last seen instead of yanking the host's cursor to
     /// the top-left corner.
@@ -354,11 +358,39 @@ impl InputForwarder {
         out
     }
 
-    /// Whether the person at the host is using it, so that what is pressed here
-    /// is dropped there and what was held has been let go of. To be said before
-    /// each frame is translated.
-    pub fn wait_for_person(&mut self, waits: bool) {
-        self.keys.wait_for_person(waits);
+    /// Whether something keeps this window's input from the host now, and what.
+    /// To be said before each frame is translated.
+    ///
+    /// What is pressed meanwhile never gets there, so it may not be counted as
+    /// down there: a Ctrl held since then would otherwise be missing from the
+    /// next Ctrl+C, which types a `c` over what was to be copied.
+    pub fn hold_back(&mut self, hold: Option<Hold>) -> Vec<Sent> {
+        // For the person there the host lets go by itself, and goes on
+        // following what comes up here.
+        let shut_out = hold.is_some_and(|hold| !matches!(hold, Hold::PersonThere(_)));
+        let mut out = Vec::new();
+        if shut_out && !self.was_shut_out && self.is_holding() {
+            out = self.let_go();
+        }
+        if shut_out || self.was_shut_out {
+            // Pressed meanwhile, so not down there either.
+            self.held_buttons.clear();
+        }
+        self.was_shut_out = shut_out;
+        self.keys.hold_back(hold.is_some());
+        out
+    }
+
+    /// Has the host let go of everything, for something this window is about
+    /// to do. What the user still holds afterwards is not forgotten.
+    pub fn let_go(&mut self) -> Vec<Sent> {
+        self.held_buttons.clear();
+        self.keys.let_go();
+        vec![Sent::Input(InputEvent::ReleaseAll)]
+    }
+
+    fn is_holding(&self) -> bool {
+        !self.held_buttons.is_empty() || self.keys.holding()
     }
 
     /// The host's cursor under a pointer that stayed still while the picture
@@ -375,9 +407,8 @@ impl InputForwarder {
     /// Stops forwarding: lifts whatever is still down on the host, and forgets
     /// it, so a key let go of later is not released there a second time.
     pub fn suspend(&mut self) -> Vec<Sent> {
-        let holding = !self.held_buttons.is_empty() || self.keys.holding();
         let mut out = Vec::new();
-        if holding {
+        if self.is_holding() {
             self.release_all(&mut out);
         }
         self.keys.forget();

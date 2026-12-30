@@ -223,10 +223,10 @@ pub struct Keyboard {
     pasted: bool,
     /// The command key came up and nothing has been pressed since.
     command_came_up: bool,
-    /// The person at the host is using it, and nothing goes there.
+    /// Nothing typed here goes there for now.
     waits: bool,
-    /// Keys held here since before the host took input again. They count for
-    /// nothing until they are pressed anew.
+    /// Keys held here since before the host let go of everything. They count
+    /// for nothing until they are pressed anew.
     spent: Vec<KeyCode>,
 }
 
@@ -260,17 +260,25 @@ impl Keyboard {
         };
     }
 
-    /// The person at the host is using it, or has stopped. The host let go of
-    /// everything when they began, and takes nothing until they stop.
-    ///
-    /// A modifier still held here afterwards is pressed there again with the
-    /// next key it is for. No other key is: a Backspace held all through it
-    /// would go on deleting, now in what the person there has written.
-    pub fn wait_for_person(&mut self, waits: bool) {
+    /// Whether what is typed here is kept from the host, for as long as that
+    /// lasts and whatever the reason. Nothing is down there meanwhile, and
+    /// nothing pressed here is taken for being down there.
+    pub fn hold_back(&mut self, waits: bool) {
         if !waits && !self.waits {
             return;
         }
         self.waits = waits;
+        self.let_go();
+    }
+
+    /// The host has let go of everything, while the user goes on holding what
+    /// they hold here.
+    ///
+    /// A modifier among that is pressed there again with the next key it is
+    /// for. No other key is: a Backspace held all through it would go on
+    /// deleting, now on another screen or in what the person there has
+    /// written.
+    pub fn let_go(&mut self) {
         self.there.clear();
         self.bare_alt = false;
         self.here.iter_mut().for_each(|h| h.used = true);
@@ -568,11 +576,11 @@ impl Keyboard {
             self.push_up(code, out);
             return;
         }
-        self.let_go(code, out);
+        self.lift_for(code, out);
     }
 
     /// Lifts what is down there for `code` alone.
-    fn let_go(&mut self, code: KeyCode, out: &mut Vec<Sent>) {
+    fn lift_for(&mut self, code: KeyCode, out: &mut Vec<Sent>) {
         let owned: Vec<KeyCode> = self
             .there
             .iter()
@@ -628,7 +636,7 @@ impl Keyboard {
             } else if !on {
                 for key in down {
                     self.here.retain(|h| h.key != key);
-                    self.let_go(key, out);
+                    self.lift_for(key, out);
                 }
             }
         }
@@ -1125,12 +1133,12 @@ mod tests {
         let mut t = Typist::new(WIN, WIN);
         t.press(K::Backspace).press(K::Backspace);
         assert_eq!(t.sent(), "+Backspace +Backspace");
-        t.keys.wait_for_person(true);
+        t.keys.hold_back(true);
         t.press(K::Backspace);
         // One that travels as text is no different.
         t.press_typing(K::A, Some("\u{634}"));
         t.sent();
-        t.keys.wait_for_person(false);
+        t.keys.hold_back(false);
         t.press(K::Backspace)
             .press_typing(K::A, Some("\u{634}"))
             .release(K::Backspace)
@@ -1145,19 +1153,19 @@ mod tests {
         let mut t = Typist::new(MAC, WIN);
         t.press(K::MetaLeft);
         assert_eq!(t.sent(), "+Ctrl");
-        t.keys.wait_for_person(true);
+        t.keys.hold_back(true);
         t.press(K::ShiftLeft);
         t.sent();
-        t.keys.wait_for_person(false);
+        t.keys.hold_back(false);
         t.tap(K::A);
         assert_eq!(t.sent(), "+Ctrl +Shift +A -A");
         t.release(K::ShiftLeft).release(K::MetaLeft);
         assert_eq!(t.sent(), "-Shift -Ctrl");
         // And one that was let go of meanwhile is not.
         t.press(K::MetaLeft);
-        t.keys.wait_for_person(true);
+        t.keys.hold_back(true);
         t.release(K::MetaLeft);
-        t.keys.wait_for_person(false);
+        t.keys.hold_back(false);
         t.sent();
         t.tap(K::W);
         assert_eq!(t.sent(), "+W -W");

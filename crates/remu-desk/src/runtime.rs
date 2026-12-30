@@ -1039,9 +1039,14 @@ async fn drive(
                             && settings.relay_token == next.relay_token;
                         let permissions_changed =
                             settings.host_permissions() != next.host_permissions();
+                        let input_went_off = settings.allow_input && !next.allow_input;
                         settings = *next;
                         if let Some(host) = active.as_ref().and_then(|a| a.host.as_ref()) {
                             host.input.person_first(settings.pauses_for_local_input());
+                            if input_went_off {
+                                // From here on not even a release is taken.
+                                host.input.event(InputEvent::ReleaseAll);
+                            }
                         }
                         if relay_changed {
                             if active.is_some() || pending.is_some() {

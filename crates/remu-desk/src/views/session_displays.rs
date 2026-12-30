@@ -6,13 +6,14 @@ use egui::{
     Vec2, WidgetInfo, WidgetType,
 };
 use egui_phosphor::regular as icons;
-use remu_proto::{DisplayInfo, InputEvent};
+use remu_proto::DisplayInfo;
 
 use crate::arrangement::{self, Drawing, Push, Room};
 use crate::controls::{focus_ring, tip, MenuRow, MENU_WIDTH};
 use crate::hold::Hold;
 use crate::state::{Action, SessionUi};
 use crate::theme::{ease, motion, radius, Face, Palette};
+use crate::views::session::let_go;
 use crate::views::session_toolbar::{menu, shortcut, summoned_by, Row, Tool};
 
 /// The least a drawn screen may be and still be hit.
@@ -41,11 +42,16 @@ fn display_choice(session: &SessionUi, display: &DisplayInfo) -> Result<(), &'st
 /// Asks for `display`, releasing the host first: the next click after a
 /// switch lands on another screen, and a button still down would drag
 /// across to it.
-fn choose_display(session: &SessionUi, display: &DisplayInfo, out: &mut Vec<Action>) {
+fn choose_display(
+    ctx: &egui::Context,
+    session: &SessionUi,
+    display: &DisplayInfo,
+    out: &mut Vec<Action>,
+) {
     if display.id == session.active_display || display_choice(session, display).is_err() {
         return;
     }
-    out.push(Action::RemoteInput(InputEvent::ReleaseAll));
+    let_go(ctx, session, out);
     out.push(Action::SwitchDisplay(display.id.clone()));
 }
 
@@ -193,7 +199,7 @@ pub(super) fn draw(
             ));
         }
         if tip(response, about).clicked() {
-            choose_display(session, display, out);
+            choose_display(row.ui.ctx(), session, display, out);
         }
     }
     row.x += drawing.size.x + 4.0;
@@ -239,7 +245,7 @@ pub(super) fn button(
                 let id = ui.id().with(("display", index));
                 let (response, _) = screen(ui, p, session, index, rect, id);
                 if tip(response, display_details(session, display)).clicked() {
-                    choose_display(session, display, out);
+                    choose_display(ui.ctx(), session, display, out);
                 }
             }
         }
@@ -259,7 +265,7 @@ pub(super) fn button(
                 .enabled(active || choice.is_ok(), choice.err().unwrap_or_default())
                 .show(ui, p);
             if entry.clicked() {
-                choose_display(session, display, out);
+                choose_display(ui.ctx(), session, display, out);
             }
         }
         crate::controls::menu_divider(ui, p);
@@ -268,7 +274,7 @@ pub(super) fn button(
             .enabled(next(session).is_some(), "")
             .show(ui, p);
         if next.clicked() {
-            go_to_next(session, out);
+            go_to_next(ui.ctx(), session, out);
         }
         if out.len() > before {
             ui.close();
@@ -290,9 +296,9 @@ fn next(session: &SessionUi) -> Option<&DisplayInfo> {
         .find(|d| d.id != session.active_display && display_choice(session, d).is_ok())
 }
 
-fn go_to_next(session: &SessionUi, out: &mut Vec<Action>) {
+fn go_to_next(ctx: &egui::Context, session: &SessionUi, out: &mut Vec<Action>) {
     if let Some(display) = next(session) {
-        choose_display(session, display, out);
+        choose_display(ctx, session, display, out);
     }
 }
 
@@ -300,7 +306,7 @@ fn go_to_next(session: &SessionUi, out: &mut Vec<Action>) {
 /// there is nowhere to go, and the keys are the other desk's like any other.
 pub(super) fn on_shortcut(ctx: &egui::Context, session: &SessionUi, out: &mut Vec<Action>) {
     if has_choice(session) && summoned_by(ctx, egui::Key::N) {
-        go_to_next(session, out);
+        go_to_next(ctx, session, out);
     }
 }
 
@@ -332,7 +338,7 @@ pub(super) fn follow(
     // on it after a switch is not taken for a new push.
     let pushed = push.step(at.map(|(side, _)| side), now);
     if let (Some(_), Some((_, display))) = (pushed, there) {
-        choose_display(session, display, out);
+        choose_display(ui.ctx(), session, display, out);
     } else if push.waiting() && there.is_some() {
         ui.ctx().request_repaint();
     }
@@ -366,7 +372,7 @@ pub(super) fn switching(ui: &Ui, p: &Palette, session: &SessionUi, stage: Rect, 
 #[cfg(test)]
 mod tests {
     use egui_kittest::kittest::Queryable;
-    use remu_proto::DisplayBounds;
+    use remu_proto::{DisplayBounds, InputEvent};
 
     use super::*;
     use crate::state::{AppState, PendingSwitch};
@@ -384,7 +390,12 @@ mod tests {
     fn choosing_another_display_releases_the_host_before_asking_to_switch() {
         let session = with_displays();
         let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
+        choose_display(
+            &egui::Context::default(),
+            &session,
+            &session.displays[1],
+            &mut out,
+        );
         assert_eq!(
             out,
             vec![
@@ -398,7 +409,12 @@ mod tests {
     fn choosing_the_display_already_shown_asks_for_nothing() {
         let session = with_displays();
         let mut out = Vec::new();
-        choose_display(&session, &session.displays[0], &mut out);
+        choose_display(
+            &egui::Context::default(),
+            &session,
+            &session.displays[0],
+            &mut out,
+        );
         assert!(out.is_empty(), "{out:?}");
     }
 
@@ -407,7 +423,12 @@ mod tests {
         let mut session = with_displays();
         session.pending_display = switching_to("display:2");
         let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
+        choose_display(
+            &egui::Context::default(),
+            &session,
+            &session.displays[1],
+            &mut out,
+        );
         assert!(out.is_empty(), "{out:?}");
         assert!(display_choice(&session, &session.displays[1]).is_err());
     }
@@ -417,7 +438,12 @@ mod tests {
         let mut session = with_displays();
         session.permissions.display_switch = false;
         let mut out = Vec::new();
-        choose_display(&session, &session.displays[1], &mut out);
+        choose_display(
+            &egui::Context::default(),
+            &session,
+            &session.displays[1],
+            &mut out,
+        );
         assert!(out.is_empty(), "{out:?}");
     }
 
@@ -429,7 +455,12 @@ mod tests {
             Err("Too large for the other desk to stream")
         );
         let mut out = Vec::new();
-        choose_display(&session, &session.displays[2], &mut out);
+        choose_display(
+            &egui::Context::default(),
+            &session,
+            &session.displays[2],
+            &mut out,
+        );
         assert!(out.is_empty(), "{out:?}");
     }
 
